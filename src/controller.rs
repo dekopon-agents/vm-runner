@@ -27,6 +27,8 @@ const ACTIVE: &str = "vm-runner/active";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_POLL: Duration = Duration::from_millis(250);
 const CLOSE_GRACE_SECONDS: u32 = 1;
+// The API server cancels a create's context after at most 34 s, but etcd can still apply it after that.
+const CREATE_HOLD: Duration = Duration::from_secs(90);
 #[derive(Object)]
 #[oai(deny_unknown_fields)]
 pub(crate) struct Create {
@@ -155,6 +157,7 @@ struct Session {
     pod_end: PodEnd,
     pod_read: bool,
     starting: bool,
+    held_until: Option<tokio::time::Instant>,
 }
 pub(crate) enum CloseError {
     Unknown,
@@ -219,8 +222,13 @@ fn remove_retired(
     sessions: &mut HashMap<String, Session>,
     key: &str,
     at: u64,
+    observed: tokio::time::Instant,
 ) -> Option<EndRecord> {
-    let reason = sessions.get(key)?.retiring?;
+    let stored = sessions.get(key)?;
+    let reason = stored.retiring?;
+    if stored.held_until.is_some_and(|until| observed < until) {
+        return None;
+    }
     let session = sessions.remove(key)?;
     Some(EndRecord {
         session,
@@ -275,6 +283,7 @@ impl Session {
 pub(crate) struct Controller {
     config: Arc<Config>,
     pods: Api<Pod>,
+    creates: Api<Pod>,
     // Rebuilt entries use pod names as keys, so even duplicate session IDs count toward quota.
     sessions: Mutex<HashMap<String, Session>>,
     secrets: Api<Secret>,
@@ -366,6 +375,7 @@ impl Controller {
                     active: active.min(now()),
                     pod: Some(pod.metadata.name.clone()?),
                     starting: false,
+                    held_until: None,
                     boot_cause: None,
                     pod_end: PodEnd::default(),
                     pod_read: false,
@@ -418,6 +428,7 @@ impl Controller {
         }
         Ok(Self {
             config,
+            creates: pods.clone(),
             pods,
             sessions: Mutex::new(sessions),
             secrets,
@@ -428,6 +439,18 @@ impl Controller {
             waits: Arc::new(tokio::sync::Semaphore::new(1)),
             downloads: Arc::new(tokio::sync::Semaphore::new(1)),
         })
+    }
+    pub(crate) fn with_create_client(mut self, client: Client) -> Self {
+        self.creates = Api::namespaced(
+            client,
+            &self
+                .config
+                .jails
+                .as_ref()
+                .expect("controller requires jails config")
+                .namespace,
+        );
+        self
     }
     pub(crate) fn create(&self, subject: &str, request: Create) -> poem::Result<Created> {
         let name = request.name.as_deref().unwrap_or("default");
@@ -498,6 +521,7 @@ impl Controller {
                 pod_end: PodEnd::default(),
                 pod_read: false,
                 starting: false,
+                held_until: None,
             },
         );
         tracing::info!(name: "vm_runner.session.started", target: crate::config::Category::VmLifecycle.target(), {
@@ -558,6 +582,7 @@ impl Controller {
 
         let cleanup = async {
             for (key, pod) in matched {
+                let observed = tokio::time::Instant::now();
                 if let Some(pod) = pod
                     && let Some(current) = self.pods.get_opt(&pod).await?
                 {
@@ -567,7 +592,7 @@ impl Controller {
                         tokio::time::sleep(CLOSE_POLL).await;
                     }
                 }
-                self.finish_retired(&key, now());
+                self.finish_retired(&key, now(), observed);
             }
             Ok::<(), kube::Error>(())
         };
@@ -600,11 +625,12 @@ impl Controller {
         }
     }
 
-    fn finish_retired(&self, key: &str, at: u64) {
+    fn finish_retired(&self, key: &str, at: u64, observed: tokio::time::Instant) {
         let ended = remove_retired(
             &mut self.sessions.lock().expect("session registry poisoned"),
             key,
             at,
+            observed,
         );
         if let Some(ended) = ended {
             ended.emit();
@@ -689,6 +715,7 @@ impl Controller {
             grace,
         } in self.retiring_sessions(now)
         {
+            let observed = tokio::time::Instant::now();
             let result = async {
                 let Some(pod) = pod else { return Ok(true) };
                 // A failed status read must not prevent cleanup. Retry retains its
@@ -714,7 +741,7 @@ impl Controller {
             }
             .await;
             match result {
-                Ok(true) => self.finish_retired(&key, now),
+                Ok(true) => self.finish_retired(&key, now, observed),
                 Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(name: "vm_runner.reap.failed", target: crate::config::Category::VmLifecycle.target(), {

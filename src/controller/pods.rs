@@ -175,11 +175,21 @@ impl Controller {
                 } else {
                     return Err(Error::Boot("session retiring"));
                 }
-                let pod = self
-                    .pods
-                    .create(&PostParams::default(), &pod)
-                    .await
-                    .map_err(kubernetes("pod create failed"))?;
+                let pod = match self.creates.create(&PostParams::default(), &pod).await {
+                    Ok(pod) => pod,
+                    Err(error) => {
+                        if !matches!(&error, kube::Error::Api(status) if matches!(status.code, 400 | 401 | 403 | 404 | 422))
+                            && let Some(stored) = self
+                                .sessions
+                                .lock()
+                                .expect("session registry poisoned")
+                                .get_mut(key)
+                        {
+                            stored.held_until = Some(tokio::time::Instant::now() + CREATE_HOLD);
+                        }
+                        return Err(kubernetes("pod create failed")(error));
+                    }
+                };
                 record("cold", &pod);
                 secret.metadata.owner_references = Some(vec![
                     pod.controller_owner_ref(&())
@@ -262,6 +272,8 @@ impl Controller {
         .await;
         match result {
             Err(Error::Boot(cause)) => {
+                let at = now();
+                let observed = tokio::time::Instant::now();
                 let registered = {
                     let mut sessions = self.sessions.lock().expect("session registry poisoned");
                     let stored = sessions.get_mut(key).ok_or(Error::NotFound)?;
@@ -297,7 +309,7 @@ impl Controller {
                 if gone {
                     let ended = {
                         let mut sessions = self.sessions.lock().expect("session registry poisoned");
-                        remove_retired(&mut sessions, key, now())
+                        remove_retired(&mut sessions, key, at, observed)
                     };
                     if let Some(ended) = ended {
                         ended.emit();

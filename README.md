@@ -109,6 +109,17 @@ the reservation and returns 200 `not_executed` with reason `boot_failure`; a fai
 owner reference or config Secret create after the pod name is recorded, and a recorded pod
 Kubernetes reports not found, are boot failures. Other transport, health and Kubernetes errors
 return 502 `not_executed` without destroying it.
+The pod create is sent once, without the Kubernetes client's automatic retry, so its status is
+that one attempt's answer. A pod create that fails with anything but a 400, 401, 403, 404 or
+422 (a timeout, a 5xx, a 429 or a 409) may still commit, so the session's registry entry, with
+its pod name and one quota slot, stays held for 90 s whatever the immediate cleanup sees. The API server cancels a create
+after at most 34 s, but etcd can still apply it after that. The reaper deletes a pod that lands
+late and frees the entry only after the hold. The session name is not held: a subject with spare
+quota can start a same-name session at once, and with `maxSessions: 1` it cannot start any during
+the hold. `DELETE /v1/sessions/{id}` during the hold returns 204 but releases no quota, and the
+session stays `down` with reason `boot_failure` until the reaper frees it. The hold lives in
+controller memory: a restart during it lets rebuild adopt a late pod in place of a live
+same-name session.
 Terminating pods retain quota until confirmed gone. Jail and profile images require SHA-256 pins.
 
 `GET /v1/sessions/{id}/artifacts` lists `{path, bytes, sha256}` for an already-booted,

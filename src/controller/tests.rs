@@ -409,6 +409,63 @@ async fn a_recorded_pod_kubernetes_no_longer_has_ends_the_session_as_a_boot_fail
     assert!(controller.sessions.lock().unwrap().is_empty());
 }
 
+async fn fail(mock: &mut Mock, method: &str, path: &str) {
+    let (request, send) = mock.next_request().await.unwrap();
+    assert_eq!(request.method(), method);
+    assert_eq!(request.uri().path(), path);
+    send.send_response(hyper::Response::builder().status(500).body(kube::client::Body::from(
+        json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"InternalError","message":"failure","code":500}).to_string().into_bytes()
+    )).unwrap());
+}
+
+#[tokio::test]
+async fn a_failed_cleanup_delete_keeps_the_boot_failure_and_leaves_the_reservation_to_the_reaper() {
+    let (controller, mut mock, _files) = cold_setup().await;
+    let Created::New(Json(body), _) = controller
+        .create(SUBJECT_VALUE, create("travel", None))
+        .unwrap()
+    else {
+        panic!("new session")
+    };
+    let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
+    let pod_path = format!(
+        "/api/v1/namespaces/jails/pods/vm-runner-{}",
+        body.session_id
+    );
+    let result = until_boot_returns(controller.boot(&key, &session), async {
+        fail(&mut mock, "POST", "/api/v1/namespaces/jails/pods").await;
+        gone(&mut mock, "GET", &pod_path).await;
+        fail(&mut mock, "DELETE", &pod_path).await;
+    })
+    .await;
+    assert!(matches!(result, Err(super::proxy::Error::Boot(_))));
+    assert!(controller.sessions.lock().unwrap()[&key].is_retiring());
+}
+
+#[tokio::test]
+async fn a_recorded_pod_that_disappears_while_booting_ends_the_session_as_a_boot_failure() {
+    let (controller, mut mock) = setup(vec![pod()]).await;
+    let session = controller.sessions.lock().unwrap()["jail-rebuilt"].clone();
+    let mut starting = pod();
+    starting["metadata"]["creationTimestamp"] = json!(
+        k8s_openapi::jiff::Timestamp::from_second(i64::try_from(now()).unwrap())
+            .unwrap()
+            .to_string()
+    );
+    let result = until_boot_returns(controller.boot("jail-rebuilt", &session), async {
+        reply(&mut mock, "GET", POD_PATH, starting).await;
+        gone(&mut mock, "GET", POD_PATH).await;
+        gone(&mut mock, "GET", POD_PATH).await;
+        gone(&mut mock, "DELETE", POD_PATH).await;
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(super::proxy::Error::Boot("pod missing"))
+    ));
+    assert!(controller.sessions.lock().unwrap().is_empty());
+}
+
 async fn cold_setup() -> (Controller, Mock, tempfile::TempDir) {
     use base64::Engine;
     let directory = tempfile::tempdir().unwrap();

@@ -149,8 +149,7 @@ impl Controller {
             };
             let kubernetes = |cause: &'static str| {
                 move |error: kube::Error| {
-                    tracing::Span::current()
-                        .record("error", tracing::field::display(Error::from(error)));
+                    tracing::Span::current().record("error", tracing::field::display(&error));
                     Error::Boot(cause)
                 }
             };
@@ -283,7 +282,19 @@ impl Controller {
                     stored.pod_end = PodEnd::from_pod(&pod);
                     stored.pod_read = true;
                 }
-                if !registered || matches!(delete_pod(&self.pods, &name, None).await, Ok(true)) {
+                let gone = !registered
+                    || match delete_pod(&self.pods, &name, None).await {
+                        Ok(gone) => gone,
+                        Err(error) => {
+                            tracing::warn!(name: "vm_runner.boot.cleanup_failed", target: crate::config::Category::VmLifecycle.target(), {
+                                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
+                                vm_runner.session_id = %session.body.session_id,
+                                %error,
+                            }, "boot-failure pod cleanup failed; reaper retries");
+                            false
+                        }
+                    };
+                if gone {
                     let ended = {
                         let mut sessions = self.sessions.lock().expect("session registry poisoned");
                         remove_retired(&mut sessions, key, now())

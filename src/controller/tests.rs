@@ -514,6 +514,97 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
 }
 
 #[tokio::test]
+async fn the_pod_create_is_sent_once_so_a_gateway_timeout_before_a_rejection_still_holds_the_entry()
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&posts);
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "client closed mid-request");
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            assert!(
+                head.split(['?', ' '])
+                    .take(2)
+                    .eq(["post", "/api/v1/namespaces/jails/pods"]),
+                "{head}"
+            );
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse().unwrap());
+            while request.len() < header_end + length {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "client closed mid-body");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let (status, reason) = if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                (504, "Timeout")
+            } else {
+                (403, "Forbidden")
+            };
+            let body = json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":reason,"message":"create","code":status}).to_string();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let creates = crate::create_config(kube::Config::new(url.parse().unwrap()));
+    assert!(!creates.default_retry);
+    let (controller, mut mock, _files) = cold_setup().await;
+    let controller = controller.with_create_client(Client::try_from(creates).unwrap());
+    let Created::New(Json(body), _) = controller
+        .create(SUBJECT_VALUE, create("travel", None))
+        .unwrap()
+    else {
+        panic!("new session")
+    };
+    let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
+    let pod_path = format!(
+        "/api/v1/namespaces/jails/pods/vm-runner-{}",
+        body.session_id
+    );
+    let result = until_boot_returns(controller.boot(&key, &session), async {
+        gone(&mut mock, "GET", &pod_path).await;
+        gone(&mut mock, "DELETE", &pod_path).await;
+    })
+    .await;
+    server.abort();
+    assert!(matches!(
+        result,
+        Err(super::proxy::Error::Boot("pod create failed"))
+    ));
+    assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let sessions = controller.sessions.lock().unwrap();
+    assert!(sessions[&key].held_until.is_some());
+    assert!(matches!(
+        sessions[&key].retiring,
+        Some(EndReason::BootFailure)
+    ));
+}
+
+#[tokio::test]
 async fn a_recorded_pod_kubernetes_no_longer_has_ends_the_session_as_a_boot_failure() {
     let (controller, mut mock) = setup(vec![pod()]).await;
     let session = controller.sessions.lock().unwrap()["jail-rebuilt"].clone();

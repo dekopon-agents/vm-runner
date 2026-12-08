@@ -283,6 +283,7 @@ impl Session {
 pub(crate) struct Controller {
     config: Arc<Config>,
     pods: Api<Pod>,
+    creates: Api<Pod>,
     // Rebuilt entries use pod names as keys, so even duplicate session IDs count toward quota.
     sessions: Mutex<HashMap<String, Session>>,
     secrets: Api<Secret>,
@@ -427,6 +428,7 @@ impl Controller {
         }
         Ok(Self {
             config,
+            creates: pods.clone(),
             pods,
             sessions: Mutex::new(sessions),
             secrets,
@@ -437,6 +439,18 @@ impl Controller {
             waits: Arc::new(tokio::sync::Semaphore::new(1)),
             downloads: Arc::new(tokio::sync::Semaphore::new(1)),
         })
+    }
+    pub(crate) fn with_create_client(mut self, client: Client) -> Self {
+        self.creates = Api::namespaced(
+            client,
+            &self
+                .config
+                .jails
+                .as_ref()
+                .expect("controller requires jails config")
+                .namespace,
+        );
+        self
     }
     pub(crate) fn create(&self, subject: &str, request: Create) -> poem::Result<Created> {
         let name = request.name.as_deref().unwrap_or("default");

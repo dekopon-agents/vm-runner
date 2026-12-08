@@ -175,7 +175,7 @@ impl Controller {
                 } else {
                     return Err(Error::Boot("session retiring"));
                 }
-                let pod = match self.pods.create(&PostParams::default(), &pod).await {
+                let pod = match self.creates.create(&PostParams::default(), &pod).await {
                     Ok(pod) => pod,
                     Err(error) => {
                         if !matches!(&error, kube::Error::Api(status) if matches!(status.code, 400 | 401 | 403 | 404 | 422))

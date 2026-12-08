@@ -358,7 +358,7 @@ async fn until_boot_returns<T>(
 }
 
 #[tokio::test]
-async fn a_failed_pod_create_ends_the_session_as_a_boot_failure_and_frees_its_name() {
+async fn a_rejected_pod_create_ends_the_session_as_a_boot_failure_and_frees_its_name() {
     let (controller, mut mock, _files) = cold_setup().await;
     let Created::New(Json(body), _) = controller
         .create(SUBJECT_VALUE, create("travel", None))
@@ -375,8 +375,8 @@ async fn a_failed_pod_create_ends_the_session_as_a_boot_failure_and_frees_its_na
         let (request, send) = mock.next_request().await.unwrap();
         assert_eq!(request.method(), "POST");
         assert_eq!(request.uri().path(), "/api/v1/namespaces/jails/pods");
-        send.send_response(hyper::Response::builder().status(500)
-            .body(kube::client::Body::from(json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"InternalError","message":"create failure","code":500}).to_string().into_bytes())).unwrap());
+        send.send_response(hyper::Response::builder().status(403)
+            .body(kube::client::Body::from(json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"create refused","code":403}).to_string().into_bytes())).unwrap());
         gone(&mut mock, "GET", &pod_path).await;
         gone(&mut mock, "DELETE", &pod_path).await;
     })
@@ -386,6 +386,78 @@ async fn a_failed_pod_create_ends_the_session_as_a_boot_failure_and_frees_its_na
     let Created::New(Json(again), _) = controller
         .create(SUBJECT_VALUE, create("travel", None))
         .unwrap()
+    else {
+        panic!("new session")
+    };
+    assert_ne!(again.session_id, body.session_id);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_pod_create_holds_name_and_quota_until_a_late_create_cannot_commit_and_deletes_the_late_pod()
+ {
+    const LIMITED: &str = "system:serviceaccount:dekopon:limited";
+    let (controller, mut mock, _files) = cold_setup().await;
+    let Created::New(Json(body), _) = controller.create(LIMITED, create("travel", None)).unwrap()
+    else {
+        panic!("new session")
+    };
+    let (key, session) = controller.session(LIMITED, &body.session_id).unwrap();
+    let pod_path = format!(
+        "/api/v1/namespaces/jails/pods/vm-runner-{}",
+        body.session_id
+    );
+    let before = now();
+    let result = until_boot_returns(controller.boot(&key, &session), async {
+        let (request, send) = mock.next_request().await.unwrap();
+        assert_eq!(request.method(), "POST");
+        assert_eq!(request.uri().path(), "/api/v1/namespaces/jails/pods");
+        send.send_error(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "read timeout",
+        ));
+        gone(&mut mock, "GET", &pod_path).await;
+        gone(&mut mock, "DELETE", &pod_path).await;
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(super::proxy::Error::Boot("pod create failed"))
+    ));
+    let held_until = {
+        let sessions = controller.sessions.lock().unwrap();
+        let held = &sessions[&key];
+        assert!(matches!(held.retiring, Some(EndReason::BootFailure)));
+        assert!(!held.starting);
+        held.held_until.unwrap()
+    };
+    assert!(held_until >= before + CREATE_HOLD_SECONDS);
+    assert!(matches!(
+        controller.create(LIMITED, create("travel", None)).unwrap(),
+        Created::Refused(Json(NotExecuted {
+            reason: Failure::Quota,
+            sessions_in_use: Some(1),
+            ..
+        }))
+    ));
+    tokio::join!(
+        controller.reap(held_until - 1),
+        gone(&mut mock, "GET", &pod_path)
+    );
+    assert!(controller.sessions.lock().unwrap().contains_key(&key));
+    let mut late = pod();
+    late["metadata"]["name"] = json!(format!("vm-runner-{}", body.session_id));
+    tokio::join!(controller.reap(held_until - 1), async {
+        reply(&mut mock, "GET", &pod_path, late.clone()).await;
+        reply(&mut mock, "DELETE", &pod_path, late.clone()).await;
+    });
+    assert!(controller.sessions.lock().unwrap().contains_key(&key));
+    tokio::join!(
+        controller.reap(held_until),
+        gone(&mut mock, "GET", &pod_path)
+    );
+    assert!(controller.sessions.lock().unwrap().is_empty());
+    assert!(mock.poll_request().is_pending());
+    let Created::New(Json(again), _) = controller.create(LIMITED, create("travel", None)).unwrap()
     else {
         panic!("new session")
     };

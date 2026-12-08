@@ -175,11 +175,21 @@ impl Controller {
                 } else {
                     return Err(Error::Boot("session retiring"));
                 }
-                let pod = self
-                    .pods
-                    .create(&PostParams::default(), &pod)
-                    .await
-                    .map_err(kubernetes("pod create failed"))?;
+                let pod = match self.pods.create(&PostParams::default(), &pod).await {
+                    Ok(pod) => pod,
+                    Err(error) => {
+                        if !matches!(&error, kube::Error::Api(status) if status.code < 500)
+                            && let Some(stored) = self
+                                .sessions
+                                .lock()
+                                .expect("session registry poisoned")
+                                .get_mut(key)
+                        {
+                            stored.held_until = Some(now() + CREATE_HOLD_SECONDS);
+                        }
+                        return Err(kubernetes("pod create failed")(error));
+                    }
+                };
                 record("cold", &pod);
                 secret.metadata.owner_references = Some(vec![
                     pod.controller_owner_ref(&())

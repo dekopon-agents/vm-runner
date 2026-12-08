@@ -109,6 +109,12 @@ the reservation and returns 200 `not_executed` with reason `boot_failure`; a fai
 owner reference or config Secret create after the pod name is recorded, and a recorded pod
 Kubernetes reports not found, are boot failures. Other transport, health and Kubernetes errors
 return 502 `not_executed` without destroying it.
+A pod create that times out or gets a 5xx may still commit, so its name and quota stay held
+for 90 s (the API server's default 60-s request timeout plus margin) whatever the immediate
+cleanup sees; the reaper deletes a pod that lands late and frees the name only after the hold.
+With `maxSessions: 1` the subject cannot start another session during the hold. The hold lives
+in controller memory: a restart during it, or an API server request timeout above 90 s,
+reopens the window in which a late pod can be adopted.
 Terminating pods retain quota until confirmed gone. Jail and profile images require SHA-256 pins.
 
 `GET /v1/sessions/{id}/artifacts` lists `{path, bytes, sha256}` for an already-booted,

@@ -27,6 +27,8 @@ const ACTIVE: &str = "vm-runner/active";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_POLL: Duration = Duration::from_millis(250);
 const CLOSE_GRACE_SECONDS: u32 = 1;
+// The API server's default request timeout is 60 s; a create it has not answered can commit until then.
+const CREATE_HOLD_SECONDS: u64 = 90;
 #[derive(Object)]
 #[oai(deny_unknown_fields)]
 pub(crate) struct Create {
@@ -155,6 +157,7 @@ struct Session {
     pod_end: PodEnd,
     pod_read: bool,
     starting: bool,
+    held_until: Option<u64>,
 }
 pub(crate) enum CloseError {
     Unknown,
@@ -220,7 +223,11 @@ fn remove_retired(
     key: &str,
     at: u64,
 ) -> Option<EndRecord> {
-    let reason = sessions.get(key)?.retiring?;
+    let stored = sessions.get(key)?;
+    let reason = stored.retiring?;
+    if stored.held_until.is_some_and(|until| at < until) {
+        return None;
+    }
     let session = sessions.remove(key)?;
     Some(EndRecord {
         session,
@@ -366,6 +373,7 @@ impl Controller {
                     active: active.min(now()),
                     pod: Some(pod.metadata.name.clone()?),
                     starting: false,
+                    held_until: None,
                     boot_cause: None,
                     pod_end: PodEnd::default(),
                     pod_read: false,
@@ -498,6 +506,7 @@ impl Controller {
                 pod_end: PodEnd::default(),
                 pod_read: false,
                 starting: false,
+                held_until: None,
             },
         );
         tracing::info!(name: "vm_runner.session.started", target: crate::config::Category::VmLifecycle.target(), {

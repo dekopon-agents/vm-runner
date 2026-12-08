@@ -414,6 +414,7 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
         None,
         status(504, "Timeout"),
         status(429, "TooManyRequests"),
+        status(409, "AlreadyExists"),
         Some((502, json!({"message":"upstream request timeout"}))),
     ] {
         let (controller, mut mock, _files) = cold_setup().await;
@@ -488,9 +489,17 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
         assert!(controller.sessions.lock().unwrap().contains_key(&key));
         tokio::time::advance(held_until - tokio::time::Instant::now() - Duration::from_secs(1))
             .await;
-        tokio::join!(controller.reap(now()), gone(&mut mock, "GET", &pod_path));
-        assert!(controller.sessions.lock().unwrap().contains_key(&key));
-        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::join!(controller.reap(now()), async {
+            let (request, send) = mock.next_request().await.unwrap();
+            assert_eq!(request.method(), "GET");
+            assert_eq!(request.uri().path(), pod_path);
+            tokio::time::advance(Duration::from_secs(2)).await;
+            send.send_response(status_response(404, &json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","message":"gone","code":404})));
+        });
+        assert!(
+            controller.sessions.lock().unwrap().contains_key(&key),
+            "a 404 requested before the deadline must not end the hold"
+        );
         tokio::join!(controller.reap(now()), gone(&mut mock, "GET", &pod_path));
         assert!(controller.sessions.lock().unwrap().is_empty());
         assert!(mock.poll_request().is_pending());

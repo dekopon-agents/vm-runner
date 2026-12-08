@@ -222,13 +222,11 @@ fn remove_retired(
     sessions: &mut HashMap<String, Session>,
     key: &str,
     at: u64,
+    observed: tokio::time::Instant,
 ) -> Option<EndRecord> {
     let stored = sessions.get(key)?;
     let reason = stored.retiring?;
-    if stored
-        .held_until
-        .is_some_and(|until| tokio::time::Instant::now() < until)
-    {
+    if stored.held_until.is_some_and(|until| observed < until) {
         return None;
     }
     let session = sessions.remove(key)?;
@@ -570,6 +568,7 @@ impl Controller {
 
         let cleanup = async {
             for (key, pod) in matched {
+                let observed = tokio::time::Instant::now();
                 if let Some(pod) = pod
                     && let Some(current) = self.pods.get_opt(&pod).await?
                 {
@@ -579,7 +578,7 @@ impl Controller {
                         tokio::time::sleep(CLOSE_POLL).await;
                     }
                 }
-                self.finish_retired(&key, now());
+                self.finish_retired(&key, now(), observed);
             }
             Ok::<(), kube::Error>(())
         };
@@ -612,11 +611,12 @@ impl Controller {
         }
     }
 
-    fn finish_retired(&self, key: &str, at: u64) {
+    fn finish_retired(&self, key: &str, at: u64, observed: tokio::time::Instant) {
         let ended = remove_retired(
             &mut self.sessions.lock().expect("session registry poisoned"),
             key,
             at,
+            observed,
         );
         if let Some(ended) = ended {
             ended.emit();
@@ -701,6 +701,7 @@ impl Controller {
             grace,
         } in self.retiring_sessions(now)
         {
+            let observed = tokio::time::Instant::now();
             let result = async {
                 let Some(pod) = pod else { return Ok(true) };
                 // A failed status read must not prevent cleanup. Retry retains its
@@ -726,7 +727,7 @@ impl Controller {
             }
             .await;
             match result {
-                Ok(true) => self.finish_retired(&key, now),
+                Ok(true) => self.finish_retired(&key, now, observed),
                 Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(name: "vm_runner.reap.failed", target: crate::config::Category::VmLifecycle.target(), {

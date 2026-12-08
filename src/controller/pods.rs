@@ -273,6 +273,7 @@ impl Controller {
         match result {
             Err(Error::Boot(cause)) => {
                 let at = now();
+                let observed = tokio::time::Instant::now();
                 let registered = {
                     let mut sessions = self.sessions.lock().expect("session registry poisoned");
                     let stored = sessions.get_mut(key).ok_or(Error::NotFound)?;
@@ -308,7 +309,7 @@ impl Controller {
                 if gone {
                     let ended = {
                         let mut sessions = self.sessions.lock().expect("session registry poisoned");
-                        remove_retired(&mut sessions, key, at)
+                        remove_retired(&mut sessions, key, at, observed)
                     };
                     if let Some(ended) = ended {
                         ended.emit();

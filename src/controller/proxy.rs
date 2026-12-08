@@ -85,10 +85,6 @@ enum ResponseError {
 }
 impl From<Error> for ResponseError {
     fn from(error: Error) -> Self {
-        tracing::warn!(name: "vm_runner.request.failed", target: crate::config::Category::VmExec.target(), {
-            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
-            cause = %error,
-        }, "controller operation failed");
         let body = PlainText(error.to_string());
         match error {
             Error::NotFound => Self::NotFound(body),
@@ -503,14 +499,16 @@ impl Api {
             vm_runner.session_id = crate::egress::cut(&id.0),
             vm_runner.exec.boot_wait_ms = tracing::field::Empty,
             vm_runner.exec.outcome = tracing::field::Empty,
-            vm_runner.exec.truncated = tracing::field::Empty
+            vm_runner.exec.truncated = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         let result = controller(&state)?
             .exec(&subject, &id, &body)
             .instrument(span.clone())
             .await;
-        if result.is_err() {
+        if let Err(e) = &result {
             span.record("vm_runner.exec.outcome", "failed");
+            span.record("error", tracing::field::display(e));
         }
         Ok(result?)
     }

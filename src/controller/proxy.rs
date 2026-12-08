@@ -459,6 +459,7 @@ impl Controller {
         self.session(subject, &job.session)?;
         match &mut status {
             JobStatus::Complete(result) => {
+                self.jobs.lock().expect("job registry poisoned").remove(id);
                 cap(result);
                 tracing::Span::current().record("vm_runner.job.state", "completed");
             }

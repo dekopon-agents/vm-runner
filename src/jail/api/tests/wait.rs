@@ -390,7 +390,7 @@ async fn the_first_wait_preference_is_used_across_prefer_header_lines() {
 }
 
 #[tokio::test]
-async fn completion_between_progress_reads_returns_the_result_and_keeps_the_controller_handle() {
+async fn completion_between_progress_reads_returns_the_result_and_releases_the_controller_handle() {
     let mut auth = crate::tests::Fixture::new().await;
     let controller_subject = "system:serviceaccount:runner:controller";
     let mut claims = auth.claims();
@@ -469,9 +469,11 @@ async fn completion_between_progress_reads_returns_the_result_and_keeps_the_cont
     response.assert_status_is_ok();
     let result: serde_json::Value = response.0.into_body().into_json().await.unwrap();
     tokio::time::resume();
-    let retained = client.get(&path).send().await;
-    assert_eq!((&result, retained.0.status()), (&terminal, StatusCode::OK));
-    retained.assert_json(terminal).await;
+    let released = client.get(&path).send().await;
+    assert_eq!(
+        (&result, released.0.status()),
+        (&terminal, StatusCode::NOT_FOUND)
+    );
     requests.drain().await.unwrap();
     f.tasks.shutdown().await;
     auth.tasks.shutdown().await;

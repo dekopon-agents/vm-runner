@@ -179,6 +179,65 @@ async fn authenticated_oversized_session_id_is_exported_once_and_capped() {
     fixture.tasks.shutdown().await;
 }
 #[tokio::test]
+async fn controller_failure_through_error_mapping_emits_request_failed_once_without_cause() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    let fixture = Fixture::new().await;
+    let token = fixture.token(&fixture.claims(), "ec");
+    let (controller, _mock) = controller::tests::setup(vec![]).await;
+    let state = State {
+        auth: Authenticator::new(fixture.config.auth.clone())
+            .await
+            .unwrap(),
+        config: Arc::new(fixture.config),
+        controller: Some(Arc::new(controller)),
+    };
+    let rollups = Arc::new(std::sync::Mutex::new(RequestRollups::new(
+        Origin::Controller,
+    )));
+    let client = TestClient::new(endpoint(
+        Arc::new(state),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        rollups,
+    ));
+    let exporter = opentelemetry_sdk::logs::InMemoryLogExporter::default();
+    let provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let dispatch = tracing_subscriber::registry()
+        .with(opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&provider))
+        .with(tracing_subscriber::EnvFilter::new("info,vm.exec=info"));
+    async {
+        client
+            .post(format!("/v1/sessions/{}/exec", "a".repeat(5000)))
+            .header("Authorization", format!("Bearer {token}"))
+            .body_json(&json!({"argv":["true"],"deadlineMs":1000}))
+            .send()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+    .with_subscriber(dispatch)
+    .await;
+    let logs = exporter.get_emitted_logs().unwrap();
+    let failures: Vec<_> = logs
+        .iter()
+        .filter(|log| log.record.event_name() == Some("vm_runner.request.failed"))
+        .collect();
+    assert_eq!(failures.len(), 1);
+    let fields: Vec<_> = failures[0].record.attributes_iter().collect();
+    eprintln!("DBG {fields:?}");
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| k.as_str() == "http.response.status_code"
+                && *v == opentelemetry::logs::AnyValue::Int(404))
+    );
+    assert!(fields.iter().any(|(k, v)| k.as_str() == "http.route"
+        && *v == opentelemetry::logs::AnyValue::from("/v1/sessions/{param0}/exec")));
+    assert!(fields.iter().all(|(k, _)| k.as_str() != "cause"));
+    provider.shutdown().unwrap();
+}
+#[tokio::test]
 async fn session_route_authenticates_and_names_the_session_in_a_header_only_on_create_or_get() {
     let mut fixture = Fixture::new().await;
     let token = fixture.token(&fixture.claims(), "ec");

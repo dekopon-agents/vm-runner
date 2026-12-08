@@ -27,7 +27,7 @@ const ACTIVE: &str = "vm-runner/active";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_POLL: Duration = Duration::from_millis(250);
 const CLOSE_GRACE_SECONDS: u32 = 1;
-// The API server's default request timeout is 60 s; a create it has not answered can commit until then.
+// The API server cancels a create's context after at most 34 s, but etcd can still apply it after that.
 const CREATE_HOLD_SECONDS: u64 = 90;
 #[derive(Object)]
 #[oai(deny_unknown_fields)]

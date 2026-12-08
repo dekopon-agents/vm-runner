@@ -178,7 +178,7 @@ impl Controller {
                 let pod = match self.pods.create(&PostParams::default(), &pod).await {
                     Ok(pod) => pod,
                     Err(error) => {
-                        if !matches!(&error, kube::Error::Api(status) if status.code < 500)
+                        if !matches!(&error, kube::Error::Api(status) if matches!(status.code, 400 | 401 | 403 | 404 | 422))
                             && let Some(stored) = self
                                 .sessions
                                 .lock()
@@ -272,6 +272,7 @@ impl Controller {
         .await;
         match result {
             Err(Error::Boot(cause)) => {
+                let at = now();
                 let registered = {
                     let mut sessions = self.sessions.lock().expect("session registry poisoned");
                     let stored = sessions.get_mut(key).ok_or(Error::NotFound)?;
@@ -307,7 +308,7 @@ impl Controller {
                 if gone {
                     let ended = {
                         let mut sessions = self.sessions.lock().expect("session registry poisoned");
-                        remove_retired(&mut sessions, key, now())
+                        remove_retired(&mut sessions, key, at)
                     };
                     if let Some(ended) = ended {
                         ended.emit();

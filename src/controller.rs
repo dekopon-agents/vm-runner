@@ -315,14 +315,38 @@ fn subject_hash(subject: &str) -> String {
         .collect()
 }
 
+pub(crate) trait KubeClients {
+    fn clients(self) -> Result<(Client, Client), kube::Error>;
+}
+impl KubeClients for kube::Config {
+    fn clients(self) -> Result<(Client, Client), kube::Error> {
+        let config = crate::kube_timeouts(self);
+        // A retried pod create hides whether an earlier attempt can still commit.
+        let mut creates = config.clone();
+        creates.default_retry = false;
+        Ok((Client::try_from(config)?, Client::try_from(creates)?))
+    }
+}
+#[cfg(test)]
+impl KubeClients for Client {
+    fn clients(self) -> Result<(Client, Client), kube::Error> {
+        Ok((self.clone(), self))
+    }
+}
+
 impl Controller {
-    pub(crate) async fn new(config: Arc<Config>, client: Client) -> Result<Self, kube::Error> {
+    pub(crate) async fn new(
+        config: Arc<Config>,
+        cluster: impl KubeClients,
+    ) -> Result<Self, kube::Error> {
+        let (client, creates) = cluster.clients()?;
         let namespace = &config
             .jails
             .as_ref()
             .expect("controller requires jails config")
             .namespace;
         let secrets = Api::namespaced(client.clone(), namespace);
+        let creates = Api::namespaced(creates, namespace);
         let pods: Api<Pod> = Api::namespaced(client, namespace);
         let mut listed = pods
             .list(&ListParams::default().labels(SESSION))
@@ -428,7 +452,7 @@ impl Controller {
         }
         Ok(Self {
             config,
-            creates: pods.clone(),
+            creates,
             pods,
             sessions: Mutex::new(sessions),
             secrets,
@@ -439,18 +463,6 @@ impl Controller {
             waits: Arc::new(tokio::sync::Semaphore::new(1)),
             downloads: Arc::new(tokio::sync::Semaphore::new(1)),
         })
-    }
-    pub(crate) fn with_create_client(mut self, client: Client) -> Self {
-        self.creates = Api::namespaced(
-            client,
-            &self
-                .config
-                .jails
-                .as_ref()
-                .expect("controller requires jails config")
-                .namespace,
-        );
-        self
     }
     pub(crate) fn create(&self, subject: &str, request: Create) -> poem::Result<Created> {
         let name = request.name.as_deref().unwrap_or("default");

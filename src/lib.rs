@@ -327,31 +327,22 @@ fn kube_timeouts(mut config: kube::Config) -> kube::Config {
     config.read_timeout = Some(std::time::Duration::from_secs(15));
     config
 }
-// A retried pod create hides whether an earlier attempt can still commit.
-fn create_config(config: kube::Config) -> kube::Config {
-    let mut config = kube_timeouts(config);
-    config.default_retry = false;
-    config
-}
 pub async fn app(
     config: Config,
 ) -> Result<(impl Endpoint, Requests), Box<dyn std::error::Error + Send + Sync>> {
     let config = std::sync::Arc::new(config);
     let controller = if config.jails.is_some() {
         let incluster = kube::Config::incluster()?;
-        let client = kube::Client::try_from(kube_timeouts(incluster.clone()))?;
-        let creates = kube::Client::try_from(create_config(incluster))?;
         let config = std::sync::Arc::clone(&config);
         let runtime = tokio::runtime::Handle::current();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         Some(std::sync::Arc::new(
             tokio::task::spawn_blocking(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
-                    runtime.block_on(controller::Controller::new(config, client))
+                    runtime.block_on(controller::Controller::new(config, incluster))
                 })
             })
-            .await??
-            .with_create_client(creates),
+            .await??,
         ))
     } else {
         None

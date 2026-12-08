@@ -514,13 +514,12 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
 }
 
 #[tokio::test]
-async fn the_pod_create_is_sent_once_so_a_gateway_timeout_before_a_rejection_still_holds_the_entry()
-{
+async fn a_pod_create_answered_with_a_gateway_timeout_is_not_resent_and_holds_the_entry() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = Arc::clone(&posts);
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&requests);
     let server = tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -535,12 +534,6 @@ async fn the_pod_create_is_sent_once_so_a_gateway_timeout_before_a_rejection_sti
                 }
             };
             let head = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
-            assert!(
-                head.split(['?', ' '])
-                    .take(2)
-                    .eq(["post", "/api/v1/namespaces/jails/pods"]),
-                "{head}"
-            );
             let length: usize = head
                 .lines()
                 .find_map(|line| line.strip_prefix("content-length:"))
@@ -550,13 +543,24 @@ async fn the_pod_create_is_sent_once_so_a_gateway_timeout_before_a_rejection_sti
                 assert_ne!(read, 0, "client closed mid-body");
                 request.extend_from_slice(&chunk[..read]);
             }
-            let (status, reason) = if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
-            {
-                (504, "Timeout")
-            } else {
-                (403, "Forbidden")
+            let line = head.split(['?', ' ']).take(2).collect::<Vec<_>>().join(" ");
+            let (status, reason) = {
+                let mut seen = seen.lock().unwrap();
+                seen.push(line.clone());
+                let posts = seen.iter().filter(|r| r.starts_with("post ")).count();
+                match line.as_str() {
+                    "get /api/v1/namespaces/jails/pods" => (200, "OK"),
+                    "post /api/v1/namespaces/jails/pods" if posts == 1 => (504, "Timeout"),
+                    "post /api/v1/namespaces/jails/pods" => (403, "Forbidden"),
+                    _ => (404, "NotFound"),
+                }
             };
-            let body = json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":reason,"message":"create","code":status}).to_string();
+            let body = if status == 200 {
+                json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]})
+            } else {
+                json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":reason,"message":line,"code":status})
+            }
+            .to_string();
             stream
                 .write_all(
                     format!(
@@ -570,10 +574,10 @@ async fn the_pod_create_is_sent_once_so_a_gateway_timeout_before_a_rejection_sti
             stream.shutdown().await.unwrap();
         }
     });
-    let creates = crate::create_config(kube::Config::new(url.parse().unwrap()));
-    assert!(!creates.default_retry);
-    let (controller, mut mock, _files) = cold_setup().await;
-    let controller = controller.with_create_client(Client::try_from(creates).unwrap());
+    let (config, _files) = cold_config().await;
+    let controller = Controller::new(config, kube::Config::new(url.parse().unwrap()))
+        .await
+        .unwrap();
     let Created::New(Json(body), _) = controller
         .create(SUBJECT_VALUE, create("travel", None))
         .unwrap()
@@ -581,21 +585,25 @@ async fn the_pod_create_is_sent_once_so_a_gateway_timeout_before_a_rejection_sti
         panic!("new session")
     };
     let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
-    let pod_path = format!(
-        "/api/v1/namespaces/jails/pods/vm-runner-{}",
-        body.session_id
-    );
-    let result = until_boot_returns(controller.boot(&key, &session), async {
-        gone(&mut mock, "GET", &pod_path).await;
-        gone(&mut mock, "DELETE", &pod_path).await;
-    })
-    .await;
+    let result = controller.boot(&key, &session).await;
     server.abort();
     assert!(matches!(
         result,
         Err(super::proxy::Error::Boot("pod create failed"))
     ));
-    assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let pod_path = format!(
+        "/api/v1/namespaces/jails/pods/vm-runner-{}",
+        body.session_id
+    );
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            "get /api/v1/namespaces/jails/pods".to_owned(),
+            "post /api/v1/namespaces/jails/pods".to_owned(),
+            format!("get {pod_path}"),
+            format!("delete {pod_path}"),
+        ]
+    );
     let sessions = controller.sessions.lock().unwrap();
     assert!(sessions[&key].held_until.is_some());
     assert!(matches!(
@@ -680,7 +688,7 @@ async fn a_recorded_pod_that_disappears_while_booting_ends_the_session_as_a_boot
     assert!(controller.sessions.lock().unwrap().is_empty());
 }
 
-async fn cold_setup() -> (Controller, Mock, tempfile::TempDir) {
+async fn cold_config() -> (Arc<Config>, tempfile::TempDir) {
     use base64::Engine;
     let directory = tempfile::tempdir().unwrap();
     let token_file = directory.path().join("token");
@@ -698,6 +706,10 @@ async fn cold_setup() -> (Controller, Mock, tempfile::TempDir) {
         .as_mut()
         .unwrap()
         .token_file = token_file;
+    (config, directory)
+}
+async fn cold_setup() -> (Controller, Mock, tempfile::TempDir) {
+    let (config, directory) = cold_config().await;
     let (service, mut mock) = tower_test::mock::pair();
     let (controller, ()) = tokio::join!(
         Controller::new(config, Client::new(service, "jails")),

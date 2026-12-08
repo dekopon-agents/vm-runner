@@ -225,7 +225,6 @@ async fn controller_failure_through_error_mapping_emits_request_failed_once_with
         .collect();
     assert_eq!(failures.len(), 1);
     let fields: Vec<_> = failures[0].record.attributes_iter().collect();
-    eprintln!("DBG {fields:?}");
     assert!(
         fields
             .iter()

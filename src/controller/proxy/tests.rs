@@ -233,6 +233,7 @@ impl Fixture {
                             "/jobs/remote-id" if jobs.fetch_add(1, Ordering::SeqCst) == 0 => json!({"state":"running"}).to_string(),
                             "/jobs/remote-id" if jobs.load(Ordering::SeqCst) == 2 => { response = response.status(202); json!({"outcome":"unknown","jobId":"remote-id"}).to_string() },
                             "/jobs/remote-id" => json!({"outcome":"executed","exitCode":0,"stdout":"ok","stderr":"","truncated":false}).to_string(),
+                            "/jobs/done-id" => json!({"outcome":"executed","exitCode":0,"stdout":"done","stderr":"","truncated":false}).to_string(),
                             "/artifacts" => listing.lock().unwrap().clone(),
                             "/artifacts/nested%2Fa%20file%25.bin" => {
                                 response = response.header("sha256", "a".repeat(64));
@@ -553,6 +554,41 @@ async fn per_session_job_cap_still_admits_another_session() {
     assert!(!f.controller.sessions.lock().unwrap().is_empty());
     assert!(f.controller.jobs.lock().unwrap().is_empty());
     f.controller.reap(u64::MAX).await;
+    f.tasks.shutdown().await;
+}
+#[tokio::test]
+async fn a_terminal_job_read_releases_its_handle_so_finished_jobs_never_fill_the_session() {
+    let mut f = Fixture::new().await;
+    let id = f.session();
+    assert!(matches!(
+        f.controller.exec(SUBJECT, &id, &exec()).await.unwrap(),
+        ExecResponse::Pending(_)
+    ));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    f.controller.jobs.lock().unwrap().extend((0..63).map(|n| {
+        (
+            n.to_string(),
+            Job {
+                session: id.clone(),
+                jail_id: if n == 0 {
+                    "done-id".into()
+                } else {
+                    n.to_string()
+                },
+            },
+        )
+    }));
+    assert!(matches!(
+        f.controller.job(SUBJECT, "0", None).await.unwrap(),
+        JobResponse::Ok(Json(JobStatus::Complete(ExecResult::Executed(_))), _)
+    ));
+    assert!(!f.controller.jobs.lock().unwrap().contains_key("0"));
+    let response = f.controller.exec(SUBJECT, &id, &exec()).await.unwrap();
+    assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+    assert!(!matches!(
+        response,
+        ExecResponse::Complete(Json(ExecResult::NotExecuted(ref refused))) if refused.reason == "job_capacity"
+    ));
     f.tasks.shutdown().await;
 }
 #[tokio::test]

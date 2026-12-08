@@ -185,7 +185,7 @@ impl Controller {
                                 .expect("session registry poisoned")
                                 .get_mut(key)
                         {
-                            stored.held_until = Some(now() + CREATE_HOLD_SECONDS);
+                            stored.held_until = Some(tokio::time::Instant::now() + CREATE_HOLD);
                         }
                         return Err(kubernetes("pod create failed")(error));
                     }

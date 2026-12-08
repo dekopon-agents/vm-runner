@@ -28,7 +28,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_POLL: Duration = Duration::from_millis(250);
 const CLOSE_GRACE_SECONDS: u32 = 1;
 // The API server cancels a create's context after at most 34 s, but etcd can still apply it after that.
-const CREATE_HOLD_SECONDS: u64 = 90;
+const CREATE_HOLD: Duration = Duration::from_secs(90);
 #[derive(Object)]
 #[oai(deny_unknown_fields)]
 pub(crate) struct Create {
@@ -157,7 +157,7 @@ struct Session {
     pod_end: PodEnd,
     pod_read: bool,
     starting: bool,
-    held_until: Option<u64>,
+    held_until: Option<tokio::time::Instant>,
 }
 pub(crate) enum CloseError {
     Unknown,
@@ -225,7 +225,10 @@ fn remove_retired(
 ) -> Option<EndRecord> {
     let stored = sessions.get(key)?;
     let reason = stored.retiring?;
-    if stored.held_until.is_some_and(|until| at < until) {
+    if stored
+        .held_until
+        .is_some_and(|until| tokio::time::Instant::now() < until)
+    {
         return None;
     }
     let session = sessions.remove(key)?;

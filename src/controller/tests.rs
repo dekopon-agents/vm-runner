@@ -427,7 +427,8 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
             "/api/v1/namespaces/jails/pods/vm-runner-{}",
             body.session_id
         );
-        let before = now();
+        tokio::time::pause();
+        let before = tokio::time::Instant::now();
         let result = until_boot_returns(controller.boot(&key, &session), async {
             let (request, send) = mock.next_request().await.unwrap();
             assert_eq!(request.method(), "POST");
@@ -454,7 +455,10 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
             assert!(!held.starting);
             held.held_until.unwrap()
         };
-        assert!(held_until > before + 60, "{answer:?}");
+        assert!(
+            held_until.duration_since(before) > Duration::from_secs(60),
+            "{answer:?}"
+        );
         assert!(matches!(
             controller.create(LIMITED, create("travel", None)).unwrap(),
             Created::Refused(Json(NotExecuted {
@@ -464,14 +468,17 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
             }))
         ));
         tokio::join!(
-            controller.reap(held_until - 1),
+            controller.reap(now() + 3600),
             gone(&mut mock, "GET", &pod_path)
         );
-        assert!(controller.sessions.lock().unwrap().contains_key(&key));
+        assert!(
+            controller.sessions.lock().unwrap().contains_key(&key),
+            "a wall-clock jump must not end the hold"
+        );
         let mut late = pod();
         late["metadata"]["name"] = json!(format!("vm-runner-{}", body.session_id));
         let deleted = std::cell::Cell::new(false);
-        until_boot_returns(controller.reap(held_until - 1), async {
+        until_boot_returns(controller.reap(now()), async {
             reply(&mut mock, "GET", &pod_path, late.clone()).await;
             reply(&mut mock, "DELETE", &pod_path, late.clone()).await;
             deleted.set(true);
@@ -479,10 +486,12 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
         .await;
         assert!(deleted.get(), "the late pod must be deleted");
         assert!(controller.sessions.lock().unwrap().contains_key(&key));
-        tokio::join!(
-            controller.reap(held_until),
-            gone(&mut mock, "GET", &pod_path)
-        );
+        tokio::time::advance(held_until - tokio::time::Instant::now() - Duration::from_secs(1))
+            .await;
+        tokio::join!(controller.reap(now()), gone(&mut mock, "GET", &pod_path));
+        assert!(controller.sessions.lock().unwrap().contains_key(&key));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::join!(controller.reap(now()), gone(&mut mock, "GET", &pod_path));
         assert!(controller.sessions.lock().unwrap().is_empty());
         assert!(mock.poll_request().is_pending());
         let Created::New(Json(again), _) =
@@ -491,6 +500,7 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
             panic!("new session")
         };
         assert_ne!(again.session_id, body.session_id);
+        tokio::time::resume();
     }
 }
 

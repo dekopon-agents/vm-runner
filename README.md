@@ -104,7 +104,10 @@ globally; a full map refuses exec before dispatch. `deadlineMs` must be 1000–2
 A jail's terminal unknown job returns 200 `not_executed` with reason `unknown` and removes
 the controller handle. Retirement drops all jobs for the session. Polling never refreshes
 session activity. Terminal boot failure retires
-the reservation; transport/health errors return 502 `not_executed` without destroying it.
+the reservation and returns 200 `not_executed` with reason `boot_failure`; a failed pod,
+owner reference or config Secret create after the pod name is recorded, and a recorded pod
+Kubernetes reports not found, are boot failures. Other transport, health and Kubernetes errors
+return 502 `not_executed` without destroying it.
 Terminating pods retain quota until confirmed gone. Jail and profile images require SHA-256 pins.
 
 `GET /v1/sessions/{id}/artifacts` lists `{path, bytes, sha256}` for an already-booted,

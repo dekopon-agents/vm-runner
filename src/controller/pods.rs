@@ -147,8 +147,19 @@ impl Controller {
                     span.record("k8s.pod.uid", uid);
                 }
             };
+            let kubernetes = |cause: &'static str| {
+                move |error: kube::Error| {
+                    tracing::Span::current()
+                        .record("error", tracing::field::display(Error::from(error)));
+                    Error::Boot(cause)
+                }
+            };
             let mut pod = if session.pod.is_some() {
-                let pod = self.pods.get(&name).await?;
+                let pod = self
+                    .pods
+                    .get_opt(&name)
+                    .await?
+                    .ok_or(Error::Boot("pod missing"))?;
                 record("warm", &pod);
                 pod
             } else {
@@ -165,11 +176,20 @@ impl Controller {
                 } else {
                     return Err(Error::Boot("session retiring"));
                 }
-                let pod = self.pods.create(&PostParams::default(), &pod).await?;
+                let pod = self
+                    .pods
+                    .create(&PostParams::default(), &pod)
+                    .await
+                    .map_err(kubernetes("pod create failed"))?;
                 record("cold", &pod);
-                secret.metadata.owner_references =
-                    Some(vec![pod.controller_owner_ref(&()).ok_or(Error::Protocol)?]);
-                self.secrets.create(&PostParams::default(), &secret).await?;
+                secret.metadata.owner_references = Some(vec![
+                    pod.controller_owner_ref(&())
+                        .ok_or(Error::Boot("pod owner reference missing"))?,
+                ]);
+                self.secrets
+                    .create(&PostParams::default(), &secret)
+                    .await
+                    .map_err(kubernetes("config secret create failed"))?;
                 pod
             };
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -213,7 +233,11 @@ impl Controller {
                 // Age expires only a still-unhealthy startup, never a healthy warm VM.
                 boot_window(&pod, fetch_seconds, now())?;
                 tick.tick().await;
-                pod = self.pods.get(&name).await?;
+                pod = self
+                    .pods
+                    .get_opt(&name)
+                    .await?
+                    .ok_or(Error::Boot("pod missing"))?;
             };
             if let Some(stored) = self
                 .sessions
@@ -233,7 +257,8 @@ impl Controller {
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
             vm_runner.session_id = session.body.session_id,
             vm_runner.boot.kind = tracing::field::Empty,
-            k8s.pod.uid = tracing::field::Empty
+            k8s.pod.uid = tracing::field::Empty,
+            error = tracing::field::Empty
         ))
         .await;
         match result {
@@ -258,7 +283,7 @@ impl Controller {
                     stored.pod_end = PodEnd::from_pod(&pod);
                     stored.pod_read = true;
                 }
-                if !registered || delete_pod(&self.pods, &name, None).await? {
+                if !registered || matches!(delete_pod(&self.pods, &name, None).await, Ok(true)) {
                     let ended = {
                         let mut sessions = self.sessions.lock().expect("session registry poisoned");
                         remove_retired(&mut sessions, key, now())

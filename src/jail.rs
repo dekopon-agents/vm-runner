@@ -350,6 +350,8 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     // One joined lifecycle worker owns the VMM and synchronous span exports through shutdown.
     let lifecycle = async move {
+        let logins = crate::egress::push::Logins::new(selected.egress.allow.clone());
+        let login_reader = logins.reader();
         let (image, work, guest, endpoint, requests, state, acceptor) =
             phase("initialize", async {
                 let image = image::directory(Path::new("/images"), &selected.image)?;
@@ -360,7 +362,8 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                 tokio::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o2770)).await?;
                 let guest = Arc::new(client::Guest::new(work.join("guest.sock")));
                 let (endpoint, requests, state) =
-                    api::endpoint(config.auth, controller_subject, Arc::clone(&guest)).await?;
+                    api::endpoint(config.auth, controller_subject, Arc::clone(&guest), logins)
+                        .await?;
                 let acceptor =
                     crate::caller::DropsHungUp(poem::listener::TcpListener::bind("0.0.0.0:8080"))
                         .into_acceptor()
@@ -400,7 +403,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
             );
             let gateway = phase(
                 "gateway",
-                crate::egress::Gateway::bind(selected.egress, ca, omit, models),
+                crate::egress::Gateway::bind(selected.egress, ca, omit, models, login_reader),
             )
             .await?;
             let handle = tokio::runtime::Handle::current();

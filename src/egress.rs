@@ -44,6 +44,7 @@ use observability::{
     Rollups,
 };
 pub(crate) mod models;
+pub(crate) mod push;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type HttpBody = UnsyncBoxBody<Bytes, Error>;
@@ -127,6 +128,7 @@ struct Engine {
     omit: crate::config::Omit,
     rollups: Arc<Mutex<Rollups>>,
     models: Option<models::Route>,
+    logins: push::Reader,
 }
 impl Engine {
     fn routes_models(&self, host: &str) -> bool {
@@ -155,6 +157,7 @@ enum Refusal {
     Address,
     Dns,
     Connections,
+    Credential,
 }
 impl Refusal {
     fn decision(self) -> &'static str {
@@ -165,6 +168,7 @@ impl Refusal {
             Self::Address => "refused:address",
             Self::Dns => "refused:dns",
             Self::Connections => "refused:connections",
+            Self::Credential => "refused:credential",
         }
     }
 }
@@ -559,6 +563,7 @@ impl Engine {
         &self,
         mut req: Request<Incoming>,
         uri: Uri,
+        login: Option<header::HeaderValue>,
         forwarding: Forwarding,
         exchange: &mut Exchange,
     ) -> Result<(Response<HttpBody>, Option<Buffered>), Error> {
@@ -590,6 +595,9 @@ impl Engine {
             }
         }
         req.headers_mut().insert(header::HOST, host);
+        if let Some(login) = login {
+            req.headers_mut().insert(header::AUTHORIZATION, login);
+        }
         if let Some(route) = route {
             // Only the jail asserts the subject; strip() already removed the guest's copies.
             req.headers_mut()
@@ -714,6 +722,14 @@ impl Engine {
         let mut spliced = None;
         let decision = destination(&req, tunnel, |host, scheme, port| {
             allowed_destination(host, scheme, port, &self.egress.allow) || self.routes_models(host)
+        })
+        .and_then(|uri| {
+            let login = if req.method() == hyper::Method::CONNECT {
+                None
+            } else {
+                self.logins.login(&uri, req.headers())?
+            };
+            Ok((uri, login))
         });
         let (response, outcome, error) = match decision {
             Err(reason) => {
@@ -724,7 +740,7 @@ impl Engine {
                     None,
                 )
             }
-            Ok(uri) if req.method() == hyper::Method::CONNECT => match next.lock() {
+            Ok((uri, _)) if req.method() == hyper::Method::CONNECT => match next.lock() {
                 Ok(mut slot) => {
                     *slot = uri.authority().cloned().map(|authority| {
                         Next::Tunnel(Tunnel {
@@ -745,7 +761,7 @@ impl Engine {
                     )
                 }
             },
-            Ok(uri) => {
+            Ok((uri, login)) => {
                 let current = exchange.span();
                 let forwarding = if websocket_upgrade(&req) && !self.routes_models(&host) {
                     Forwarding::Upgrade
@@ -753,7 +769,7 @@ impl Engine {
                     Forwarding::Close
                 };
                 match self
-                    .forward(req, uri, forwarding, &mut exchange)
+                    .forward(req, uri, login, forwarding, &mut exchange)
                     .instrument(current)
                     .await
                 {
@@ -1357,6 +1373,7 @@ impl Gateway {
         ca: Ca,
         omit: crate::config::Omit,
         models: Option<models::Route>,
+        logins: push::Reader,
     ) -> Result<Self, Error> {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         Ok(Self {
@@ -1367,6 +1384,7 @@ impl Gateway {
                 omit,
                 rollups: Arc::new(Mutex::new(Rollups::new())),
                 models,
+                logins,
             }),
             listeners: gateway::Listeners::bind(None, Some(std::net::Ipv4Addr::new(10, 0, 2, 1)))
                 .await?,
@@ -1408,6 +1426,8 @@ pub async fn run(
             rollups: Arc::new(Mutex::new(Rollups::new())),
             // The standalone egress proxy serves no VM, so it has no subject to assert.
             models: None,
+            // Nor does it take commands, so no login ever reaches it.
+            logins: push::Logins::new(Vec::new()).reader(),
         });
         engine
             .serve(
@@ -1421,4 +1441,4 @@ pub async fn run(
     result
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

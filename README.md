@@ -132,6 +132,31 @@ controller memory: a restart during it lets rebuild adopt a late pod in place of
 same-name session.
 Terminating pods retain quota until confirmed gone. Jail and profile images require SHA-256 pins.
 
+### Logins the guest never sees
+
+`POST /v1/sessions/{id}/exec` accepts an `x-dekopon-egress-push` header: `v1.` then unpadded
+base64url JSON, at most 16,384 bytes. Each bearer token in it names a host and exact paths:
+
+```json
+{"profile":"drn:…","cookies":[],"tokens":[{"token":"…","on":[{"form":"bearer","host":"api.anthropic.com","paths":["/v1/messages"]}]}]}
+```
+
+The controller forwards the header to the jail, which hands the tokens to the session's egress
+gateway before the command starts. They stay in the jail's memory until the VM ends; a newer token
+for a host replaces that host's older ones, and an exec without the header changes nothing. The
+profile's `egress.allow` decides first: a token for a host it does not list is not kept.
+
+On a host with a kept token, a request to a named path, whatever its query string, whose
+`Authorization` is `Bearer dekopon-placeholder.<host>` leaves over HTTPS with the real token. Every
+other request to that host is a 403, `refused:credential` in telemetry: another path, plain HTTP, no
+placeholder, another token, or the placeholder beside a cookie or an `*api-key` header, which could
+carry the VM's files to another account. In the guest, `claude` sends that placeholder for
+`api.anthropic.com` when the command set no login or base URL.
+
+A header that cannot be honoured whole is a 400 `not_executed` whose reason lists every problem, and
+no VM boots: a token that names no paths, a token in a form other than `bearer`, cookies, a grant,
+an unknown field, or two tokens for one host and path. There is no `x-dekopon-egress-return` answer.
+
 `GET /v1/sessions/{id}/artifacts` lists `{path, bytes, sha256}` for an already-booted,
 owned session. `GET /v1/sessions/{id}/artifacts/{path}` streams a file with `sha256`,
 `Content-Length` and `Accept-Ranges: bytes` headers. Encode the entire relative path as
@@ -175,7 +200,8 @@ rotates the CA; its private key stays in memory. Upstream TLS uses WebPKI roots.
 
 HTTP/1.1 and TLS-in-CONNECT are inspected; unsupported protocols fail closed. Each inner Host
 must agree with CONNECT and TLS SNI, and every forwarded request loses W3C trace headers.
-There is no credential injection or HTTP/2. An HTTP/1.1 `GET` carrying `Upgrade: websocket` and a
+The only credential the proxy adds is a [pushed login](#logins-the-guest-never-sees), and there is
+no HTTP/2. An HTTP/1.1 `GET` carrying `Upgrade: websocket` and a
 `Connection: upgrade` token keeps its `Upgrade`, `Connection` and `Sec-WebSocket-*` headers on
 the request and on the upstream's 101, under the same destination and allow-list checks; the
 model route never upgrades, and any other 101 is a 502. After a 101 the proxy splices the two

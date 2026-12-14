@@ -24,6 +24,7 @@ impl Fixture {
             auth.config.auth.clone(),
             CONTROLLER.into(),
             Arc::new(Guest::new("/absent.sock".into())),
+            Logins::new(Vec::new()),
         )
         .await
         .unwrap();
@@ -291,10 +292,14 @@ async fn a_controller_and_jail_prefer_wait_read_returns_the_fake_guests_terminal
     )
     .await
     .unwrap();
-    let (endpoint, requests, state) =
-        endpoint(auth.config.auth.clone(), controller_subject.into(), guest)
-            .await
-            .unwrap();
+    let (endpoint, requests, state) = endpoint(
+        auth.config.auth.clone(),
+        controller_subject.into(),
+        guest,
+        Logins::new(Vec::new()),
+    )
+    .await
+    .unwrap();
     state.mark_ready();
     let mut f = crate::controller::proxy::tests::Fixture::with_jail(
         endpoint.boxed(),
@@ -402,6 +407,7 @@ async fn completion_between_progress_reads_returns_the_result_and_releases_the_c
         auth.config.auth.clone(),
         controller_subject.into(),
         Arc::new(Guest::new(dir.path().join("guest.sock"))),
+        Logins::new(Vec::new()),
     )
     .await
     .unwrap();

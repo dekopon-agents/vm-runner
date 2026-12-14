@@ -49,6 +49,7 @@ impl Gateway {
             Default::default(),
             None,
             models,
+            push::Logins::new(Vec::new()).reader(),
         )
         .await;
         Self {
@@ -373,6 +374,7 @@ async fn datagram_fault_keeps_serving(port_zero: bool, receive_error: bool) {
         omit: Default::default(),
         rollups: Arc::new(Mutex::new(Rollups::new())),
         models: None,
+        logins: push::Logins::new(Vec::new()).reader(),
     };
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()
@@ -616,6 +618,7 @@ async fn tcp_dns_idle_closes_at_ten_seconds_and_activity_resets_the_deadline() {
         omit: Default::default(),
         rollups: Arc::new(Mutex::new(Rollups::new())),
         models: None,
+        logins: push::Logins::new(Vec::new()).reader(),
     };
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()

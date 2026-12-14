@@ -4,6 +4,7 @@ use crate::{
     caller::Caller,
     config::Auth,
     controller::proxy::{Cancellation, CancellationState},
+    egress::push::{Logins, Push},
     guest,
 };
 use poem::{Endpoint, EndpointExt, IntoResponse, Request, http::StatusCode};
@@ -212,6 +213,7 @@ struct Jobs {
 }
 pub(super) struct State {
     guest: Arc<Guest>,
+    logins: Logins,
     ready: Arc<AtomicBool>,
     jobs: Mutex<Jobs>,
     stopping: watch::Sender<bool>,
@@ -223,7 +225,7 @@ impl State {
     pub(super) fn mark_ready(&self) {
         self.ready.store(true, std::sync::atomic::Ordering::Release);
     }
-    fn submit(&self, input: ExecInput) -> poem::Result<Option<Job>> {
+    fn submit(&self, input: ExecInput, push: Option<Push>) -> poem::Result<Option<Job>> {
         let mut jobs = self.jobs.lock().map_err(|error| {
             poem::error::InternalServerError(std::io::Error::other(error.to_string()))
         })?;
@@ -252,6 +254,9 @@ impl State {
             cancel: Arc::new(Notify::new()),
         };
         jobs.entries.push_back(job.clone());
+        if let Some(push) = push {
+            self.logins.keep(push);
+        }
         let cancel = Arc::clone(&job.cancel);
         let guest = Arc::clone(&self.guest);
         let stopping = self.stopping.subscribe();
@@ -391,16 +396,19 @@ impl Api {
     #[oai(path = "/exec", method = "post")]
     async fn exec(
         &self,
+        request: &Request,
         state: poem::web::Data<&Arc<State>>,
         caller: poem::web::Data<&Caller>,
+        #[oai(name = "x-dekopon-egress-push")] _push: Header<Option<String>>,
         Json(input): Json<ExecInput>,
     ) -> poem::Result<ExecResponse> {
         if input.argv.first().is_none_or(String::is_empty) {
             return Err(poem::Error::from_status(StatusCode::BAD_REQUEST));
         }
+        let push = Push::decode(request.headers()).map_err(poem::error::BadRequest)?;
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(input.deadline_ms.into());
-        let Some(job) = state.submit(input)? else {
+        let Some(job) = state.submit(input, push)? else {
             return Ok(ExecResponse::Done(Json(Terminal::NotExecuted(
                 NotExecuted {
                     reason: "quota".into(),
@@ -539,6 +547,7 @@ pub(super) async fn endpoint(
     mut auth: Auth,
     controller_subject: String,
     guest: Arc<Guest>,
+    logins: Logins,
 ) -> super::Result<(
     impl Endpoint<Output = poem::Response>,
     crate::TracedRequests,
@@ -549,6 +558,7 @@ pub(super) async fn endpoint(
     let auth = Authenticator::new(auth).await?;
     let state = Arc::new(State {
         guest,
+        logins,
         ready: Arc::new(AtomicBool::new(false)),
         jobs: Mutex::new(Jobs::default()),
         stopping: watch::channel(false).0,

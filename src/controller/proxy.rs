@@ -382,9 +382,10 @@ impl Controller {
         };
         let response = tokio::select! {
             biased;
+            // Ahead of the hang-up: a 202 that has arrived names a job that only a DELETE can end.
+            response = self.send(reqwest::Method::POST, address.join("exec")?, Some(exec)) => response?,
             // Closing the connection makes the jail end a command whose job ID it has not returned.
             () = caller.disconnected() => return abandoned(),
-            response = self.send(reqwest::Method::POST, address.join("exec")?, Some(exec)) => response?,
         };
         if response.status().as_u16() == 202 {
             let pending: Pending = json(response).await?;

@@ -286,13 +286,14 @@ impl State {
                         let reply = tokio::select! {
                             biased;
                             () = super::stopped(stopping) => return,
+                            // Ahead of the cancel: a command that has already replied finished, and this is its only result.
+                            reply = guest.call::<GuestTerminal>(&request, timeout) => reply,
                             // Dropping the exchange closes the guest connection, which kills the process group.
                             () = cancel.notified() => {
                                 tracing::Span::current().record("vm_runner.exec.outcome", "cancelled");
                                 send.send_replace(Progress::Cancelled);
                                 return;
                             }
-                            reply = guest.call::<GuestTerminal>(&request, timeout) => reply,
                         };
                         let result = match reply {
                             Ok(GuestTerminal::Executed(value)) => {

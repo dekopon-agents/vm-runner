@@ -162,7 +162,8 @@ const LONG: &str = "echo kept > kept; sleep 600 & echo $$ $! > pids; wait";
 async fn cancelling_a_job_ends_its_process_group_and_the_next_command_finds_the_files() {
     let stack = Stack::new().await;
     // The browser runs like this: started by an earlier command, in a session of its own.
-    let detach = r#"perl -MPOSIX -e 'exit if fork; setsid; open F, ">", "detached"; print F "$$\n"; close F; exec "sleep", "600"' </dev/null >/dev/null 2>&1"#;
+    // The command outlasts the detach, or its closing group kill could still reach the child.
+    let detach = r#"perl -MPOSIX -e 'exit if fork; setsid; open F, ">", "detached"; print F "$$\n"; close F; exec "sleep", "600"' </dev/null >/dev/null 2>&1; until [ -s detached ]; do sleep 0.05; done"#;
     let started = stack.exec(detach, 25_000).send().await.unwrap();
     assert_eq!(started.json::<Value>().await.unwrap()["exitCode"], 0);
     let detached = stack.pids("detached", 1).await[0];
@@ -248,6 +249,66 @@ async fn cancelling_a_finished_job_says_so_and_leaves_its_result_to_read() {
             (StatusCode::OK, json!({"state":"finished"}).to_string())
         );
     }
+    assert_eq!(
+        stack.read(&job).await,
+        json!({"outcome":"executed","exitCode":0,"stdout":"done\n","stderr":"","truncated":false})
+    );
+    stack.close().await;
+}
+
+// Holds the exec worker at the start of a poll, so a test decides what is ready when it runs.
+struct WorkerGate {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    held: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl<S> tracing_subscriber::Layer<S> for WorkerGate
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_enter(&self, id: &tracing::span::Id, context: tracing_subscriber::layer::Context<'_, S>) {
+        let worker = context.metadata(id).is_some_and(|span| {
+            span.fields()
+                .field("vm_runner.exec.queue_wait_ms")
+                .is_some()
+        });
+        if worker && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.held.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_that_arrives_with_the_reply_leaves_the_finished_result_to_read() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (held, mut worker_held) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let _default =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(WorkerGate {
+            armed: Arc::clone(&armed),
+            held,
+            release: Mutex::new(released),
+        }));
+    let stack = Stack::new().await;
+    let job = stack.pending("echo $$ > pids; sleep 2; echo done").await;
+    stack.pids("pids", 1).await;
+
+    // The guest's reply is the only thing that wakes the worker, so it is held with the reply ready.
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), worker_held.recv())
+        .await
+        .expect("the reply must wake the worker")
+        .unwrap();
+    let cancel = Arc::clone(&stack.state.jobs.lock().unwrap().entries[0].cancel);
+    cancel.notify_one();
+    release.send(()).unwrap();
+
+    assert_eq!(
+        stack.cancel(&job, &stack.token).await,
+        (StatusCode::OK, json!({"state":"finished"}).to_string())
+    );
     assert_eq!(
         stack.read(&job).await,
         json!({"outcome":"executed","exitCode":0,"stdout":"done\n","stderr":"","truncated":false})

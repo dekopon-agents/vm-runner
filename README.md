@@ -107,12 +107,13 @@ later read of it is 404. `DELETE /v1/jobs/{jobId}` kills one command's process g
 keeps the session, its files and its detached browser; the next exec then runs. It returns 200
 `{"state":"cancelled"}` and removes the controller handle, so a later read or cancel is 404; a
 reader already waiting on the job gets `not_executed` with reason `cancelled`. A job that had
-already ended returns 200 `{"state":"finished"}` and keeps its result for `GET`. Ending a running
+already ended, or whose reply arrives with the cancel, returns 200 `{"state":"finished"}` and keeps
+its result, which may be `unknown`, for `GET`. Ending a running
 command needs a guest agent with the 1,200-second exec deadline (the published `guest-v0.9.0` is
 older) and a jail image with this route; otherwise the cancel is a 502 and the command runs on.
 A caller that disconnects or half-closes before `exec` answers also ends its command, or keeps it
 from being dispatched after a boot. Disconnecting from a job read cancels nothing. If the connection
-breaks after the 202 was sent, the job runs to its deadline or the session's end.
+breaks while the 202 is on its way or later, the job can run to its deadline or the session's end.
 Retirement drops all jobs for the session. Polling never refreshes session activity. Terminal boot failure retires
 the reservation and returns 200 `not_executed` with reason `boot_failure`; a failed pod,
 owner reference or config Secret create after the pod name is recorded, and a recorded pod

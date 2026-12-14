@@ -98,3 +98,61 @@ async fn a_caller_that_hangs_up_as_its_job_id_arrives_cancels_that_job_once() {
     f.tasks.shutdown().await;
     auth.tasks.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_caller_gone_before_a_received_job_id_is_read_still_cancels_that_job() {
+    let mut auth = crate::tests::Fixture::new().await;
+    let answered = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (answering, requests) = (Arc::clone(&answered), Arc::clone(&seen));
+    let jail = poem::endpoint::make_sync(move |request: poem::Request| {
+        let path = request.uri().path().to_owned();
+        if path == "/healthz" {
+            return "ok".into_response();
+        }
+        requests
+            .lock()
+            .unwrap()
+            .push(format!("{} {path}", request.method()));
+        if path != "/exec" {
+            return poem::web::Json(json!({"state":"cancelled"})).into_response();
+        }
+        answering.notify_one();
+        poem::web::Json(json!({"outcome":"unknown","jobId":"remote-id"}))
+            .with_status(poem::http::StatusCode::ACCEPTED)
+            .into_response()
+    });
+    let mut claims = auth.claims();
+    claims["sub"] = json!("system:serviceaccount:runner:controller");
+    claims["aud"] = json!(["vm-runner-jail"]);
+    let token = auth.token(&claims, "ec");
+    let mut f = Fixture::with_jail(
+        jail.map_to_response().boxed(),
+        token,
+        auth.config.auth.clone(),
+    )
+    .await;
+    let id = f.session();
+    let (connected, caller) = Caller::connect();
+    let command = exec();
+    let mut submit = Box::pin(f.controller.submit(SUBJECT, &id, &command, &caller));
+    tokio::select! {
+        biased;
+        () = answered.notified() => {}
+        _ = &mut submit => panic!("the submit must still be waiting on the jail"),
+    }
+    // Nothing polls the submit while its 202 arrives, so it next runs with both events ready.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(connected);
+    assert!(matches!(
+        submit.await.unwrap(),
+        ExecResponse::Complete(Json(ExecResult::NotExecuted(ref refused))) if refused.reason == "cancelled"
+    ));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["POST /exec", "DELETE /jobs/remote-id"]
+    );
+    assert!(f.controller.jobs.lock().unwrap().is_empty());
+    f.tasks.shutdown().await;
+    auth.tasks.shutdown().await;
+}

@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use super::*;
+mod cancel;
 mod resilience;
 mod wait;
 use base64::{
@@ -161,9 +162,9 @@ impl Fixture {
         let stalling = Arc::clone(&stall_job_body);
         if let Some((endpoint, _, _)) = jail {
             tasks.spawn(async move {
-                poem::Server::new_with_acceptor(
+                poem::Server::new_with_acceptor(crate::caller::DropsHungUp(
                     poem::listener::TcpAcceptor::from_tokio(listener).unwrap(),
-                )
+                ))
                 .run(endpoint)
                 .await
                 .unwrap();
@@ -320,6 +321,12 @@ impl Fixture {
             panic!("new session")
         };
         session.session_id
+    }
+}
+impl Controller {
+    async fn exec(&self, subject: &str, id: &str, exec: &Exec) -> Result<ExecResponse, Error> {
+        let (_connected, caller) = Caller::connect();
+        self.submit(subject, id, exec, &caller).await
     }
 }
 fn exec() -> Exec {

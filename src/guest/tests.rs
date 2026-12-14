@@ -23,6 +23,48 @@ pub(crate) async fn serve_one(stream: impl AsyncRead + AsyncWrite + Unpin) -> Re
     guest.serve(stream).await
 }
 
+// Serves Firecracker's vsock handshake and every later connection from one guest and one home.
+pub(crate) async fn serve_vsock(listener: tokio::net::UnixListener, home: PathBuf) {
+    let guest = std::sync::Arc::new(Guest {
+        artifacts: home.join("artifacts"),
+        home,
+        identity: None,
+        exec: Mutex::new(()),
+    });
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let guest = std::sync::Arc::clone(&guest);
+        connections.spawn(async move {
+            let mut hello = [0; 13];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(&hello, b"CONNECT 1024\n");
+            stream.write_all(b"OK 1234\n").await.unwrap();
+            guest.serve(stream).await.unwrap();
+        });
+    }
+}
+
+pub(crate) async fn ended(pid: u32) {
+    timeout(Duration::from_secs(5), async {
+        while running(pid).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("process {pid} is still running"));
+}
+
+pub(crate) async fn running(pid: u32) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .await
+        .unwrap();
+    let state = String::from_utf8(output.stdout).unwrap();
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
 async fn send(stream: &mut DuplexStream, request: Value) {
     let bytes = serde_json::to_vec(&request).unwrap();
     stream.write_u32(bytes.len() as u32).await.unwrap();
@@ -221,22 +263,7 @@ async fn deadline_kills_the_child_and_its_grandchild() {
     assert_eq!(response["timedOut"], true);
     assert_eq!(response["outcome"], "executed");
     for pid in pids {
-        timeout(Duration::from_secs(10), async {
-            loop {
-                let output = Command::new("ps")
-                    .args(["-o", "stat=", "-p", &pid.to_string()])
-                    .output()
-                    .await
-                    .unwrap();
-                let state = String::from_utf8(output.stdout).unwrap();
-                if state.trim().is_empty() || state.trim().starts_with('Z') {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        ended(pid).await;
     }
 }
 

@@ -29,12 +29,11 @@ impl Fixture {
         .unwrap();
         let id = uuid::Uuid::now_v7();
         let (sender, progress) = watch::channel(Progress::Running);
-        state
-            .jobs
-            .lock()
-            .unwrap()
-            .entries
-            .push_back(Job { id, progress });
+        state.jobs.lock().unwrap().entries.push_back(Job {
+            id,
+            progress,
+            cancel: Arc::new(Notify::new()),
+        });
         Self {
             client: Arc::new(
                 TestClient::new(endpoint.boxed())

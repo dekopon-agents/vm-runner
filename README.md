@@ -103,8 +103,18 @@ globally; a full map refuses exec before dispatch. `deadlineMs` must be 1000–2
 `GET /v1/jobs/{jobId}` accepts `Prefer: wait=N` for 1–25 integer seconds and reports honoured waits with `Preference-Applied: wait=N`; omit the wait preference for an immediate read.
 A jail's terminal unknown job returns 200 `not_executed` with reason `unknown`. Every
 terminal job read, executed, `not_executed` or `unknown`, removes the controller handle, and a
-later read of it is 404. Retirement drops all jobs for the session. Polling never refreshes
-session activity. Terminal boot failure retires
+later read of it is 404. `DELETE /v1/jobs/{jobId}` kills one command's process group and
+keeps the session, its files and its detached browser; the next exec then runs. It returns 200
+`{"state":"cancelled"}` and removes the controller handle, so a later read or cancel is 404; a
+reader already waiting on the job gets `not_executed` with reason `cancelled`. A job that had
+already ended, or whose reply arrives with the cancel, returns 200 `{"state":"finished"}` and keeps
+its result, which may be `unknown`, for `GET`. Ending a running
+command needs a guest agent with the 1,200-second exec deadline (the published `guest-v0.9.0` is
+older) and a jail image with this route; otherwise the cancel is a 502 and the command runs on.
+A caller that disconnects or half-closes before `exec` answers also ends its command, or keeps it
+from being dispatched after a boot. Disconnecting from a job read cancels nothing. If the connection
+breaks while the 202 is on its way or later, the job can run to its deadline or the session's end.
+Retirement drops all jobs for the session. Polling never refreshes session activity. Terminal boot failure retires
 the reservation and returns 200 `not_executed` with reason `boot_failure`; a failed pod,
 owner reference or config Secret create after the pod name is recorded, and a recorded pod
 Kubernetes reports not found, are boot failures. Other transport, health and Kubernetes errors
@@ -141,7 +151,7 @@ fsGroup 1000. An owned Secret contains selected profile/shape/telemetry configur
 the controller token itself is never copied into the pod. Project `jails.tokenFile` with
 `controllerAudience`; it is reread on every C7 request. Jail readiness uses TCP plus an
 authenticated health check. The 60-second boot window starts at successful init completion,
-not pod creation. GETs and exec/boot use separate workers, leaving reads and
+not pod creation. GETs and job cancels use a separate worker from exec/boot, leaving them and
 health/whoami/session admission responsive. Credential volumes declare mode 0400.
 The jail root filesystem is read-only; runtime files use emptyDir, with a separate 16 MiB
 console volume. Pods have a 60-second termination grace period and request

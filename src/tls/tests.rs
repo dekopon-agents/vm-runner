@@ -85,6 +85,85 @@ async fn health_stream(tcp: tokio::net::TcpStream, connector: &TlsConnector, pai
 }
 
 #[tokio::test]
+async fn controller_listeners_tell_a_request_that_its_client_hung_up() {
+    enum Client {
+        Http1,
+        Http1Tls,
+        Http2,
+    }
+    let ca = Authority::new();
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pair(dir.path(), &ca.pair()).await;
+    let mut fixture = Fixture::new().await;
+    fixture.config.listen = "127.0.0.1:0".parse().unwrap();
+    for client in [Client::Http1, Client::Http1Tls, Client::Http2] {
+        fixture.config.tls = matches!(client, Client::Http1Tls).then(|| files.clone());
+        let listener = fixture.config.controller_listener().await.unwrap();
+        let acceptor = listener.into_acceptor().await.unwrap();
+        let address = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let (events, mut seen) = tokio::sync::mpsc::channel(2);
+        let (endpoint, requests) = crate::traced(
+            poem::endpoint::make(move |request: poem::Request| {
+                let events = events.clone();
+                async move {
+                    let caller = request.extensions().get::<crate::caller::Caller>().unwrap();
+                    assert!(!caller.hung_up());
+                    events.send("started").await.unwrap();
+                    caller.disconnected().await;
+                    events.send("hung up").await.unwrap();
+                }
+            }),
+            1,
+        );
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(poem::Server::new_with_acceptor(acceptor).run(endpoint));
+        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = b"POST /exec HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        let started = Some("started");
+        match client {
+            Client::Http1 => {
+                let mut stream = tcp;
+                stream.write_all(request).await.unwrap();
+                assert_eq!(seen.recv().await, started);
+            }
+            Client::Http1Tls => {
+                let connector = ca.connector(&rustls::version::TLS13);
+                let name = "localhost".try_into().unwrap();
+                let mut stream = connector.connect(name, tcp).await.unwrap();
+                stream.write_all(request).await.unwrap();
+                assert_eq!(seen.recv().await, started);
+            }
+            Client::Http2 => {
+                let (mut sender, connection) = hyper::client::conn::http2::handshake(
+                    hyper_util::rt::TokioExecutor::new(),
+                    hyper_util::rt::TokioIo::new(tcp),
+                )
+                .await
+                .unwrap();
+                // This connection outlives the request, so only the stream reset reports the hang-up.
+                server.spawn(async move {
+                    connection.await.unwrap();
+                    Ok(())
+                });
+                let request = hyper::Request::post(format!("http://{address}/exec"))
+                    .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+                    .unwrap();
+                tokio::select! {
+                    _ = sender.send_request(request) => panic!("the request must stay open"),
+                    event = seen.recv() => assert_eq!(event, started),
+                }
+                assert!(sender.ready().now_or_never().is_some());
+            }
+        }
+        let event = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
+        assert_eq!(event.expect("the worker must learn of it"), Some("hung up"));
+        requests.drain().await.unwrap();
+        server.shutdown().await;
+    }
+    fixture.tasks.shutdown().await;
+}
+
+#[tokio::test]
 async fn controller_tls_trusts_test_ca_serves_health_and_refuses_plaintext() {
     let ca = Authority::new();
     let pair = ca.pair();

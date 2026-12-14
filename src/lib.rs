@@ -1,5 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::disallowed_methods))]
 mod auth;
+mod caller;
 pub mod config;
 mod controller;
 pub mod egress;
@@ -389,16 +390,23 @@ fn endpoint(
                         if req.uri().path().starts_with("/v1/sessions/")
                             || req.uri().path().starts_with("/v1/jobs/") =>
                     {
-                        std::sync::Arc::clone(if req.method() == poem::http::Method::GET {
-                            &controller.reads
-                        } else {
-                            &controller.execution
-                        })
+                        // A job cancel must not queue behind another exec or a cold boot.
+                        std::sync::Arc::clone(
+                            if req.method() == poem::http::Method::GET
+                                || req.uri().path().starts_with("/v1/jobs/")
+                            {
+                                &controller.reads
+                            } else {
+                                &controller.execution
+                            },
+                        )
                     }
                     _ => admission,
                 };
                 // Admit before creating the span so cancellation cannot queue an unbounded export.
                 let permit = job_wait::JobWait::admit(wait, admission).await?;
+                let (_connected, caller) = caller::Caller::connect();
+                req.extensions_mut().insert(caller);
                 let runtime = tokio::runtime::Handle::current();
                 let dispatch = tracing::dispatcher::get_default(Clone::clone);
                 // The worker owns the entire request so cancellation cannot export on Tokio.
@@ -477,7 +485,7 @@ impl TracedRequests {
     }
     pub async fn drain(self) -> Result<(), tokio::sync::AcquireError> {
         let _exec_idle = self.admission[0].acquire_many(self.capacity).await?;
-        let _get_idle = self.admission[1].acquire_many(self.capacity).await?;
+        let _read_idle = self.admission[1].acquire_many(self.capacity).await?;
         if let Ok(mut rollups) = self.rollups.lock() {
             let batch = rollups.flush();
             drop(rollups);
@@ -502,12 +510,15 @@ pub(crate) fn traced(
     };
     let endpoint = endpoint.map_to_response().around(move |ep, mut req| {
         let rollups = std::sync::Arc::clone(&rollups);
-        let admission =
-            std::sync::Arc::clone(&admission[usize::from(req.method() == poem::http::Method::GET)]);
+        let admission = std::sync::Arc::clone(
+            &admission[usize::from(req.method() != poem::http::Method::POST)],
+        );
         async move {
             let wait = job_wait::JobWait::prepare(&mut req, Origin::Jail)?;
             // Admit before creating the span so cancellation cannot queue an unbounded export.
             let permit = job_wait::JobWait::admit(wait, admission).await?;
+            let (_connected, caller) = caller::Caller::connect();
+            req.extensions_mut().insert(caller);
             let runtime = tokio::runtime::Handle::current();
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
             // The worker owns the entire request so cancellation cannot export on Tokio.

@@ -1,5 +1,6 @@
 use super::*;
 use futures_util::FutureExt as _;
+mod cancel;
 mod wait;
 use crate::jail::client::Error as GuestError;
 use serde_json::json;
@@ -334,7 +335,7 @@ async fn guest_streams_and_reason_are_capped_at_64_kib_with_truncated_in_exec_an
 }
 
 #[tokio::test]
-async fn get_answers_while_all_exec_admission_capacity_is_saturated() {
+async fn job_reads_and_cancels_answer_while_all_exec_admission_capacity_is_saturated() {
     let fixture = crate::tests::Fixture::new().await;
     let mut claims = fixture.claims();
     claims["sub"] = json!(CONTROLLER);
@@ -376,8 +377,9 @@ async fn get_answers_while_all_exec_admission_capacity_is_saturated() {
         () = async {
             client.get("/healthz").header("Authorization", &token).send().await.assert_status_is_ok();
             client.get(format!("/jobs/{id}")).header("Authorization", &token).send().await.assert_json(json!({"state":"running"})).await;
+            client.delete(format!("/jobs/{}", uuid::Uuid::now_v7())).header("Authorization", &token).send().await.assert_status(StatusCode::NOT_FOUND);
         } => (),
-        result = posts.join_next() => panic!("GET queued behind exec: {:?}", result.unwrap().unwrap().0.status()),
+        result = posts.join_next() => panic!("a read or cancel queued behind exec: {:?}", result.unwrap().unwrap().0.status()),
     }
     for mut stream in streams {
         guest::write_frame(
@@ -798,6 +800,7 @@ async fn job_capacity_refuses_active_work_and_evicts_only_non_running_records() 
         jobs.entries.push_back(Job {
             id: uuid::Uuid::now_v7(),
             progress,
+            cancel: Arc::new(Notify::new()),
         });
     }
     let evicted = jobs.entries[0].id;
@@ -817,7 +820,7 @@ async fn job_capacity_refuses_active_work_and_evicts_only_non_running_records() 
     };
     assert!(state.submit(input()).unwrap().is_none());
     senders[0].send_replace(Progress::Unknown);
-    let Job { id, progress } = state.submit(input()).unwrap().unwrap();
+    let Job { id, progress, .. } = state.submit(input()).unwrap().unwrap();
     state.drain().await.unwrap();
     assert!(matches!(*progress.borrow(), Progress::Unknown));
     let jobs = state.jobs.lock().unwrap();

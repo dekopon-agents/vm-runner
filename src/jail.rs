@@ -361,9 +361,10 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                 let guest = Arc::new(client::Guest::new(work.join("guest.sock")));
                 let (endpoint, requests, state) =
                     api::endpoint(config.auth, controller_subject, Arc::clone(&guest)).await?;
-                let acceptor = poem::listener::TcpListener::bind("0.0.0.0:8080")
-                    .into_acceptor()
-                    .await?;
+                let acceptor =
+                    crate::caller::DropsHungUp(poem::listener::TcpListener::bind("0.0.0.0:8080"))
+                        .into_acceptor()
+                        .await?;
                 Ok((image, work, guest, endpoint, requests, state, acceptor))
             })
             .await?;

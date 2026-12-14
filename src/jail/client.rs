@@ -41,6 +41,11 @@ impl Guest {
     pub(super) fn exec_deadline_ms(&self) -> u32 {
         self.exec_deadline_ms.load(Ordering::Relaxed)
     }
+    // The guest agent that raised the exec deadline is also the first to end an exec whose
+    // connection closes. An older one runs it to its deadline.
+    pub(super) fn ends_closed_execs(&self) -> bool {
+        self.exec_deadline_ms() > LEGACY_EXEC_DEADLINE_MS
+    }
     #[expect(
         clippy::map_err_ignore,
         reason = "Elapsed adds no cause; the owning operation records the typed deadline once"

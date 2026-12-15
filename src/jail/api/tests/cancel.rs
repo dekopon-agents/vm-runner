@@ -37,9 +37,14 @@ impl Stack {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let guest = Arc::new(Guest::new(socket));
         ready_guest(&guest, &listener, probe_reply).await.unwrap();
-        let (jail, requests, state) = endpoint(auth.config.auth.clone(), subject.into(), guest)
-            .await
-            .unwrap();
+        let (jail, requests, state) = endpoint(
+            auth.config.auth.clone(),
+            subject.into(),
+            guest,
+            Logins::new(Vec::new()),
+        )
+        .await
+        .unwrap();
         state.mark_ready();
         let mut controller = crate::controller::proxy::tests::Fixture::with_jail(
             jail.boxed(),

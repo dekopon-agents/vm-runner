@@ -1,6 +1,7 @@
 use super::*;
 use futures_util::FutureExt as _;
 mod cancel;
+mod login;
 mod wait;
 use crate::jail::client::Error as GuestError;
 use serde_json::json;
@@ -115,6 +116,7 @@ async fn jail_refuses_a_c4_valid_non_controller_token_as_unknown_subject() {
         fixture.config.auth,
         CONTROLLER.into(),
         Arc::new(Guest::new(dir.path().join("absent.sock"))),
+        Logins::new(Vec::new()),
     )
     .await
     .unwrap();
@@ -248,10 +250,14 @@ async fn healthz_returns_503_until_the_guest_is_ready() {
     let path = dir.path().join("guest.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let guest = Arc::new(Guest::new(path));
-    let (endpoint, requests, state) =
-        endpoint(fixture.config.auth, CONTROLLER.into(), Arc::clone(&guest))
-            .await
-            .unwrap();
+    let (endpoint, requests, state) = endpoint(
+        fixture.config.auth,
+        CONTROLLER.into(),
+        Arc::clone(&guest),
+        Logins::new(Vec::new()),
+    )
+    .await
+    .unwrap();
     let client = poem::test::TestClient::new(endpoint);
     let starting = client
         .get("/healthz")
@@ -292,6 +298,7 @@ async fn guest_streams_and_reason_are_capped_at_64_kib_with_truncated_in_exec_an
         fixture.config.auth,
         CONTROLLER.into(),
         Arc::new(Guest::new(path)),
+        Logins::new(Vec::new()),
     )
     .await
     .unwrap();
@@ -348,6 +355,7 @@ async fn job_reads_and_cancels_answer_while_all_exec_admission_capacity_is_satur
         fixture.config.auth,
         CONTROLLER.into(),
         Arc::new(Guest::new(path)),
+        Logins::new(Vec::new()),
     )
     .await
     .unwrap();
@@ -433,9 +441,14 @@ async fn assert_exec_delivered_once(deadline_ms: u32, probe_reply: serde_json::V
         guest::write_frame(&mut stream, &json!({"outcome":"executed","exitCode":0,"stdout":"ok","stderr":"","truncated":false,"durationMs":1})).await.unwrap();
         listener
     });
-    let (endpoint, requests, state) = endpoint(fixture.config.auth, CONTROLLER.into(), guest)
-        .await
-        .unwrap();
+    let (endpoint, requests, state) = endpoint(
+        fixture.config.auth,
+        CONTROLLER.into(),
+        guest,
+        Logins::new(Vec::new()),
+    )
+    .await
+    .unwrap();
     state.mark_ready();
     let client = Arc::new(poem::test::TestClient::new(endpoint));
     tokio::time::pause();
@@ -511,10 +524,14 @@ async fn shutdown_reports_submitted_exec_as_unknown_and_refuses_new_exec() {
     let path = dir.path().join("guest.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let guest = Arc::new(Guest::new(path));
-    let (endpoint, requests, state) =
-        endpoint(fixture.config.auth.clone(), CONTROLLER.into(), guest)
-            .await
-            .unwrap();
+    let (endpoint, requests, state) = endpoint(
+        fixture.config.auth.clone(),
+        CONTROLLER.into(),
+        guest,
+        Logins::new(Vec::new()),
+    )
+    .await
+    .unwrap();
     let client = poem::test::TestClient::new(endpoint)
         .default_header("Authorization", format!("Bearer {token}"));
     let input = json!({"argv":["echo","ok"],"deadlineMs":25_000});
@@ -569,9 +586,14 @@ async fn session_shutdown_drops_the_job_and_reaps_its_guest_process_without_rese
     )
     .await
     .unwrap();
-    let (endpoint, requests, state) = endpoint(auth.config.auth.clone(), CONTROLLER.into(), guest)
-        .await
-        .unwrap();
+    let (endpoint, requests, state) = endpoint(
+        auth.config.auth.clone(),
+        CONTROLLER.into(),
+        guest,
+        Logins::new(Vec::new()),
+    )
+    .await
+    .unwrap();
     let client = poem::test::TestClient::new(endpoint)
         .default_header("Authorization", format!("Bearer {token}"));
     let argv = json!([
@@ -658,6 +680,7 @@ async fn the_jail_api_keeps_named_browser_pages_independent_until_session_delete
         auth.config.auth.clone(),
         subject.into(),
         Arc::new(Guest::new(socket)),
+        Logins::new(Vec::new()),
     )
     .await
     .unwrap();
@@ -806,6 +829,7 @@ async fn job_capacity_refuses_active_work_and_evicts_only_non_running_records() 
     let evicted = jobs.entries[0].id;
     let retained = jobs.entries[1].id;
     let state = State {
+        logins: Logins::new(Vec::new()),
         guest: Arc::new(Guest::new(dir.path().join("absent.sock"))),
         ready: Arc::new(AtomicBool::new(false)),
         jobs: Mutex::new(jobs),
@@ -818,9 +842,9 @@ async fn job_capacity_refuses_active_work_and_evicts_only_non_running_records() 
         stdin: None,
         deadline_ms: 0,
     };
-    assert!(state.submit(input()).unwrap().is_none());
+    assert!(state.submit(input(), None).unwrap().is_none());
     senders[0].send_replace(Progress::Unknown);
-    let Job { id, progress, .. } = state.submit(input()).unwrap().unwrap();
+    let Job { id, progress, .. } = state.submit(input(), None).unwrap().unwrap();
     state.drain().await.unwrap();
     assert!(matches!(*progress.borrow(), Progress::Unknown));
     let jobs = state.jobs.lock().unwrap();

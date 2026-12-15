@@ -326,7 +326,7 @@ impl Fixture {
 impl Controller {
     async fn exec(&self, subject: &str, id: &str, exec: &Exec) -> Result<ExecResponse, Error> {
         let (_connected, caller) = Caller::connect();
-        self.submit(subject, id, exec, &caller).await
+        self.submit(subject, id, exec, None, &caller).await
     }
 }
 fn exec() -> Exec {
@@ -716,4 +716,35 @@ async fn without_models_the_pod_and_jail_config_are_unchanged() {
         .unwrap();
     let guest: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(guest["jails"].get("models").is_none());
+}
+#[tokio::test]
+async fn a_refused_login_is_a_400_before_any_vm_boots_or_command_runs() {
+    use crate::egress::push::{
+        HEADER,
+        tests::{bearer, header},
+    };
+    let mut auth = crate::tests::Fixture::new().await;
+    let mut f = Fixture::new().await;
+    let client = poem::test::TestClient::new(f.api_endpoint(&auth).await);
+    let response = client
+        .post(format!("/v1/sessions/{}/exec", f.session()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", auth.token(&auth.claims(), "ec")),
+        )
+        .header(
+            HEADER,
+            header(&bearer("made-up", "api.example", &Value::Null)),
+        )
+        .body_json(&json!({"argv":["echo","ok"],"stdin":"input","deadlineMs":1000}))
+        .send()
+        .await;
+    response.assert_status(poem::http::StatusCode::BAD_REQUEST);
+    response
+        .assert_json(json!({"outcome":"not_executed","reason":"egress push refused: a token names no paths","truncated":false}))
+        .await;
+    assert!(f.captured.lock().unwrap().is_empty());
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    f.tasks.shutdown().await;
+    auth.tasks.shutdown().await;
 }

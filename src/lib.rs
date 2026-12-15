@@ -638,6 +638,13 @@ fn record_route(result: &poem::Result<poem::Response>) -> String {
     tracing::Span::current().record("http.route", &route);
     route
 }
+pub fn server<L: poem::listener::Listener>(listener: L) -> poem::Server<L, std::convert::Infallible>
+where
+    L::Acceptor: 'static,
+{
+    // Poem's 16 KiB default for all headers together refuses a full-size egress push over HTTP/2.
+    poem::Server::new(listener).http2_max_header_list_size(32 * 1024)
+}
 /// Stop admission on either terminal interruption or pod termination.
 /// Callers drain their requests before shutting down (and flushing) telemetry.
 pub async fn shutdown_signal() {

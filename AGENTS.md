@@ -23,7 +23,10 @@ the design; read the section your change touches.
 - Identity is launcher metadata or a verified bearer JWT, never something the guest sends.
 - Egress fails closed: every resolved address is global unicast unless a profile's
   `egress.allowPrivate` names it, the origin allow-list still applies, and unsupported protocols are
-  refused. The proxy injects no credentials and strips W3C trace headers.
+  refused. The proxy strips W3C trace headers.
+- The only credential the proxy adds is a bearer login pushed with an exec, over HTTPS, in place of
+  the guest's placeholder, on the host and exact paths the push names. It lives in the jail's memory
+  and never reaches the guest, a response, a log or a span.
 - The guest holds no credential. The image pins every download by version and per-arch sha256.
 
 ## Build and verify

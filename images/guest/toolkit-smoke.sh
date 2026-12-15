@@ -15,6 +15,19 @@ bash -euc '
     }
     . /usr/local/bin/claude
 ' claude --version >/dev/null
+claude_login() {
+    env "$@" bash -euc '
+        exec() { printenv | grep -E "^(ANTHROPIC|CLAUDE_CODE_OAUTH)_"; }
+        . /usr/local/bin/claude
+    ' claude
+}
+placeholder=CLAUDE_CODE_OAUTH_TOKEN=dekopon-placeholder.api.anthropic.com
+[ "$(claude_login)" = "$placeholder" ]
+[ "$(claude_login CLAUDE_CODE_OAUTH_TOKEN=)" = "$placeholder" ]
+for own in CLAUDE_CODE_OAUTH_TOKEN=own CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3 ANTHROPIC_AUTH_TOKEN=own \
+    ANTHROPIC_API_KEY=own ANTHROPIC_BASE_URL=http://models.vm.internal; do
+    [ "$(claude_login "$own")" = "$own" ]
+done
 uv --version | grep -Ex 'uv 0\.12\.21( \([^)]*\))?'
 [ "$(pi --version)" = 1.2.0 ]
 node /opt/pi/sse-smoke.cjs /opt/pi/node_modules/openai/core/streaming.js /home/jail/.pi-proxy/response.sse

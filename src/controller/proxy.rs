@@ -1,5 +1,6 @@
 use super::*;
-use crate::{caller::Caller, job_wait::JobWait};
+use crate::{caller::Caller, egress::push, job_wait::JobWait};
+use poem::http::HeaderValue;
 use poem_openapi::{
     OpenApi, Union,
     param::{Header, Path},
@@ -305,11 +306,14 @@ impl Controller {
         &self,
         method: reqwest::Method,
         url: url::Url,
-        exec: Option<&Exec>,
+        exec: Option<(&Exec, Option<&HeaderValue>)>,
     ) -> Result<reqwest::Response, Error> {
         let mut request = self.request(method, url).await?;
-        if let Some(exec) = exec {
+        if let Some((exec, push)) = exec {
             request = request.json(exec);
+            if let Some(push) = push {
+                request = request.header(push::HEADER, push);
+            }
         }
         Ok(request.send().await?)
     }
@@ -318,6 +322,7 @@ impl Controller {
         subject: &str,
         id: &str,
         exec: &Exec,
+        push: Option<&HeaderValue>,
         caller: &Caller,
     ) -> Result<ExecResponse, Error> {
         let (key, session) = self.session(subject, id)?;
@@ -383,7 +388,7 @@ impl Controller {
         let response = tokio::select! {
             biased;
             // Ahead of the hang-up: a 202 that has arrived names a job that only a DELETE can end.
-            response = self.send(reqwest::Method::POST, address.join("exec")?, Some(exec)) => response?,
+            response = self.send(reqwest::Method::POST, address.join("exec")?, Some((exec, push))) => response?,
             // Closing the connection makes the jail end a command whose job ID it has not returned.
             () = caller.disconnected() => return abandoned(),
         };
@@ -550,6 +555,7 @@ impl Api {
         state: poem::web::Data<&Arc<crate::State>>,
         caller: poem::web::Data<&Caller>,
         id: Path<String>,
+        #[oai(name = "x-dekopon-egress-push")] _push: Header<Option<String>>,
         body: Json<Exec>,
     ) -> Result<ExecResponse, ResponseError> {
         let subject = match state.authenticate(request).await {
@@ -559,6 +565,10 @@ impl Api {
         if body.argv.first().is_none_or(String::is_empty) {
             return Ok(ExecResponse::Invalid(Json(refused("invalid exec request"))));
         }
+        if let Err(error) = push::Push::decode(request.headers()) {
+            return Ok(ExecResponse::Invalid(Json(refused(&error.to_string()))));
+        }
+        let push = request.headers().get(push::HEADER);
         let span = tracing::info_span!(
             target: crate::config::Category::VmExec.target(), "vm_runner.exec",
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
@@ -569,7 +579,7 @@ impl Api {
             error = tracing::field::Empty
         );
         let result = controller(&state)?
-            .submit(&subject, &id, &body, &caller)
+            .submit(&subject, &id, &body, push, &caller)
             .instrument(span.clone())
             .await;
         if let Err(e) = &result {

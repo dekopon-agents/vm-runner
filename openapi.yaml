@@ -167,6 +167,13 @@ paths:
         required: true
         deprecated: false
         explode: true
+      - name: x-dekopon-egress-push
+        schema:
+          type: string
+        in: header
+        required: false
+        deprecated: false
+        explode: true
       requestBody:
         content:
           application/json; charset=utf-8:
@@ -596,6 +603,14 @@ paths:
                 type: string
   /exec:
     post:
+      parameters:
+      - name: x-dekopon-egress-push
+        schema:
+          type: string
+        in: header
+        required: false
+        deprecated: false
+        explode: true
       requestBody:
         content:
           application/json; charset=utf-8:

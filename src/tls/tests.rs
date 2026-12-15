@@ -164,6 +164,39 @@ async fn controller_listeners_tell_a_request_that_its_client_hung_up() {
 }
 
 #[tokio::test]
+async fn a_full_size_egress_push_fits_the_controllers_http2_header_bound() {
+    struct Bound(poem::listener::TcpAcceptor);
+    impl Listener for Bound {
+        type Acceptor = poem::listener::TcpAcceptor;
+        async fn into_acceptor(self) -> io::Result<Self::Acceptor> {
+            Ok(self.0)
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = poem::listener::TcpAcceptor::from_tokio(listener).unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let endpoint = poem::endpoint::make_sync(|_| "reached");
+        crate::server(Bound(acceptor)).run(endpoint).await.unwrap();
+    });
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tasks.spawn(async move { connection.await.unwrap() });
+    let request = hyper::Request::post(format!("http://{address}/v1/sessions/id/exec"))
+        .header("x-dekopon-egress-push", "x".repeat(16_384))
+        .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+        .unwrap();
+    assert_eq!(sender.send_request(request).await.unwrap().status(), 200);
+    tasks.shutdown().await;
+}
+
+#[tokio::test]
 async fn controller_tls_trusts_test_ca_serves_health_and_refuses_plaintext() {
     let ca = Authority::new();
     let pair = ca.pair();

@@ -689,6 +689,9 @@ impl Engine {
             .or_else(|| header_host.as_ref().map(|h| h.host()))
             .unwrap_or("");
         let host = host.to_owned();
+        if !host.is_empty() {
+            record.host.set(Some(host.clone()));
+        }
         let url = if req.method() == hyper::Method::CONNECT {
             format!("https://{}/", req.uri())
         } else if req.uri().scheme().is_some() {
@@ -850,7 +853,7 @@ impl Engine {
                         .server_name()
                         .ok_or(RefusalError)?
                         .to_owned();
-                    record.host = Some(sni.clone());
+                    *record.host.get_mut() = Some(sni.clone());
                     let server = self.ca.server(&sni)?;
                     if let Some(t) = &mut tunnel {
                         t.sni = Some(sni);
@@ -865,7 +868,7 @@ impl Engine {
                         Err(error) => {
                             record.request.set(true);
                             let exchange = Exchange::new(
-                                record.host.as_deref().unwrap_or(""),
+                                record.host.get_mut().as_deref().unwrap_or(""),
                                 Some(443),
                                 "",
                                 "https://",
@@ -882,7 +885,7 @@ impl Engine {
                 }
                 Ok(Classified::Http(buffered)) => Box::new(buffered),
                 Ok(Classified::Refuse) => {
-                    protocol_refusal(record.host.as_deref(), &self.rollups);
+                    protocol_refusal(record.host.get_mut().as_deref(), &self.rollups);
                     return Ok(());
                 }
                 Ok(Classified::Closed) => return Ok(()),
@@ -928,7 +931,7 @@ impl Engine {
                     return Ok(());
                 }
             };
-            record.host = Some(next.authority.host().to_owned());
+            *record.host.get_mut() = Some(next.authority.host().to_owned());
             // CONNECT's envelope is complete; the inner byte stream has its own gate.
             record.request.set(false);
             tunnel = Some(next);
@@ -1068,8 +1071,10 @@ impl Engine {
                         let mut record = ConnectionRecord::default();
                         if let Err(error) = runtime.block_on(engine.bounded_connection(Box::new(stream), &mut record, started, protocol)) {
                             if matches!(protocol, gateway::Protocol::Http) { record.failed(&engine.rollups); }
+                            let host = record.host.get_mut().as_deref().map(cut);
                             tracing::warn!(name: "egress.connect.failed", target: crate::config::Category::EgressConnect.target(), {
                                 telemetry.detail = crate::telemetry::detail!(crate::config::Category::EgressConnect), %error,
+                                server.address = host.as_deref(), egress.connect.host_known = host.is_some(),
                             }, "egress connection failed");
                         }
                     }));
@@ -1243,15 +1248,15 @@ impl AsyncWrite for ActiveStream {
 }
 #[derive(Default)]
 struct ConnectionRecord {
-    host: Option<String>,
+    host: Cell<Option<String>>,
     // HTTP/1 requests and this connection's classifier are driven by one worker.
     request: Cell<bool>,
     spliced: Cell<bool>,
 }
 impl ConnectionRecord {
-    fn failed(&self, rollups: &Arc<Mutex<Rollups>>) {
+    fn failed(&mut self, rollups: &Arc<Mutex<Rollups>>) {
         if !self.request.get() {
-            protocol_refusal(self.host.as_deref(), rollups);
+            protocol_refusal(self.host.get_mut().as_deref(), rollups);
         }
     }
 }

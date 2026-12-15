@@ -2415,3 +2415,75 @@ async fn websocket_handshake_values_reach_the_upstream_but_never_spans_or_logs_a
         assert!(!recorded.contains(sentinel.as_str()));
     }
 }
+fn connect_failures(logs: &[LogDataWithResource]) -> Vec<&LogDataWithResource> {
+    logs.iter()
+        .filter(|log| log.record.event_name() == Some("egress.connect.failed"))
+        .collect()
+}
+fn log_value<'a>(
+    log: &'a LogDataWithResource,
+    key: &str,
+) -> Option<&'a opentelemetry::logs::AnyValue> {
+    log.record
+        .attributes_iter()
+        .find_map(|(name, value)| (name.as_str() == key).then_some(value))
+}
+#[tokio::test]
+async fn a_connection_that_idles_out_after_naming_a_host_warns_once_with_that_host() {
+    use opentelemetry::logs::AnyValue;
+    for tunnelled in [false, true] {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let mut egress = local_egress_for_port(port);
+        egress.idle_seconds = 1.try_into().unwrap();
+        let proxy = Proxy::configured(RootCertStore::empty(), egress).await;
+        let mut upstream = None;
+        let mut client = if tunnelled {
+            proxy.tunnel(port).await
+        } else {
+            let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+            client
+                .write_all(
+                    format!(
+                        "GET http://localhost:{port}/ HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            upstream = Some(silent.accept().await.unwrap());
+            client
+        };
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        drop(upstream);
+        let (_, logs) = proxy.finish_with_logs().await;
+        let failures = connect_failures(&logs);
+        assert_eq!(failures.len(), 1, "tunnelled={tunnelled} {failures:?}");
+        assert_eq!(
+            log_value(failures[0], "server.address"),
+            Some(&AnyValue::from("localhost")),
+            "tunnelled={tunnelled} {failures:?}"
+        );
+        assert_eq!(
+            log_value(failures[0], "egress.connect.host_known"),
+            Some(&AnyValue::Boolean(true))
+        );
+    }
+}
+#[tokio::test]
+async fn bytes_that_are_not_http_warn_once_that_no_host_was_known() {
+    use opentelemetry::logs::AnyValue;
+    let proxy = Proxy::new(RootCertStore::empty()).await;
+    let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+    client.write_all(b"X\x01\x02\r\n\r\n").await.unwrap();
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).await.unwrap();
+    let (_, logs) = proxy.finish_with_logs().await;
+    let failures = connect_failures(&logs);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(log_value(failures[0], "server.address"), None);
+    assert_eq!(
+        log_value(failures[0], "egress.connect.host_known"),
+        Some(&AnyValue::Boolean(false))
+    );
+}

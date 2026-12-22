@@ -104,6 +104,7 @@ struct ExchangeData {
     request: Arc<Mutex<RequestMeasure>>,
     response_bytes: u64,
     response_head: BodyHead,
+    sensitive: bool,
     request_text: bool,
     response_text: bool,
     upgrade: bool,
@@ -156,14 +157,14 @@ impl BodyHead {
 }
 pub(super) struct RequestMeasure {
     bytes: u64,
-    head: BodyHead,
+    head: Option<BodyHead>,
     failed: bool,
 }
 impl RequestMeasure {
-    pub(super) fn new() -> Self {
+    fn new(sensitive: bool) -> Self {
         Self {
             bytes: 0,
-            head: BodyHead::new(),
+            head: (!sensitive).then(BodyHead::new),
             failed: false,
         }
     }
@@ -172,8 +173,10 @@ impl RequestMeasure {
     }
     pub(super) fn append(&mut self, bytes: &[u8]) {
         self.bytes = self.bytes.saturating_add(bytes.len() as u64);
-        if tracing::enabled!(target: "egress.exchange", tracing::Level::TRACE) {
-            self.head.append(bytes);
+        if tracing::enabled!(target: "egress.exchange", tracing::Level::TRACE)
+            && let Some(head) = &mut self.head
+        {
+            head.append(bytes);
         }
     }
 }
@@ -186,13 +189,14 @@ impl Exchange {
         method: &str,
         url: &str,
         headers: &hyper::HeaderMap,
-        omit_query: &[OmitName],
+        omit: &crate::config::Omit,
         rollups: Arc<Mutex<Rollups>>,
     ) -> Self {
+        let omit_query = &omit.query_keys;
         let upgrade = headers.contains_key(hyper::header::UPGRADE);
         let parsed = url::Url::parse(url)
             .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"));
+            .filter(|url| !omit.sensitive && matches!(url.scheme(), "http" | "https"));
         let span = tracing::debug_span!(target: "egress.exchange", parent: None, "egress.request",
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::EgressExchange),
             http.request.method = %cut(method), server.address = %cut(host),
@@ -251,7 +255,8 @@ impl Exchange {
                 started: Instant::now(),
                 phase: Phase::Headers,
                 status: None,
-                request: Arc::new(Mutex::new(RequestMeasure::new())),
+                sensitive: omit.sensitive,
+                request: Arc::new(Mutex::new(RequestMeasure::new(omit.sensitive))),
                 response_bytes: 0,
                 response_head: BodyHead::new(),
                 request_text: false,
@@ -269,7 +274,7 @@ impl Exchange {
     }
     pub(super) fn measure(&self) -> Arc<Mutex<RequestMeasure>> {
         self.data.as_ref().map_or_else(
-            || Arc::new(Mutex::new(RequestMeasure::new())),
+            || Arc::new(Mutex::new(RequestMeasure::new(true))),
             |data| Arc::clone(&data.request),
         )
     }
@@ -284,6 +289,9 @@ impl Exchange {
         side: HeaderSide,
         omit: &[OmitName],
     ) {
+        if self.data.as_ref().is_none_or(|data| data.sensitive) {
+            return;
+        }
         if let Some(data) = self.data.as_mut() {
             let text = headers
                 .get(hyper::header::CONTENT_TYPE)
@@ -423,12 +431,11 @@ fn record(data: ExchangeData, outcome: Outcome, error: Option<&str>) {
     let request_bytes = data.request.lock().map_or(0, |measure| {
         if data.request_text
             && tracing::enabled!(target: "egress.exchange", tracing::Level::TRACE)
-            && !measure.head.is_empty()
+            && let Some(head) = &measure.head
+            && !head.is_empty()
         {
-            data.span.record(
-                "http.request.body.head",
-                body_head(&measure.head, measure.bytes),
-            );
+            data.span
+                .record("http.request.body.head", body_head(head, measure.bytes));
         }
         measure.bytes
     });
@@ -464,7 +471,7 @@ fn record(data: ExchangeData, outcome: Outcome, error: Option<&str>) {
         | Outcome::Upgraded => outcome.failed(),
     };
     if failed {
-        let error = error.map(cut_text);
+        let error = error.filter(|_| !data.sensitive).map(cut_text);
         tracing::info!(name: "egress.exchange.failed", target: "egress.exchange", {
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::EgressExchange),
             server.address = %data.host, server.port = data.port.map(i64::from),

@@ -13,6 +13,8 @@ pub(crate) mod artifacts;
 pub(super) enum Error {
     #[error("session or job not found")]
     NotFound,
+    #[error("precondition_failed")]
+    Preconditions(Vec<crate::preconditions::Failure>),
     #[error("jail boot failed: {0}")]
     Boot(&'static str),
     #[error("artifact path refused")]
@@ -117,6 +119,9 @@ struct Executed {
 #[derive(Object, Deserialize)]
 struct ExecRefused {
     reason: String,
+    #[serde(skip)]
+    #[oai(skip_serializing_if_is_none)]
+    preconditions: Option<Vec<crate::preconditions::Failure>>,
     #[serde(default)]
     truncated: bool,
 }
@@ -187,6 +192,7 @@ enum ExecResponse {
 fn refused(reason: &str) -> ExecResult {
     ExecResult::NotExecuted(ExecRefused {
         reason: reason.into(),
+        preconditions: None,
         truncated: false,
     })
 }
@@ -274,7 +280,7 @@ fn job_url(mut jail: url::Url, id: &str) -> Result<url::Url, Error> {
     Ok(jail)
 }
 impl Controller {
-    async fn request(
+    pub(super) async fn request(
         &self,
         method: reqwest::Method,
         url: url::Url,
@@ -322,9 +328,10 @@ impl Controller {
         subject: &str,
         id: &str,
         exec: &Exec,
-        push: Option<&HeaderValue>,
+        headers: &hyper::HeaderMap,
         caller: &Caller,
     ) -> Result<ExecResponse, Error> {
+        let push = headers.get(push::HEADER);
         let (key, session) = self.session(subject, id)?;
         if let Some(stored) = self
             .sessions
@@ -343,16 +350,11 @@ impl Controller {
             let span = tracing::Span::current();
             span.record("vm_runner.exec.outcome", "not-executed");
             span.record("vm_runner.exec.truncated", false);
-            return Ok(ExecResponse::Complete(Json(ExecResult::NotExecuted(
-                ExecRefused {
-                    reason: "job_capacity".into(),
-                    truncated: false,
-                },
-            ))));
+            return Ok(ExecResponse::Complete(Json(refused("job_capacity"))));
         }
         let cold = session.pod.is_none();
         let boot_start = std::time::Instant::now();
-        let boot_result = self.boot(&key, &session).await;
+        let boot_result = self.boot_with(&key, &session, headers).await;
         tracing::Span::current().record(
             "vm_runner.exec.boot_wait_ms",
             if cold {
@@ -362,22 +364,23 @@ impl Controller {
             },
         );
         if let Err(error) = boot_result {
-            if !matches!(error, Error::Boot(_)) {
-                return Err(error);
-            }
-            let span = tracing::Span::current();
-            span.record("vm_runner.exec.outcome", "not-executed");
-            span.record("vm_runner.exec.truncated", false);
-            tracing::warn!(name: "vm_runner.exec.not_started", target: crate::config::Category::VmExec.target(), {
-                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
-                cause = %error,
-            }, "exec not started");
-            return Ok(ExecResponse::Complete(Json(ExecResult::NotExecuted(
-                ExecRefused {
-                    reason: "boot_failure".into(),
+            let result = match error {
+                Error::Preconditions(failures) => ExecResult::NotExecuted(ExecRefused {
+                    reason: "precondition_failed".into(),
                     truncated: false,
-                },
-            ))));
+                    preconditions: Some(failures),
+                }),
+                Error::Boot(_) => {
+                    tracing::warn!(name: "vm_runner.exec.not_started", target: crate::config::Category::VmExec.target(), {
+                        telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
+                        cause = %error,
+                    }, "exec not started");
+                    refused("boot_failure")
+                }
+                other => return Err(other),
+            };
+            record_exec_result(&result);
+            return Ok(ExecResponse::Complete(Json(result)));
         }
         let (key, session) = self.session(subject, id)?;
         let address = self.target(&key, &session).await?;
@@ -553,9 +556,9 @@ impl Api {
         &self,
         request: &poem::Request,
         state: poem::web::Data<&Arc<crate::State>>,
-        caller: poem::web::Data<&Caller>,
         id: Path<String>,
         #[oai(name = "x-dekopon-egress-push")] _push: Header<Option<String>>,
+        #[oai(name = "x-dekopon-vm-precondition")] _preconditions: Header<Option<String>>,
         body: Json<Exec>,
     ) -> Result<ExecResponse, ResponseError> {
         let subject = match state.authenticate(request).await {
@@ -568,7 +571,6 @@ impl Api {
         if let Err(error) = push::Push::decode(request.headers()) {
             return Ok(ExecResponse::Invalid(Json(refused(&error.to_string()))));
         }
-        let push = request.headers().get(push::HEADER);
         let span = tracing::info_span!(
             target: crate::config::Category::VmExec.target(), "vm_runner.exec",
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
@@ -578,8 +580,9 @@ impl Api {
             vm_runner.exec.truncated = tracing::field::Empty,
             error = tracing::field::Empty
         );
+        let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
         let result = controller(&state)?
-            .submit(&subject, &id, &body, push, &caller)
+            .submit(&subject, &id, &body, request.headers(), caller)
             .instrument(span.clone())
             .await;
         if let Err(e) = &result {

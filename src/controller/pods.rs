@@ -1,5 +1,9 @@
 use super::proxy::Error;
 use super::*;
+use crate::{
+    config::Requirements,
+    preconditions::{self, Stage},
+};
 use kube::{
     Resource,
     api::{Patch, PatchParams, PostParams},
@@ -52,6 +56,94 @@ fn boot_window(pod: &Pod, fetch_seconds: u64, now: u64) -> Result<(), Error> {
     }
     Ok(())
 }
+enum Delivery {
+    Unneeded,
+    Verified,
+    Recovered,
+    Delivered,
+}
+
+impl Delivery {
+    fn begin(
+        session: &Session,
+        required: &Requirements,
+        headers: &hyper::HeaderMap,
+    ) -> Result<Self, Error> {
+        if required.is_empty() {
+            preconditions::unused(headers);
+            return Ok(Self::Unneeded);
+        }
+        if session.pod.is_none() {
+            preconditions::verify(required, headers, Stage::Verify, now())
+                .map_err(Error::Preconditions)?;
+            return Ok(Self::Verified);
+        }
+        match session.body.state {
+            SessionState::Pending => Ok(Self::Recovered),
+            SessionState::Ready => {
+                preconditions::unused(headers);
+                Ok(Self::Delivered)
+            }
+        }
+    }
+
+    async fn health(
+        &self,
+        mut response: reqwest::Response,
+        id: &str,
+        required: &Requirements,
+    ) -> Result<Health, Error> {
+        let status = response.status().as_u16();
+        if !matches!(status, 200 | 503) {
+            return Err(Error::Status(status));
+        }
+        if matches!(self, Self::Unneeded) {
+            return Ok(if status == 200 {
+                Health::Ready
+            } else {
+                Health::Starting
+            });
+        }
+        let failed = || Error::Preconditions(preconditions::delivery_failed(required));
+        if response
+            .headers()
+            .get(preconditions::SESSION)
+            .is_none_or(|value| value != id)
+        {
+            return Err(failed());
+        }
+        if status == 200 {
+            return if matches!(self, Self::Verified) {
+                Err(failed())
+            } else {
+                Ok(Health::Ready)
+            };
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > preconditions::WAITING.len() {
+                return Err(failed());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        match body.as_slice() {
+            b"starting" => Ok(Health::Starting),
+            body if body == preconditions::WAITING.as_bytes()
+                && !matches!(self, Self::Delivered) =>
+            {
+                Ok(Health::Awaiting)
+            }
+            _ => Err(failed()),
+        }
+    }
+}
+
+enum Health {
+    Ready,
+    Starting,
+    Awaiting,
+}
+
 struct Starting<'a>(&'a Controller, &'a str);
 impl Drop for Starting<'_> {
     fn drop(&mut self) {
@@ -125,7 +217,49 @@ impl Controller {
         }
         self.address(&pod)?.ok_or(Error::Boot("jail not ready"))
     }
+    #[cfg(test)]
     pub(super) async fn boot(&self, key: &str, session: &Session) -> Result<url::Url, Error> {
+        self.boot_with(key, session, &hyper::HeaderMap::new()).await
+    }
+
+    async fn deliver(
+        &self,
+        address: &url::Url,
+        id: &str,
+        required: &Requirements,
+        headers: &hyper::HeaderMap,
+    ) -> Result<(), Error> {
+        let request = self
+            .request(reqwest::Method::POST, address.join("preconditions")?)
+            .await?;
+        preconditions::verify(required, headers, Stage::Deliver, now())
+            .map_err(Error::Preconditions)?;
+        let mut value = headers
+            .get(preconditions::HEADER)
+            .ok_or(Error::Protocol)?
+            .clone();
+        value.set_sensitive(true);
+        let response = request
+            .header(preconditions::SESSION, id)
+            .header(preconditions::HEADER, value)
+            .send()
+            .await?;
+        if response.status().as_u16() == 400 {
+            preconditions::verify(required, headers, Stage::Deliver, now())
+                .map_err(Error::Preconditions)?;
+        }
+        if response.status().as_u16() != 200 {
+            return Err(Error::Status(response.status().as_u16()));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn boot_with(
+        &self,
+        key: &str,
+        session: &Session,
+        headers: &hyper::HeaderMap,
+    ) -> Result<url::Url, Error> {
         self.sessions
             .lock()
             .expect("session registry poisoned")
@@ -153,6 +287,11 @@ impl Controller {
                     Error::Boot(cause)
                 }
             };
+            let required = &self.config.profiles.0.iter()
+                .find(|(name, _)| name == &session.body.profile)
+                .ok_or(Error::Boot("profile unavailable"))?
+                .1.preconditions;
+            let mut delivery = Delivery::begin(session, required, headers)?;
             let mut pod = if session.pod.is_some() {
                 let pod = self
                     .pods
@@ -229,9 +368,33 @@ impl Controller {
                         .send(reqwest::Method::GET, address.join("healthz")?, None)
                         .await
                     {
-                        Ok(response) if response.status().as_u16() == 200 => break address,
-                        Ok(response) if response.status().as_u16() == 503 => {}
-                        Ok(response) => return Err(Error::Status(response.status().as_u16())),
+                        Ok(response) => {
+                            let id = &session.body.session_id;
+                            match delivery.health(response, id, required).await? {
+                                Health::Ready => {
+                                    if matches!(delivery, Delivery::Recovered) {
+                                        preconditions::unused(headers);
+                                    }
+                                    break address;
+                                }
+                                Health::Starting => {}
+                                Health::Awaiting => {
+                                    boot_window(&pod, fetch_seconds, now())?;
+                                    if matches!(delivery, Delivery::Recovered) {
+                                        preconditions::verify(required, headers, Stage::Verify, now())
+                                            .map_err(Error::Preconditions)?;
+                                    }
+                                    self.deliver(&address, id, required, headers).await.map_err(|error| match error {
+                                        Error::Preconditions(_) => error,
+                                        other => {
+                                            tracing::Span::current().record("error", tracing::field::display(other));
+                                            Error::Preconditions(preconditions::delivery_failed(required))
+                                        }
+                                    })?;
+                                    delivery = Delivery::Delivered;
+                                }
+                            }
+                        }
                         Err(Error::Http {
                             connect: true,
                             timeout: false,
@@ -270,55 +433,65 @@ impl Controller {
             error = tracing::field::Empty
         ))
         .await;
-        match result {
-            Err(Error::Boot(cause)) => {
-                let at = now();
-                let observed = tokio::time::Instant::now();
-                let registered = {
-                    let mut sessions = self.sessions.lock().expect("session registry poisoned");
-                    let stored = sessions.get_mut(key).ok_or(Error::NotFound)?;
-                    stored.retiring.get_or_insert(EndReason::BootFailure);
-                    stored.boot_cause = Some(cause);
-                    let registered = stored.pod.is_some();
-                    self.drop_retired_jobs(&sessions);
-                    registered
-                };
-                if registered
-                    && let Ok(Some(pod)) = self.pods.get_opt(&name).await
-                    && let Some(stored) = self
-                        .sessions
-                        .lock()
-                        .expect("session registry poisoned")
-                        .get_mut(key)
-                {
-                    stored.pod_end = PodEnd::from_pod(&pod);
-                    stored.pod_read = true;
-                }
-                let gone = !registered
-                    || match delete_pod(&self.pods, &name, None).await {
-                        Ok(gone) => gone,
-                        Err(error) => {
-                            tracing::warn!(name: "vm_runner.boot.cleanup_failed", target: crate::config::Category::VmLifecycle.target(), {
+        let cause = match &result {
+            Err(Error::Boot(cause)) => *cause,
+            Err(Error::Preconditions(failures)) => {
+                let list =
+                    serde_json::to_string(failures).unwrap_or_else(|error| format!("{error:?}"));
+                tracing::warn!(name: "vm_runner.boot.preconditions_failed", target: crate::config::Category::VmLifecycle.target(), {
+                    telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
+                    vm_runner.session_id = %session.body.session_id,
+                    count = failures.len(),
+                    preconditions = %list,
+                }, "preconditions failed");
+                "precondition_failed"
+            }
+            _ => return result,
+        };
+        let at = now();
+        let observed = tokio::time::Instant::now();
+        let registered = {
+            let mut sessions = self.sessions.lock().expect("session registry poisoned");
+            let stored = sessions.get_mut(key).ok_or(Error::NotFound)?;
+            stored.retiring.get_or_insert(EndReason::BootFailure);
+            stored.boot_cause = Some(cause);
+            let registered = stored.pod.is_some();
+            self.drop_retired_jobs(&sessions);
+            registered
+        };
+        if registered
+            && let Ok(Some(pod)) = self.pods.get_opt(&name).await
+            && let Some(stored) = self
+                .sessions
+                .lock()
+                .expect("session registry poisoned")
+                .get_mut(key)
+        {
+            stored.pod_end = PodEnd::from_pod(&pod);
+            stored.pod_read = true;
+        }
+        let gone = !registered
+            || match delete_pod(&self.pods, &name, None).await {
+                Ok(gone) => gone,
+                Err(error) => {
+                    tracing::warn!(name: "vm_runner.boot.cleanup_failed", target: crate::config::Category::VmLifecycle.target(), {
                                 telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
                                 vm_runner.session_id = %session.body.session_id,
                                 %error,
                             }, "boot-failure pod cleanup failed; reaper retries");
-                            false
-                        }
-                    };
-                if gone {
-                    let ended = {
-                        let mut sessions = self.sessions.lock().expect("session registry poisoned");
-                        remove_retired(&mut sessions, key, at, observed)
-                    };
-                    if let Some(ended) = ended {
-                        ended.emit();
-                    }
+                    false
                 }
-                Err(Error::Boot(cause))
+            };
+        if gone {
+            let ended = {
+                let mut sessions = self.sessions.lock().expect("session registry poisoned");
+                remove_retired(&mut sessions, key, at, observed)
+            };
+            if let Some(ended) = ended {
+                ended.emit();
             }
-            other => other,
         }
+        result
     }
     pub(super) async fn manifests(
         &self,
@@ -384,7 +557,13 @@ impl Controller {
         }
         let mut jail_config = serde_json::to_value(jails)?;
         jail_config["tokenFile"] = json!("/kube/token");
-        if jails.models.is_some() {
+        let settings = jail_config.as_object_mut().ok_or(Error::Protocol)?;
+        if profile.preconditions.is_empty() {
+            settings.remove("preconditionWaitSeconds");
+        }
+        if !profile.models_enabled() {
+            settings.remove("models");
+        } else if jails.models.is_some() {
             // The guest subject is the caller's service account as `namespace:name`.
             let subject = session
                 .subject
@@ -431,7 +610,7 @@ impl Controller {
                     {"name":"console","emptyDir":{"sizeLimit":"16Mi"}},
                     {"name":"config","secret":{"secretName":name,"defaultMode":256}},
                     {"name":"api","projected":{"defaultMode":256,"sources":[{"serviceAccountToken":{"path":"token","expirationSeconds":3600}},{"configMap":{"name":"kube-root-ca.crt","items":[{"key":"ca.crt","path":"ca.crt"}]}}]}}]}});
-        if let Some(models) = &jails.models {
+        if let Some(models) = jails.models.as_ref().filter(|_| profile.models_enabled()) {
             // 0440 root:1000 under the pod's fsGroup, like `/kube/token`; the jail rereads it per
             // connection, so cert-manager's rotation reaches running jails without a restart.
             let spec = &mut pod["spec"];

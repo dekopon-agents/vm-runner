@@ -27,13 +27,16 @@ the design; read the section your change touches.
 - The only credential the proxy adds is a bearer login pushed with an exec, over HTTPS, in place of
   the guest's placeholder, on the host and exact paths the push names. It lives in the jail's memory
   and never reaches the guest, a response, a log or a span.
-- The guest holds no credential. The image pins every download by version and per-arch sha256.
+- A profile may put a short-lived login in the guest. Every guest process can use or print it.
+  Keep values out of runner telemetry, responses, pod specs and Secrets. Guest output and artifacts
+  pass through unchanged. The image pins every download by version and per-arch sha256.
 
 ## Build and verify
 
 A PR passes `Test (ubuntu-24.04)`, `Test (ubuntu-24.04-arm)`, `Image (…)`, `OTLP conformance`,
 `kvm`, `Guest (…)` and `KVM PR guest` (after successful PR Guest builds, the amd64 PR-built artifact with a local fake) before merge.
-`KVM PR guest` requires at least one artifact listing after observing the recording job running
+`KVM PR guest` checks two precondition files on guest tmpfs with its first command. It requires
+at least one artifact listing after observing the recording job running
 and before observing its terminal result; every sampled entry must match the final listing. It also
 cancels one command and hangs up on another, and requires both to end with their files kept. Run `Test`'s steps before a push (Linux, with `tini` installed):
 

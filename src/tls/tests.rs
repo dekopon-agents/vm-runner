@@ -164,7 +164,7 @@ async fn controller_listeners_tell_a_request_that_its_client_hung_up() {
 }
 
 #[tokio::test]
-async fn a_full_size_egress_push_fits_the_controllers_http2_header_bound() {
+async fn full_size_preconditions_and_egress_push_fit_the_controllers_http2_header_bound() {
     struct Bound(poem::listener::TcpAcceptor);
     impl Listener for Bound {
         type Acceptor = poem::listener::TcpAcceptor;
@@ -190,6 +190,7 @@ async fn a_full_size_egress_push_fits_the_controllers_http2_header_bound() {
     tasks.spawn(async move { connection.await.unwrap() });
     let request = hyper::Request::post(format!("http://{address}/v1/sessions/id/exec"))
         .header("x-dekopon-egress-push", "x".repeat(16_384))
+        .header("x-dekopon-vm-precondition", "x".repeat(16_384))
         .body(http_body_util::Empty::<hyper::body::Bytes>::new())
         .unwrap();
     assert_eq!(sender.send_request(request).await.unwrap().status(), 200);

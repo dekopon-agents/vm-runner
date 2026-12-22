@@ -377,6 +377,19 @@ impl State {
 pub(crate) struct Api;
 #[OpenApi]
 impl Api {
+    #[oai(path = "/preconditions", method = "post")]
+    async fn deliver(
+        &self,
+        request: &Request,
+        #[oai(name = "x-dekopon-vm-session")] _session: Header<String>,
+        #[oai(name = "x-dekopon-vm-precondition")] _entries: Header<String>,
+    ) -> poem::Result<()> {
+        let gate = request
+            .data::<Arc<super::delivery::Gate>>()
+            .ok_or_else(|| poem::Error::from_status(StatusCode::CONFLICT))?;
+        gate.accept(request.headers()).await
+    }
+
     #[oai(path = "/artifacts", method = "get")]
     async fn artifacts(
         &self,
@@ -402,6 +415,11 @@ impl Api {
         #[oai(name = "x-dekopon-egress-push")] _push: Header<Option<String>>,
         Json(input): Json<ExecInput>,
     ) -> poem::Result<ExecResponse> {
+        if request.data::<Arc<super::delivery::Gate>>().is_some()
+            && !state.ready.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(poem::Error::from_status(StatusCode::SERVICE_UNAVAILABLE));
+        }
         if input.argv.first().is_none_or(String::is_empty) {
             return Err(poem::Error::from_status(StatusCode::BAD_REQUEST));
         }
@@ -543,11 +561,25 @@ impl Api {
         .await
     }
 }
+#[cfg(test)]
 pub(super) async fn endpoint(
+    auth: Auth,
+    controller_subject: String,
+    guest: Arc<Guest>,
+    logins: Logins,
+) -> super::Result<(
+    impl Endpoint<Output = poem::Response>,
+    crate::TracedRequests,
+    Arc<State>,
+)> {
+    configured_endpoint(auth, controller_subject, guest, logins, None).await
+}
+pub(super) async fn configured_endpoint(
     mut auth: Auth,
     controller_subject: String,
     guest: Arc<Guest>,
     logins: Logins,
+    gate: Option<super::delivery::Gate>,
 ) -> super::Result<(
     impl Endpoint<Output = poem::Response>,
     crate::TracedRequests,
@@ -573,6 +605,10 @@ pub(super) async fn endpoint(
     )
     .data(Arc::clone(&state))
     .boxed();
+    let endpoint = match gate {
+        Some(gate) => endpoint.data(Arc::new(gate)).boxed(),
+        None => endpoint,
+    };
     let (endpoint, requests) = crate::traced(Authorized { endpoint, auth }, 16);
     Ok((endpoint, requests, state))
 }

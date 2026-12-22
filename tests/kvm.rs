@@ -60,6 +60,9 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
     value["profiles"]["travel"]["egress"]["allow"] = json!(["https://example.com"]);
     let pr_guest = std::env::var("KVM_PR_GUEST").as_deref() == Ok("1");
     if pr_guest {
+        value["profiles"]["travel"]["preconditions"] =
+            json!({"one":{"kind":"jwt"},"two":{"kind":"jwt"}});
+        value["profiles"]["travel"]["models"] = json!(true);
         value["shapes"]["proof-1c512m"] = json!({"vcpus":1,"memoryMiB":512,"diskMiB":4096});
         value["profiles"]["travel"]["shape"] = json!("proof-1c512m");
     }
@@ -109,6 +112,8 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         }
     });
     let outcome = tokio::time::timeout(Duration::from_secs(450), async {
+        let api = reqwest::Client::builder().timeout(Duration::from_secs(180)).build().unwrap();
+        let checks = if pr_guest { Some(deliver_preconditions(&api,&token).await) } else { None };
         let pid = received_ready.await.expect("jail exited before ready");
         let status = tokio::fs::read_to_string(format!("/proc/{pid}/status")).await.unwrap();
         for field in ["Uid:", "Gid:"] {
@@ -128,7 +133,10 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         for path in ["ip_forward", "conf/all/rp_filter", "conf/default/rp_filter", "conf/tap0/rp_filter"] {
             assert_eq!(tokio::fs::read_to_string(format!("/proc/sys/net/ipv4/{path}")).await.unwrap().trim(), if path == "ip_forward" { "0" } else { "1" });
         }
-        let api = reqwest::Client::builder().timeout(Duration::from_secs(180)).build().unwrap();
+        if let Some(checks) = checks {
+            let result = exec(&api,&token,&checks).await;
+            assert_eq!(result["stdout"],"");
+        }
         assert_eq!(api.get("http://127.0.0.1:8080/healthz").bearer_auth(&token).send().await.unwrap().status(), 200);
         let result = exec(&api, &token, "node -e \"require('node:dns').resolve4('example.com',(e,a)=>{if(e||JSON.stringify(a)!=='[\\\"10.0.2.1\\\"]')process.exit(1)})\" && curl --fail --http1.1 --max-time 15 https://example.com").await;
         assert!(result["stdout"].as_str().unwrap().contains("Example Domain"));
@@ -284,6 +292,51 @@ BROWSE"#).await;
         "VMM must be reaped before daemon exit"
     );
 }
+async fn deliver_preconditions(api: &reqwest::Client, token: &str) -> String {
+    let health = loop {
+        match api
+            .get("http://127.0.0.1:8080/healthz")
+            .bearer_auth(token)
+            .send()
+            .await
+        {
+            Ok(response) => break response,
+            Err(error) if error.is_connect() => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(error) => panic!("jail health failed: {error}"),
+        }
+    };
+    assert_eq!(health.status(), 503);
+    assert_eq!(health.text().await.unwrap(), "awaiting preconditions");
+    let exp = jsonwebtoken::get_current_timestamp() + 180;
+    let mut checks = String::from(r#"set -eu; test "$(stat -f -c %T /run/preconditions)" = tmpfs"#);
+    let entries = ["one","two"].map(|name| {
+        let value = format!("{}.{}.AA", B64.encode(r#"{"alg":"ES256"}"#),
+            B64.encode(json!({"exp":exp,"aud":"https://site.example","jti":name}).to_string()));
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256,value.as_bytes());
+        let hash = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        checks.push_str(&format!(r#"; test "$(stat -c %u:%g:%a /run/preconditions/{name})" = 0:1000:440; test "$(sha256sum /run/preconditions/{name})" = '{hash}  /run/preconditions/{name}'"#));
+        json!({"name":name,"kind":"jwt","id":name,"value":value,"expiresAt":exp})
+    });
+    let response = api
+        .post("http://127.0.0.1:8080/preconditions")
+        .bearer_auth(token)
+        .header(
+            "x-dekopon-vm-session",
+            "01960000-0000-7000-8000-000000000001",
+        )
+        .header(
+            "x-dekopon-vm-precondition",
+            format!("v1.{}", B64.encode(serde_json::to_vec(&entries).unwrap())),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    checks
+}
+
 async fn exec(api: &reqwest::Client, token: &str, script: &str) -> Value {
     succeeded(exec_raw(api, token, script).await)
 }

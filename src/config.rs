@@ -69,6 +69,31 @@ pub(crate) struct Profile {
     pub idle_seconds: u64,
     pub max_seconds: u64,
     pub egress: Egress,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preconditions: Requirements,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<bool>,
+}
+impl Profile {
+    pub fn omit(&self, telemetry: Option<&Telemetry>) -> Omit {
+        let mut omit = telemetry.map_or_else(Omit::default, |t| t.omit.clone());
+        omit.sensitive = !self.preconditions.is_empty();
+        omit
+    }
+    pub fn models_enabled(&self) -> bool {
+        self.models.unwrap_or(self.preconditions.is_empty())
+    }
+}
+pub(crate) type Requirements = BTreeMap<String, Requirement>;
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Requirement {
+    pub kind: String,
+    #[serde(default = "thirty_seconds")]
+    pub min_remaining_seconds: u64,
+}
+fn thirty_seconds() -> u64 {
+    30
 }
 #[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -277,6 +302,8 @@ impl DetailConfig {
 #[derive(Clone, Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Omit {
+    #[serde(skip)]
+    pub sensitive: bool,
     #[serde(default)]
     pub headers: Vec<OmitName>,
     #[serde(default)]
@@ -342,6 +369,8 @@ pub(crate) struct Jails {
     pub cpu_request_milli: Option<NonZeroU32>,
     #[serde(default = "fetch_timeout")]
     pub fetch_timeout_seconds: u64,
+    #[serde(default = "thirty_seconds")]
+    pub precondition_wait_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Models>,
 }
@@ -405,6 +434,8 @@ pub enum Conflict {
     Subject(String),
     #[error("profile image must be pinned to a sha256 digest: {0}")]
     Image(String),
+    #[error("invalid precondition: profiles.{0}.preconditions.{1}{2}")]
+    Precondition(String, String, &'static str),
     #[error("invalid jails configuration: {0}")]
     Jails(&'static str),
     #[error("invalid tls configuration: {0}")]
@@ -464,6 +495,10 @@ impl Config {
             for (valid, field) in [
                 (!jails.namespace.is_empty(), "namespace"),
                 (digest_pinned(&jails.image), "image"),
+                (
+                    jails.precondition_wait_seconds > 0,
+                    "preconditionWaitSeconds",
+                ),
                 (jails.fetch_timeout_seconds > 0, "fetchTimeoutSeconds"),
                 (
                     jails.image_cache_host_path.is_absolute(),
@@ -508,6 +543,20 @@ impl Config {
             }
         }
         for (name, profile) in &self.profiles.0 {
+            for (key, requirement) in &profile.preconditions {
+                for (valid, suffix) in [
+                    (crate::preconditions::valid_name(key), ""),
+                    (requirement.kind == "jwt", ".kind"),
+                    (
+                        requirement.min_remaining_seconds < 300,
+                        ".minRemainingSeconds",
+                    ),
+                ] {
+                    if !valid {
+                        errors.push(Conflict::Precondition(name.clone(), key.clone(), suffix));
+                    }
+                }
+            }
             if !digest_pinned(&profile.image) {
                 errors.push(Conflict::Image(name.clone()));
             }

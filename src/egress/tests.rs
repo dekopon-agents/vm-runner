@@ -1219,7 +1219,7 @@ fn span_attribute_assertions_reject_duplicate_values_of_any_type() {
             "GET",
             "http://localhost/",
             &hyper::HeaderMap::new(),
-            &[],
+            &Default::default(),
             Arc::new(Mutex::new(Rollups::new())),
         );
         exchange.status(StatusCode::OK);
@@ -1259,7 +1259,7 @@ async fn dropped_refusal_keeps_decision_and_emits_once() {
             "GET",
             "http://denied.invalid/",
             &hyper::HeaderMap::new(),
-            &[],
+            &Default::default(),
             Arc::new(Mutex::new(Rollups::new())),
         );
         exchange.refuse(Refusal::NotAllowed);
@@ -1322,7 +1322,7 @@ async fn failed_and_empty_dns_answers_have_distinct_single_refusal_decisions() {
                 "GET",
                 "http://allowed.invalid/",
                 &hyper::HeaderMap::new(),
-                &[],
+                &Default::default(),
                 Arc::new(Mutex::new(Rollups::new())),
             );
             exchange.status(StatusCode::FORBIDDEN);
@@ -1383,7 +1383,7 @@ fn worker_unwind_records_one_abandoned_exchange() {
                 "GET",
                 "http://localhost/",
                 &hyper::HeaderMap::new(),
-                &[],
+                &Default::default(),
                 Arc::new(Mutex::new(Rollups::new())),
             );
             exchange.status(StatusCode::OK);
@@ -2486,4 +2486,58 @@ async fn bytes_that_are_not_http_warn_once_that_no_host_was_known() {
         log_value(failures[0], "egress.connect.host_known"),
         Some(&AnyValue::Boolean(false))
     );
+}
+
+#[tokio::test]
+async fn precondition_logins_reach_only_the_allowed_site_even_at_full_detail() {
+    use crate::preconditions::tests::{entry, required};
+    let server = EventServer::new().await;
+    let mut config: Config =
+        serde_yaml_ng::from_str(include_str!("../../examples/vm-runner.yaml")).unwrap();
+    let profile = &mut config.profiles.0[0].1;
+    profile.preconditions = required();
+    let proxy = Proxy::configured_with_omit(
+        server.roots.clone(),
+        local_egress_for_port(server.port),
+        profile.omit(None),
+    )
+    .await;
+    let login = entry("one", jsonwebtoken::get_current_timestamp() + 60);
+    let value = login["value"].as_str().unwrap();
+    let target = format!("POST /login/{value}?private-key={value}");
+    server.resume.add_permits(1);
+    let response = answer(proxy.ask(server.port,&target,&format!("User-Agent: {value}\r\nX-Private-Header: {value}\r\nContent-Type: application/json\r\n")).await).await;
+    assert!(response.contains("event: two"));
+    {
+        let received = server.received.lock().unwrap();
+        let [(uri, headers)] = received.as_slice() else {
+            panic!("expected one request")
+        };
+        assert!(uri == &target);
+        assert!(headers["x-private-header"] == value);
+        for key in [
+            "authorization",
+            "x-dekopon-vm-subject",
+            "x-dekopon-vm-session",
+        ] {
+            assert!(!headers.contains_key(key));
+        }
+    }
+    let (spans, telemetry) = proxy.finish_with_telemetry().await;
+    assert!(spans.iter().any(|s| s.name == "egress.request"));
+    for marker in [value, "private-key", "x-private-header", "application/json"] {
+        assert!(!telemetry.contains(marker));
+    }
+    for span in spans.iter().filter(|s| s.name == "egress.request") {
+        for attr in &span.attributes {
+            let key = attr.key.as_str();
+            assert!(
+                !key.starts_with("url.query")
+                    && !key.contains(".header.")
+                    && !key.ends_with(".body.head")
+                    && !matches!(key, "user_agent.original" | "url.path"),
+                "{key}"
+            );
+        }
+    }
 }

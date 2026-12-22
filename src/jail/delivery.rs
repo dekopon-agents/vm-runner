@@ -1,9 +1,17 @@
 use crate::{
     config::Requirements,
-    preconditions::{self, Stage},
+    preconditions::{self, Stage, Unconfirmed},
 };
 use std::path::Path;
 use tokio::sync::{Mutex, oneshot};
+
+#[derive(poem_openapi::ApiResponse)]
+pub(super) enum DeliveryResponse {
+    #[oai(status = 200)]
+    Accepted,
+    #[oai(status = 400)]
+    Refused(poem_openapi::payload::Json<Vec<preconditions::Failure>>),
+}
 
 pub(crate) struct Gate {
     pub session: String,
@@ -35,7 +43,10 @@ impl Gate {
         self.sender.lock().await.is_some()
     }
 
-    pub(super) async fn accept(&self, headers: &hyper::HeaderMap) -> poem::Result<()> {
+    pub(super) async fn accept(
+        &self,
+        headers: &hyper::HeaderMap,
+    ) -> poem::Result<DeliveryResponse> {
         use poem::{Error, http::StatusCode};
         if headers
             .get(preconditions::SESSION)
@@ -43,16 +54,19 @@ impl Gate {
         {
             return Err(Error::from_status(StatusCode::CONFLICT));
         }
-        let entries = preconditions::verify(
+        let entries = match preconditions::verify(
             &self.required,
             headers,
             Stage::Deliver,
             jsonwebtoken::get_current_timestamp(),
-        )
-        .map_err(|failures| {
-            tracing::Span::current().record("error", tracing::field::debug(failures));
-            Error::from_status(StatusCode::BAD_REQUEST)
-        })?;
+        ) {
+            Ok(entries) => entries,
+            Err(failures) => {
+                return Ok(DeliveryResponse::Refused(poem_openapi::payload::Json(
+                    failures,
+                )));
+            }
+        };
         let (written, ack) = oneshot::channel();
         let sender = self
             .sender
@@ -63,7 +77,19 @@ impl Gate {
         if sender.send(Delivery { entries, written }).is_err() {
             return Err(Error::from_status(StatusCode::SERVICE_UNAVAILABLE));
         }
-        ack.await.map_err(poem::error::InternalServerError)
+        ack.await.map_err(poem::error::InternalServerError)?;
+        Ok(DeliveryResponse::Accepted)
+    }
+}
+
+pub(super) async fn report(path: &Path, unconfirmed: &Unconfirmed) {
+    let write = async {
+        tokio::fs::write(path, serde_json::to_vec(unconfirmed)?).await?;
+        Ok::<_, std::io::Error>(())
+    };
+    if let Err(error) = write.await {
+        tracing::warn!(target: crate::config::Category::VmLifecycle.target(), %error,
+            "could not write precondition termination message");
     }
 }
 
@@ -72,10 +98,19 @@ impl Delivery {
         receiver: oneshot::Receiver<Self>,
         seconds: u64,
         work: &Path,
+        required: &[String],
+        termination_log: &Path,
     ) -> super::Result<()> {
-        let delivery =
-            tokio::time::timeout(std::time::Duration::from_secs(seconds), receiver).await??;
-        delivery.write(work).await
+        let result = async {
+            let delivery =
+                tokio::time::timeout(std::time::Duration::from_secs(seconds), receiver).await??;
+            delivery.write(work).await
+        }
+        .await;
+        if result.is_err() {
+            report(termination_log, &Unconfirmed::files(required, &[])).await;
+        }
+        result
     }
 
     pub(super) async fn write(self, work: &Path) -> super::Result<()> {
@@ -106,7 +141,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (gate, receiver) = Gate::new("session", required());
         let start = tokio::time::Instant::now();
-        let err = Delivery::wait(receiver, 2, dir.path()).await.unwrap_err();
+        let log = dir.path().join("termination-log");
+        let err = Delivery::wait(receiver, 2, dir.path(), &required().sorted_names(), &log)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            tokio::fs::read_to_string(log).await.unwrap(),
+            r#"{"preconditions":[0,1]}"#
+        );
         assert!(err.is::<tokio::time::error::Elapsed>());
         assert_eq!(start.elapsed().as_secs(), 2);
         let exp = jsonwebtoken::get_current_timestamp() + 120;
@@ -119,7 +161,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            gate.accept(&headers).await.unwrap_err().status(),
+            gate.accept(&headers).await.err().unwrap().status(),
             poem::http::StatusCode::SERVICE_UNAVAILABLE
         );
         assert!(!dir.path().join("preconditions").exists());

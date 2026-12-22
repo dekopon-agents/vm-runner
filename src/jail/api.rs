@@ -383,7 +383,7 @@ impl Api {
         request: &Request,
         #[oai(name = "x-dekopon-vm-session")] _session: Header<String>,
         #[oai(name = "x-dekopon-vm-precondition")] _entries: Header<String>,
-    ) -> poem::Result<()> {
+    ) -> poem::Result<super::delivery::DeliveryResponse> {
         let gate = request
             .data::<Arc<super::delivery::Gate>>()
             .ok_or_else(|| poem::Error::from_status(StatusCode::CONFLICT))?;

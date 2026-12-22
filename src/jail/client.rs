@@ -25,7 +25,7 @@ pub(super) enum Error {
     #[error("guest exchange deadline")]
     Deadline,
     #[error("guest did not confirm the required precondition files")]
-    Preconditions,
+    Preconditions(crate::preconditions::Unconfirmed),
     #[error("unexpected guest exec deadline probe response")]
     ExecDeadlineProbe,
 }
@@ -94,7 +94,9 @@ impl Guest {
                 }) = self.call(&Request::Ping, Duration::from_secs(1)).await
                 {
                     if preconditions != required {
-                        return Err(Error::Preconditions);
+                        return Err(Error::Preconditions(
+                            crate::preconditions::Unconfirmed::files(required, &preconditions),
+                        ));
                     }
                     break;
                 }

@@ -69,7 +69,7 @@ pub(crate) struct Profile {
     pub idle_seconds: u64,
     pub max_seconds: u64,
     pub egress: Egress,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub preconditions: Requirements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<bool>,
@@ -84,7 +84,36 @@ impl Profile {
         self.models.unwrap_or(self.preconditions.is_empty())
     }
 }
-pub(crate) type Requirements = BTreeMap<String, Requirement>;
+pub(crate) type Requirements = Names<Requirement>;
+
+impl Default for Requirements {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl serde::Serialize for Requirements {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(name, requirement)| (name, requirement)))
+    }
+}
+
+impl Requirements {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|(key, _)| key)
+    }
+
+    pub fn sorted_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.keys().cloned().collect();
+        names.sort();
+        names
+    }
+}
+
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Requirement {
@@ -395,6 +424,14 @@ pub(crate) fn digest_pinned(image: &str) -> bool {
     })
 }
 pub(crate) struct Names<T>(pub Vec<(String, T)>);
+impl<T> Names<T> {
+    pub fn get(&self, key: &str) -> Option<&T> {
+        self.0
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+}
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Names<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Entries<T>(std::marker::PhantomData<T>);
@@ -543,10 +580,16 @@ impl Config {
             }
         }
         for (name, profile) in &self.profiles.0 {
-            for (key, requirement) in &profile.preconditions {
+            let mut seen = HashSet::new();
+            for (key, requirement) in &profile.preconditions.0 {
+                if !seen.insert(key) {
+                    errors.push(Conflict::Duplicate(format!(
+                        "profiles.{name}.preconditions.{key}"
+                    )));
+                }
                 for (valid, suffix) in [
                     (crate::preconditions::valid_name(key), ""),
-                    (requirement.kind == "jwt", ".kind"),
+                    (requirement.kind == crate::preconditions::JWT, ".kind"),
                     (
                         requirement.min_remaining_seconds < 300,
                         ".minRemainingSeconds",
@@ -582,5 +625,29 @@ impl Config {
             }
         }
         errors
+    }
+}
+
+#[test]
+fn duplicate_preconditions_cannot_erase_conflicts_or_lower_the_minimum() {
+    for (kind, minimum, expected) in [("bad", 300, 3), ("jwt", 299, 1)] {
+        let yaml = include_str!("../examples/vm-runner.yaml").replace("    shape: pw-1c1g", &format!(
+            "    shape: pw-1c1g\n    preconditions:\n      one: {{kind: {kind}, minRemainingSeconds: {minimum}}}\n      one: {{kind: jwt, minRemainingSeconds: 0}}"
+        ));
+        let config: Config = serde_yaml_ng::from_str(&yaml).unwrap();
+        let errors = config.conflicts();
+        assert_eq!(errors.len(), expected);
+        assert!(errors.contains(&Conflict::Duplicate(
+            "profiles.travel.preconditions.one".into()
+        )));
+        if minimum == 300 {
+            for suffix in [".kind", ".minRemainingSeconds"] {
+                assert!(errors.contains(&Conflict::Precondition(
+                    "travel".into(),
+                    "one".into(),
+                    suffix
+                )));
+            }
+        }
     }
 }

@@ -197,7 +197,7 @@ async fn preconditions_are_only_sent_to_a_waiting_jail_even_after_recovery() {
             .unwrap();
         let config: Config = serde_json::from_slice(&bytes).unwrap();
         assert!(config.jails.unwrap().models.is_none());
-        assert_eq!(config.profiles.0[0].1.preconditions.len(), 2);
+        assert_eq!(config.profiles.0[0].1.preconditions.0.len(), 2);
         let telemetry = records(file);
         assert_eq!(telemetry.matches("unused preconditions").count(), 2);
         for marker in [
@@ -228,7 +228,8 @@ async fn preconditions_that_age_during_fetch_or_fail_delivery_retire_without_exe
     let mut claims = auth.claims();
     claims["sub"] = json!("system:serviceaccount:runner:controller");
     claims["aud"] = json!(["vm-runner-jail"]);
-    for slow in [true, false] {
+    for (slow, jail_expired) in [(false, true), (true, false), (false, false)] {
+        let (dispatch, file) = capture();
         let id = Arc::new(OnceLock::<String>::new());
         let session = Arc::clone(&id);
         let posts = Arc::new(AtomicUsize::new(0));
@@ -249,7 +250,13 @@ async fn preconditions_that_age_during_fetch_or_fail_delivery_retire_without_exe
                     }
                     "/preconditions" => {
                         count.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                        if jail_expired {
+                            (StatusCode::BAD_REQUEST,poem::web::Json(json!([{
+                                "name":"one","kind":"jwt","stage":"deliver","code":"expires_too_soon","retryable":true
+                            }]))).into_response()
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                        }
                     }
                     _ => panic!("no command may run"),
                 }
@@ -276,21 +283,25 @@ async fn preconditions_that_age_during_fetch_or_fail_delivery_retire_without_exe
             .header(HEADER, wire)
             .body_json(&exec())
             .send()
+            .with_subscriber(dispatch)
             .await;
         response.assert_status_is_ok();
-        let code = if slow {
+        let code = if slow || jail_expired {
             "expires_too_soon"
         } else {
             "deliver_io"
         };
         let mut failures =
             vec![json!({"name":"one","kind":"jwt","stage":"deliver","code":code,"retryable":true})];
-        if !slow {
+        if !slow && !jail_expired {
             failures.push(
                 json!({"name":"two","kind":"jwt","stage":"deliver","code":code,"retryable":true}),
             );
         }
         response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","truncated":false,"preconditions":failures})).await;
+        let lines = records(file);
+        assert_eq!(lines.matches("preconditions failed").count(), 1);
+        assert_eq!(lines.matches(code).count(), failures.len());
         assert_eq!(posts.load(Ordering::SeqCst), usize::from(!slow));
         assert_eq!(f.captured.lock().unwrap().len(), 2);
         assert_eq!(f.patches.load(Ordering::SeqCst), 0);
@@ -318,4 +329,116 @@ async fn an_unconfigured_profile_ignores_even_a_malformed_precondition_header() 
     assert_eq!(records(file).matches("unused preconditions").count(), 1);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     f.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn preconditions_require_objects_and_collect_independent_faults_before_pod_creation() {
+    let mut auth = crate::tests::Fixture::new().await;
+    let mut f = Fixture::new().await;
+    configure(&mut f);
+    let client = TestClient::new(f.api_endpoint(&auth).await).default_header(
+        "Authorization",
+        format!("Bearer {}", auth.token(&auth.claims(), "ec")),
+    );
+    let now = now();
+    let exp = now + 120;
+    let one = entry("one", exp);
+    let two = entry("two", exp);
+    let mut claims = one.clone();
+    claims["value"] = json!(format!(
+        "{}.{}.AA",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256"}"#),
+        URL_SAFE_NO_PAD.encode(json!([exp, now]).to_string())
+    ));
+    let mut partial = entry("one", now + 25);
+    partial.as_object_mut().unwrap().remove("id");
+    partial["kind"] = json!("other");
+    for (bad, expected) in [
+        (
+            json!(["one", "jwt", one["value"], one["id"], exp]),
+            vec![("", "malformed"), ("one", "missing")],
+        ),
+        (claims, vec![("one", "malformed")]),
+        (
+            partial,
+            vec![
+                ("one", "malformed"),
+                ("one", "wrong_kind"),
+                ("one", "expires_too_soon"),
+            ],
+        ),
+    ] {
+        let id = f.session();
+        let response = client
+            .post(format!("/v1/sessions/{id}/exec"))
+            .header(HEADER, header(&json!([bad, two])))
+            .body_json(&exec())
+            .send()
+            .await;
+        response.assert_status_is_ok();
+        assert!(f.captured.lock().unwrap().is_empty());
+        let failures: Vec<_> = expected.into_iter().map(|(name,code)| json!({
+            "name":name,"kind":"jwt","stage":"verify","code":code,"retryable":code=="expires_too_soon"
+        })).collect();
+        response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","preconditions":failures,"truncated":false})).await;
+        assert!(f.controller.session(SUBJECT, &id).is_err());
+    }
+    f.tasks.shutdown().await;
+    auth.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn precondition_termination_details_identify_only_unconfirmed_files() {
+    let mut auth = crate::tests::Fixture::new().await;
+    for (message, names) in [
+        (r#"{"preconditions":[0,1]}"#, vec!["one", "two"]),
+        (r#"{"preconditions":[1]}"#, vec!["two"]),
+        ("unrelated error", vec![]),
+    ] {
+        let mut f = Fixture::new().await;
+        configure(&mut f);
+        *f.pod_status.lock().unwrap() = Some(json!({"phase":"Failed","containerStatuses":[{
+            "name":"jail","image":"jail","imageID":"jail","ready":false,"restartCount":0,
+            "state":{"terminated":{"exitCode":1,"message":message}}
+        }]}));
+        let client = TestClient::new(f.api_endpoint(&auth).await);
+        let id = f.session();
+        let exp = now() + 180;
+        let (dispatch, file) = capture();
+        let response = client
+            .post(format!("/v1/sessions/{id}/exec"))
+            .header(
+                "Authorization",
+                format!("Bearer {}", auth.token(&auth.claims(), "ec")),
+            )
+            .header(
+                HEADER,
+                header(&json!([entry("one", exp), entry("two", exp)])),
+            )
+            .body_json(&exec())
+            .send()
+            .with_subscriber(dispatch)
+            .await;
+        response.assert_status_is_ok();
+        let lines = records(file);
+        if names.is_empty() {
+            response
+                .assert_json(
+                    json!({"outcome":"not_executed","reason":"boot_failure","truncated":false}),
+                )
+                .await;
+            assert!(!lines.contains("preconditions failed"));
+        } else {
+            let failures: Vec<_> = names.iter().map(|name| json!({
+                "name":name,"kind":"jwt","stage":"deliver","code":"deliver_io","retryable":true
+            })).collect();
+            response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","preconditions":failures,"truncated":false})).await;
+            assert_eq!(lines.matches("preconditions failed").count(), 1);
+            assert_eq!(lines.matches("deliver_io").count(), names.len());
+        }
+        assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+        assert!(f.controller.session(SUBJECT, &id).is_err());
+        f.tasks.shutdown().await;
+    }
+    auth.tasks.shutdown().await;
 }

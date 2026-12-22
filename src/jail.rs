@@ -337,7 +337,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
         None => None,
     };
     let omit = selected.omit(config.telemetry.as_ref());
-    let required: Vec<_> = selected.preconditions.keys().cloned().collect();
+    let required = selected.preconditions.sorted_names();
     let (gate, delivery) = if required.is_empty() {
         (None, None)
     } else {
@@ -413,9 +413,10 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
         let result = async {
             let shutdown = crate::shutdown_signal();
             tokio::pin!(shutdown);
+            let termination_log = Path::new("/dev/termination-log");
             if let Some(delivery) = delivery {
                 tokio::select! {
-                    result = phase("preconditions", delivery::Delivery::wait(delivery, jails.precondition_wait_seconds, &work)) => result?,
+                    result = phase("preconditions", delivery::Delivery::wait(delivery, jails.precondition_wait_seconds, &work, &required, termination_log)) => result?,
                     _ = &mut shutdown => return Ok(()),
                     worker = workers.join_next() => return Err(worker_error(worker)),
                 }
@@ -455,7 +456,13 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                             requests.tick();
                             if let Some(firewall) = firewall.as_mut() { firewall.sample(firewall::Interval::Regular).await; }
                         }
-                        result = &mut ready => break { result?; Ok(true) },
+                        result = &mut ready => {
+                            if let Err(client::Error::Preconditions(unconfirmed)) = &result {
+                                delivery::report(termination_log, unconfirmed).await;
+                            }
+                            result?;
+                            break Ok(true);
+                        }
                         _ = &mut shutdown => break Ok(false),
                         status = child.wait() => break Err(firecracker_exit(status?, &work).await.into()),
                         worker = workers.join_next() => break Err(worker_error(worker)),

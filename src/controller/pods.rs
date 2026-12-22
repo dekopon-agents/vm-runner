@@ -245,8 +245,15 @@ impl Controller {
             .send()
             .await?;
         if response.status().as_u16() == 400 {
-            preconditions::verify(required, headers, Stage::Deliver, now())
-                .map_err(Error::Preconditions)?;
+            let failures: Vec<preconditions::Failure> = super::proxy::json(response).await?;
+            if failures.is_empty()
+                || !failures
+                    .iter()
+                    .all(|failure| failure.is_delivery_for(required))
+            {
+                return Err(Error::Protocol);
+            }
+            return Err(Error::Preconditions(failures));
         }
         if response.status().as_u16() != 200 {
             return Err(Error::Status(response.status().as_u16()));
@@ -360,6 +367,13 @@ impl Controller {
                 // A failed init is terminal even if a stale listener answers health.
                 if fetch_finished(&pod).is_some_and(|finished| finished.exit_code != 0) {
                     return Err(Error::Boot("fetch failed"));
+                }
+                if !required.is_empty()
+                    && let Some(message) = jail_terminated(&pod).and_then(|t| t.message.as_deref())
+                    && let Ok(unconfirmed) = serde_json::from_str::<preconditions::Unconfirmed>(message)
+                    && let Some(failures) = unconfirmed.failures(required)
+                {
+                    return Err(Error::Preconditions(failures));
                 }
                 if let Some(address) = self.address(&pod)? {
                     // A Ready pod can precede the jail listener or the guest's ping. Only

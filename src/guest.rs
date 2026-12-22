@@ -160,15 +160,14 @@ async fn installed(path: &Path) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     while let Some(file) = files.next_entry().await? {
         let meta = file.metadata().await?;
-        if !meta.is_file()
-            || meta.len() == 0
-            || meta.uid() != 0
-            || meta.gid() != 1000
-            || meta.mode() & 0o777 != 0o440
+        if meta.is_file()
+            && meta.len() > 0
+            && meta.uid() == 0
+            && meta.gid() == 1000
+            && meta.mode() & 0o777 == 0o440
         {
-            return Err(io::Error::other("invalid precondition file"));
+            names.push(file.file_name().to_string_lossy().into_owned());
         }
-        names.push(file.file_name().to_string_lossy().into_owned());
     }
     names.sort();
     Ok(names)

@@ -917,6 +917,14 @@ async fn preconditions_wait_for_authenticated_single_delivery_and_guest_confirma
         .send()
         .await
         .assert_status(StatusCode::BAD_REQUEST);
+    let expired = client
+        .post("/preconditions")
+        .header(SESSION, "session")
+        .header(HEADER, header(&json!([entry("one", exp - 115), two])))
+        .send()
+        .await;
+    expired.assert_status(StatusCode::BAD_REQUEST);
+    expired.assert_json(json!([{"name":"one","kind":"jwt","stage":"deliver","code":"expires_too_soon","retryable":true}])).await;
     let post = || {
         client
             .post("/preconditions")
@@ -950,9 +958,10 @@ async fn preconditions_wait_for_authenticated_single_delivery_and_guest_confirma
         .await
         .assert_text("starting")
         .await;
-    for reply in [
-        json!({"ok":true}),
-        json!({"ok":true,"preconditions":["one"]}),
+    for (reply, missing) in [
+        (json!({"ok":true}), json!([0, 1])),
+        (json!({"ok":true,"preconditions":["one"]}), json!([1])),
+        (json!({"ok":true,"preconditions":["two"]}), json!([0])),
     ] {
         let server = async {
             let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
@@ -961,7 +970,15 @@ async fn preconditions_wait_for_authenticated_single_delivery_and_guest_confirma
         };
         let names = ["one".to_owned(), "two".to_owned()];
         let ((), result) = tokio::join!(server, guest.ready_with(&names));
-        assert!(matches!(result, Err(GuestError::Preconditions)));
+        let Err(GuestError::Preconditions(unconfirmed)) = result else {
+            panic!("guest must confirm all files");
+        };
+        let log = dir.path().join("termination-log");
+        crate::jail::delivery::report(&log, &unconfirmed).await;
+        assert_eq!(
+            tokio::fs::read_to_string(log).await.unwrap(),
+            json!({"preconditions":missing}).to_string()
+        );
         assert!(listener.accept().now_or_never().is_none());
     }
     state.mark_ready();

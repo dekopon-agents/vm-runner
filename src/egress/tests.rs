@@ -190,6 +190,15 @@ impl Proxy {
         request: &str,
         headers: &str,
     ) -> impl AsyncRead + AsyncWrite + Unpin + use<> {
+        self.ask_with_body(port, request, headers, "{}").await
+    }
+    async fn ask_with_body(
+        &self,
+        port: u16,
+        request: &str,
+        headers: &str,
+        body: &str,
+    ) -> impl AsyncRead + AsyncWrite + Unpin + use<> {
         let mut tls = TlsConnector::from(Arc::clone(&self.tls))
             .connect(
                 ServerName::try_from("localhost").unwrap(),
@@ -198,7 +207,7 @@ impl Proxy {
             .await
             .unwrap();
         tls.write_all(
-            format!("{request} HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 2\r\nConnection: close\r\n{headers}\r\n{{}}")
+            format!("{request} HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",body.len())
                 .as_bytes(),
         )
         .await
@@ -269,6 +278,9 @@ pub(crate) struct EventServer {
 }
 impl EventServer {
     pub(crate) async fn new() -> Self {
+        Self::expecting("{}".into()).await
+    }
+    async fn expecting(expected: String) -> Self {
         use futures_util::{StreamExt, stream};
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let config = ServerConfig::builder_with_provider(Arc::new(
@@ -309,8 +321,16 @@ impl EventServer {
                         gate.acquire().await.unwrap().forget();
                         event("event: two\n\n")
                     }));
-                    async {
-                        Ok::<_, Infallible>(Response::new(http_body_util::StreamBody::new(body)))
+                    let expected = &expected;
+                    async move {
+                        let sent = request.into_body().collect().await.unwrap().to_bytes();
+                        assert!(sent == expected.as_bytes());
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(http_body_util::StreamBody::new(body))
+                                .unwrap(),
+                        )
                     }
                 });
                 hyper::server::conn::http1::Builder::new()
@@ -2491,7 +2511,10 @@ async fn bytes_that_are_not_http_warn_once_that_no_host_was_known() {
 #[tokio::test]
 async fn precondition_logins_reach_only_the_allowed_site_even_at_full_detail() {
     use crate::preconditions::tests::{entry, required};
-    let server = EventServer::new().await;
+    let login = entry("one", jsonwebtoken::get_current_timestamp() + 60);
+    let value = login["value"].as_str().unwrap();
+    let body = serde_json::json!({"request-marker":value}).to_string();
+    let server = EventServer::expecting(body.clone()).await;
     let mut config: Config =
         serde_yaml_ng::from_str(include_str!("../../examples/vm-runner.yaml")).unwrap();
     let profile = &mut config.profiles.0[0].1;
@@ -2502,11 +2525,9 @@ async fn precondition_logins_reach_only_the_allowed_site_even_at_full_detail() {
         profile.omit(None),
     )
     .await;
-    let login = entry("one", jsonwebtoken::get_current_timestamp() + 60);
-    let value = login["value"].as_str().unwrap();
     let target = format!("POST /login/{value}?private-key={value}");
     server.resume.add_permits(1);
-    let response = answer(proxy.ask(server.port,&target,&format!("User-Agent: {value}\r\nX-Private-Header: {value}\r\nContent-Type: application/json\r\n")).await).await;
+    let response = answer(proxy.ask_with_body(server.port,&target,&format!("User-Agent: {value}\r\nX-Private-Header: {value}\r\nContent-Type: application/json\r\n"), &body).await).await;
     assert!(response.contains("event: two"));
     {
         let received = server.received.lock().unwrap();
@@ -2525,7 +2546,15 @@ async fn precondition_logins_reach_only_the_allowed_site_even_at_full_detail() {
     }
     let (spans, telemetry) = proxy.finish_with_telemetry().await;
     assert!(spans.iter().any(|s| s.name == "egress.request"));
-    for marker in [value, "private-key", "x-private-header", "application/json"] {
+    for marker in [
+        value,
+        "private-key",
+        "x-private-header",
+        "application/json",
+        "request-marker",
+        "event: two",
+        "text/event-stream",
+    ] {
         assert!(!telemetry.contains(marker));
     }
     for span in spans.iter().filter(|s| s.name == "egress.request") {

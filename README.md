@@ -151,7 +151,9 @@ On the first authenticated exec, supply one `x-dekopon-vm-precondition` header o
 16,384 bytes including the `v1.` prefix. Follow the prefix with the unpadded base64url encoding
 of a JSON array. Each object has a unique declared `name`, `kind` equal to `jwt`, the compact JWT
 string in `value`, a non-secret receipt `id` and integer `expiresAt` equal to the JWT's `exp`
-in Unix seconds. Names and receipt IDs use 1–255 ASCII letters, digits, hyphens or underscores.
+in Unix seconds. Both the entry and the JWT payload must be JSON objects. Names and receipt
+IDs use 1–255 ASCII letters, digits, hyphens or underscores. Repeating a name in the profile
+is a configuration error. Repeating it in the header fails verification.
 The controller checks the entire set before pod creation and rechecks expiry immediately before
 delivery. Each JWT must be unexpired with at least `minRemainingSeconds` left (default 30,
 range 0–299). The site verifies the signature. A later exec cannot refresh the files.
@@ -170,8 +172,14 @@ means a fresh set on a new session may work. An image fetch can consume the rema
 so `expires_too_soon` can occur at either `verify` or `deliver`.
 
 The jail reports HTTP 503 `awaiting preconditions` for up to `jails.preconditionWaitSeconds`
-(default 30). The controller uses authenticated `POST /preconditions` with the same header and
-the jail's matching `x-dekopon-vm-session` ID. Only the session's runtime `emptyDir`, memory
+(default 30). This wait shares the 60-second startup window after image fetch. The controller
+uses authenticated `POST /preconditions` with the same header and the jail's matching
+`x-dekopon-vm-session` ID. A jail verification refusal returns HTTP 400 with a failure array
+to the controller, which relays it in the HTTP 200 exec refusal. If the wait expires or the
+guest fails to confirm files, the jail's Kubernetes termination message lists the zero-based
+positions of the affected names in sorted order. The controller reports `deliver_io` for them.
+
+Only the session's runtime `emptyDir`, memory
 and guest hold values. A read-only drive supplies `/run/preconditions/<name>` on guest tmpfs
 (mode 0440, root:1000). The guest confirms the complete file list before the first command.
 For example, `test -s /run/preconditions/site` checks the file without printing the login.

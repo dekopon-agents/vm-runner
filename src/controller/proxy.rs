@@ -256,7 +256,9 @@ fn cap(result: &mut ExecResult) {
         ExecResult::NotExecuted(r) => r.truncated |= text(&mut r.reason),
     }
 }
-async fn json<T: serde::de::DeserializeOwned>(mut response: reqwest::Response) -> Result<T, Error> {
+pub(super) async fn json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Result<T, Error> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         if bytes.len() + chunk.len() > 1_048_576 {

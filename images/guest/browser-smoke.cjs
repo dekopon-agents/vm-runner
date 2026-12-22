@@ -1,11 +1,11 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 
 // Separate exec groups, cleared env, and group cleanup after EVERY command, as in guest.rs.
 // AB must setsid its own daemon; merely surviving a shell exit is not sufficient.
-function exec(argv, expectedCode = 0) {
+function exec(argv, expectedCode = 0, timeout = 25000) {
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), {
       cwd: '/home/jail', detached: true,
@@ -19,7 +19,7 @@ function exec(argv, expectedCode = 0) {
       try { process.kill(-child.pid, 'SIGKILL'); }
       catch (error) { if (error.code !== 'ESRCH') throw error; }
     };
-    const timer = setTimeout(killGroup, 25000);
+    const timer = setTimeout(killGroup, timeout);
     child.on('error', error => { clearTimeout(timer); reject(error); });
     child.on('exit', () => killGroup());
     child.on('close', code => {
@@ -30,10 +30,153 @@ function exec(argv, expectedCode = 0) {
   });
 }
 
+function frame(movie, at) {
+  return execFileSync('ffmpeg', ['-v', 'error', '-threads', '1', '-ss', String(at),
+    '-i', movie, '-frames:v', '1', '-pix_fmt', 'rgb24', '-threads', '1', '-f', 'rawvideo', '-'],
+  { maxBuffer: 1280 * 720 * 3 });
+}
+
+function colorAt(movie, at, expected) {
+  const pixels = frame(movie, at);
+  assert.equal(pixels.length, 1280 * 720 * 3);
+  const offset = (360 * 1280 + 640) * 3;
+  const rgb = [...pixels.subarray(offset, offset + 3)];
+  assert.ok(rgb.every((value, i) => Math.abs(value - expected[i]) < 12),
+    `${movie} at ${at}s shows ${rgb}, expected ${expected}`);
+}
+
+function captionPixels(movie, at) {
+  const pixels = frame(movie, at);
+  assert.equal(pixels.length, 1280 * 720 * 3);
+  let white = 0;
+  for (let i = 580 * 1280 * 3; i < pixels.length; i += 3) {
+    if (pixels[i] > 220 && pixels[i + 1] > 220 && pixels[i + 2] > 220) white++;
+  }
+  return white;
+}
+
+async function recordingEdges() {
+  const record = (...args) => ['browse', 'record', ...args];
+  await exec(record('quick', '1'));
+  const work = fs.mkdtempSync('/home/jail/film-smoke.');
+  const cues = `${work}/cues.json`;
+  const film = ['film', 'quick.mp4', '--cues', cues, '--speed', '100', '--out', 'small.mp4'];
+  fs.writeFileSync(cues, '[{"at":0,"text":"Check"}]');
+  fs.writeFileSync(`${work}/ffmpeg`, `#!/bin/sh
+set -eu
+echo "$*" >> "${work}/attempts"
+for output do :; done
+truncate -s 7864320 "$output"
+`, {mode: 0o755});
+  const fake = ['env', `PATH=${work}:/usr/local/bin:/usr/bin:/bin`];
+  assert.match(await exec([...fake, ...film], 1), /cannot fit under 7.5 MiB/);
+  assert.ok(!fs.existsSync('/artifacts/small.mp4'));
+  const attempts = fs.readFileSync(`${work}/attempts`, 'utf8').trim().split('\n');
+  assert.match(attempts[0], /1280.*-crf 23/);
+  assert.match(attempts[1], /1280.*-crf 32/);
+  assert.match(attempts[2], /960.*-crf 32/);
+  assert.equal(JSON.parse(await exec(film)).seconds, 0.05);
+  fs.unlinkSync('/artifacts/small.mp4');
+  fs.rmSync(work, {recursive: true});
+  for (const file of ['quick.mp4', 'quick.png']) fs.unlinkSync(`/artifacts/${file}`);
+
+  await exec(record('start', 'early', '--max-seconds', '900'));
+  assert.match(await exec(record('stop', 'early')), /stopped/);
+  assert.match(await exec(record('stop', 'early'), 1), /no recording running/);
+  for (const file of ['early.mp4', 'early.png']) fs.unlinkSync(`/artifacts/${file}`);
+
+  await exec(record('start', 'taken'));
+  const frames = fs.realpathSync('/scratch/recordings/active');
+  fs.writeFileSync('/artifacts/taken.png', 'original');
+  assert.match(await exec(record('stop', 'taken'), 1), /already exists.*taken.png/);
+  assert.equal(fs.readFileSync('/artifacts/taken.png', 'utf8'), 'original');
+  assert.ok(!fs.existsSync('/artifacts/taken.mp4'));
+  assert.ok(fs.statSync(`${frames}/frame0000.jpg`).size);
+  fs.rmSync(frames, {recursive: true});
+  fs.unlinkSync('/artifacts/taken.png');
+  console.log('short positional duration, early stop, concurrent output and clip size retries passed');
+}
+
+async function sessionSmoke() {
+  const solid = color => `data:text/html,<body style="background:%23${color}">`;
+  const record = (...args) => ['browse', 'record', ...args];
+  const film = ['film', 'session.mp4', '--cues', 'cues.json', '--speed', '5', '--out', 'clip.mp4'];
+  const cues = '/home/jail/cues.json';
+  assert.match(await exec(['fc-match', 'DejaVu Sans']), /DejaVuSans.ttf/);
+  assert.match(await exec(['film', '--help']), /7\.5 MiB/);
+  assert.match(await exec(record('stop', 'none'), 1), /no recording running/);
+  for (const value of ['0', '901', '1.5']) {
+    assert.match(await exec(record('start', 'invalid', '--max-seconds', value), 1), /1 to 900/);
+  }
+  await exec(['browse', 'open', solid('aa0000')]);
+  assert.match(await exec(record('start', 'session', '--max-seconds', '120')), /poll/);
+  const start = performance.now();
+  const elapsed = () => (performance.now() - start) / 1000;
+  const until = seconds => new Promise(resolve => setTimeout(resolve, Math.max(0, seconds - elapsed()) * 1000));
+  const pages = [];
+  const hold = async color => {
+    const at = Math.ceil(elapsed()) + 1;
+    pages.push([at, color]);
+    await until(at + 1);
+  };
+  assert.match(await exec(record('start', 'second'), 1), /already recording session/);
+  assert.match(await exec(record('stop', 'second'), 1), /browse record stop session/);
+  assert.equal(await exec(['browse', 'eval', "typeof window.recordTimer === 'undefined' && document.body.childElementCount === 0"]), 'true\n');
+  await hold([170, 0, 0]);
+  await exec(['browse', 'open', 'data:text/html,<meta http-equiv="refresh" content="0;url=about:blank">']);
+  await exec(['browse', 'eval', "document.body.style.background = '#00aa00'"]);
+  await hold([0, 170, 0]);
+  await exec(['browse', 'open', '--tab', solid('0000aa')]);
+  await hold([0, 0, 170]);
+  await exec(['browse', '--tab', 'extra', 'open', solid('aa00aa')]);
+  await hold([170, 0, 170]);
+  await exec(['browse', 'snapshot']);
+  await hold([0, 0, 170]);
+  await exec(['sh', '-c', `browse <<'BROWSE'
+tab 0
+eval "document.body.style.background = '#00aaaa'"
+BROWSE`]);
+  assert.ok(elapsed() < 59);
+  pages.push([118, [0, 170, 170]]);
+  await until(121);
+  assert.match(await exec(record('stop', 'session'), 0, 120000), /time limit reached/);
+  const movie = '/artifacts/session.mp4';
+  const seconds = Number(await exec(['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+    '-of', 'csv=p=0', movie]));
+  assert.equal(seconds, 120);
+  for (const [at, color] of pages) colorAt(movie, at, color);
+  assert.ok(fs.statSync('/artifacts/session.png').size);
+  fs.writeFileSync(cues, '[{"at":121,"text":"Late"}]');
+  assert.match(await exec(film, 1), /before 120 recording seconds/);
+  assert.ok(!fs.existsSync('/artifacts/clip.mp4'));
+  const labels = [{at: 15, text: 'Page loaded'}, {at: 61, text: 'Selected tab stays still'}];
+  fs.writeFileSync(cues, JSON.stringify(labels));
+  const line = await exec(film, 0, 120000);
+  assert.equal(line.trim().split('\n').length, 1);
+  const clip = JSON.parse(line);
+  assert.equal(clip.out, '/artifacts/clip.mp4');
+  assert.equal(clip.bytes, fs.statSync(clip.out).size);
+  assert.ok(clip.bytes < 7.5 * 1024 * 1024);
+  assert.equal(clip.seconds, 24);
+  assert.deepEqual(clip.timepoints, labels.map(({at, text}) => ({at: at / 5, text})));
+  for (const [at, color] of pages) colorAt(clip.out, at / 5, color);
+  for (const {at} of clip.timepoints) {
+    assert.equal(captionPixels(clip.out, at - 0.1), 0);
+    assert.ok(captionPixels(clip.out, at) > 200, `missing subtitle at ${at}`);
+    assert.equal(captionPixels(clip.out, at + 3), 0);
+  }
+  assert.match(await exec(film, 1), /already exists/);
+  console.log(`two minutes across tabs with over a minute still, 5x subtitles: ${line}`);
+  for (const file of [cues, clip.out, movie, '/artifacts/session.png']) fs.unlinkSync(file);
+  await recordingEdges();
+  await exec(['browse', 'reset']);
+}
+
 (async () => {
   assert.equal(process.getuid(), 1000);
   const page = title => `data:text/html,${encodeURIComponent(`<title>${title}</title><h1>${title}</h1><button>Local action</button>`)}`;
   try {
+    await sessionSmoke();
     const help = await exec(['browse', '--help']);
     assert.match(help, /\/artifacts\/NAME\.mp4/);
     assert.match(help, /\/artifacts\/NAME\.png/);
@@ -73,7 +216,7 @@ function exec(argv, expectedCode = 0) {
     assert.deepEqual(fs.readdirSync('/artifacts'), artifacts);
     assert.equal(await exec(['browse', 'eval', "typeof window.recordTimer === 'undefined'"]), 'true\n');
     const failedCapture = await exec(['sh', '-c', `
-      browse record capture-failed --seconds 1 &
+      browse record capture-failed --seconds 2 &
       recorder=$!
       while :; do
         for work in /scratch/recordings/.record.*; do
@@ -81,13 +224,13 @@ function exec(argv, expectedCode = 0) {
         done
         sleep 0.05
       done
-      mkdir "$work/frame00.png"
+      mkdir "$work/frame0001.png"
       code=0
       wait "$recorder" || code=$?
       test "$code" -eq 1
     `]);
-    assert.match(failedCapture, /^error: record-cdp exited 1: record-cdp: EISDIR:[^\n]+\n$/);
-    assert.equal(await exec(['browse', 'eval', "typeof window.recordTimer === 'number' && document.querySelector('[data-cdp-recording]') === null"]), 'true\n');
+    assert.match(failedCapture, /^error: record-cdp exited 1: (FileExistsError|IsADirectoryError):[^\n]+\n$/);
+    assert.equal(await exec(['browse', 'eval', "typeof window.recordTimer === 'undefined' && document.querySelector('[data-cdp-recording]') === null"]), 'true\n');
     assert.deepEqual(fs.readdirSync('/scratch/recordings'), recordings);
     assert.deepEqual(fs.readdirSync('/artifacts'), artifacts);
     console.log('record refuses invalid names and seconds before capture and cleans up a failed capture');

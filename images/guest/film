@@ -1,0 +1,112 @@
+#!/usr/bin/python3
+import argparse
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from video import ARTIFACTS, SCRATCH, H264, available, ffmpeg, probe, publish
+
+LIMIT = 15 * 1024 * 1024 // 2
+FPS = 20
+HELP = """Make a silent, subtitled H.264 clip under 7.5 MiB.
+Bare movie names use /artifacts. Cue paths are relative to the working directory.
+Cue times are seconds in the recording. Each caption lasts up to three clip seconds.
+Print one JSON line with out, bytes, seconds and timepoints in the finished clip.
+Encoding retries at lower quality then smaller sizes and can take several minutes.
+If the exec returns a job, poll GET /v1/jobs/{jobId} until complete.
+
+  browse record start checkout
+  browse wait 2000
+  browse record stop checkout
+  echo '[{"at":0,"text":"Checkout"}]' > cues.json
+  film checkout.mp4 --cues cues.json --speed 5 --out checkout-5x.mp4"""
+
+HEADER = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+WrapStyle: 0
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,DejaVu Sans,42,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,3,0,2,36,36,36,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def timestamp(tick):
+    hours, remainder = divmod(tick * (100 // FPS), 360000)
+    minutes, remainder = divmod(remainder, 6000)
+    return f'{hours}:{minutes:02}:{remainder // 100:02}.{remainder % 100:02}'
+
+
+def subtitles(cues, duration, speed, frames, file):
+    if not isinstance(cues, list):
+        raise ValueError('supply a JSON array of {"at": seconds, "text": "caption"}')
+    points = []
+    lines = [HEADER]
+    for i, cue in enumerate(cues):
+        if not isinstance(cue, dict) or type(cue.get('at')) not in (int, float) or not (
+                isinstance(cue.get('text'), str) and cue['text'].strip()):
+            raise ValueError(f'cue {i + 1} needs numeric at and nonempty text')
+        if not 0 <= cue['at'] < duration:
+            raise ValueError(f'cue {i + 1} must be at or after 0 and before {duration:g} recording seconds')
+        tick = min(round(cue['at'] * FPS / speed), frames - 1)
+        points.append({'at': tick / FPS, 'text': cue['text']})
+        text = cue['text'].replace('\\', '\\\u200b').replace('{', r'\{').replace('}', r'\}')
+        text = r'\N'.join(text.splitlines())
+        end = min(frames, tick + 3 * FPS)
+        lines.append(f'Dialogue: 0,{timestamp(tick)},{timestamp(end)},Default,,0,0,0,,{text}\n')
+    file.write_text(''.join(lines), encoding='utf-8')
+    return points
+
+
+def movie(path):
+    return ARTIFACTS / path if '/' not in path else Path(path).absolute()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('input', metavar='IN')
+    parser.add_argument('--cues', required=True, type=Path, metavar='FILE')
+    parser.add_argument('--speed', required=True, type=float, metavar='N', help='speed multiplier, at least 1')
+    parser.add_argument('--out', required=True, metavar='FILE')
+    args = parser.parse_args()
+    if not math.isfinite(args.speed) or args.speed < 1:
+        parser.error('use a finite speed multiplier of at least 1')
+    source = movie(args.input)
+    output = movie(args.out)
+    available(output)
+    data = probe(source)
+    duration = float(data['streams'][0].get('duration', data['format']['duration']))
+    speed = min(args.speed, duration * FPS)
+    frames = max(1, round(duration * FPS / speed))
+    with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+        ass = Path(directory) / 'captions.ass'
+        temp = Path(directory) / 'clip.mp4'
+        points = subtitles(json.loads(args.cues.read_text()), duration, speed, frames, ass)
+        for quality, width in [(23, 1280), (32, 1280), (32, 960), (32, 640), (32, 426)]:
+            filters = (f'settb=AVTB,setpts=(PTS-STARTPTS)/{speed},'
+                       f'fps={FPS}:eof_action=pass,'
+                       f'scale=min(iw\\,{width}):-2,ass={ass}')
+            ffmpeg('-y', '-i', source, '-an', '-vf', filters, '-frames:v', str(frames),
+                   *H264, '-crf', str(quality), temp)
+            size = temp.stat().st_size
+            if size < LIMIT:
+                seconds = float(probe(temp)['format']['duration'])
+                if abs(seconds - frames / FPS) > 0.01:
+                    raise ValueError('incomplete encode, try a lower speed')
+                publish([(temp, output)])
+                print(json.dumps(dict(out=str(output), bytes=size, seconds=seconds, timepoints=points)))
+                return
+    raise ValueError('cannot fit under 7.5 MiB, use a higher speed or a shorter recording')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f'film: {error}')

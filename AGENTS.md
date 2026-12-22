@@ -35,7 +35,9 @@ A PR passes `Test (ubuntu-24.04)`, `Test (ubuntu-24.04-arm)`, `Image (…)`, `OT
 `kvm`, `Guest (…)` and `KVM PR guest` (after successful PR Guest builds, the amd64 PR-built artifact with a local fake) before merge.
 `KVM PR guest` requires at least one artifact listing after observing the recording job running
 and before observing its terminal result; every sampled entry must match the final listing. It also
-cancels one command and hangs up on another, and requires both to end with their files kept. Run `Test`'s steps before a push (Linux, with `tini` installed):
+cancels one command and hangs up on another, and requires both to end with their files kept.
+Both Guest builds check a two-minute recording and a subtitled 5× clip. KVM PR guest reports
+encode time and sampled memory use for a five-minute recording on 1 vCPU and 512 MiB. Run `Test`'s steps before a push (Linux, with `tini` installed):
 
 ```console
 cargo fmt --all --check

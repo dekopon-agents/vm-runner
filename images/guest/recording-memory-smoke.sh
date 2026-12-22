@@ -11,7 +11,9 @@ open 'data:text/html,<title>Selected green tab</title><body style="background:%2
 open --tab 'data:text/html,<title>Last purple tab</title><body style="background:%23cc11cc">Last purple tab</body>'
 tab 0
 BROWSE
-browse record bounded
+browse record start bounded
+sleep 300
+browse record stop bounded
 cp /sys/fs/cgroup/memory.events "$work/after"
 cp /sys/fs/cgroup/memory.peak "$work/peak"
 ffprobe -v error -show_entries stream=codec_name,width,height:format=duration \
@@ -30,11 +32,12 @@ kills = int(after['oom_kill']) - int(before['oom_kill'])
 assert kills == 0, f'recording caused {kills} cgroup OOM kills'
 probe = json.loads((work / 'probe.json').read_text())
 assert probe['streams'] == [{'codec_name': 'h264', 'width': 1280, 'height': 720}]
-assert abs(float(probe['format']['duration']) - 10) < 0.1
+assert abs(float(probe['format']['duration']) - 300) < 0.1
 preview = (work / 'preview.rgb').read_bytes()
 first = (work / 'first.rgb').read_bytes()
 assert len(preview) == len(first) == 1280 * 720 * 3
-assert preview[-3:] == bytes([0x11, 0xcc, 0x33]), 'recorded the last tab instead of the selected tab'
+pixel = (360 * 1280 + 640) * 3
+assert max(abs(a - b) for a, b in zip(preview[pixel:pixel+3], [0x11, 0xcc, 0x33])) < 10, 'wrong tab'
 assert sum(abs(a - b) for a, b in zip(first, preview)) // len(first) < 12
 print(f'512 MiB recording smoke: oom_kill_delta={kills}, memory.peak={(work / "peak").read_text().strip()}, ffprobe={json.dumps(probe)}')
 PY

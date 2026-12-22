@@ -52,7 +52,7 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
     let now = jsonwebtoken::get_current_timestamp();
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
     header.kid = Some("kvm".into());
-    let token = jsonwebtoken::encode(&header, &json!({"iss":issuer,"sub":"system:serviceaccount:test:controller","aud":["vm-runner-jail"],"exp":now+300,"iat":now,"nbf":now}), &jsonwebtoken::EncodingKey::from_ec_der(key.to_pkcs8v1().unwrap().as_ref())).unwrap();
+    let token = jsonwebtoken::encode(&header, &json!({"iss":issuer,"sub":"system:serviceaccount:test:controller","aud":["vm-runner-jail"],"exp":now+1000,"iat":now,"nbf":now}), &jsonwebtoken::EncodingKey::from_ec_der(key.to_pkcs8v1().unwrap().as_ref())).unwrap();
     let config = tempfile::NamedTempFile::new().unwrap();
     let mut value: Value =
         serde_yaml_ng::from_str(include_str!("../examples/vm-runner.yaml")).unwrap();
@@ -108,7 +108,7 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
             }
         }
     });
-    let outcome = tokio::time::timeout(Duration::from_secs(450), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(900), async {
         let pid = received_ready.await.expect("jail exited before ready");
         let status = tokio::fs::read_to_string(format!("/proc/{pid}/status")).await.unwrap();
         for field in ["Uid:", "Gid:"] {
@@ -214,7 +214,7 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         // A failed encoder must leave the artifact namespace untouched.
         let failure = succeeded(exec_job(&api, &token, "set -eu; d=$(mktemp -d /home/jail/failed-encode.XXXXXX); printf '#!/bin/sh\\neval \"out=\\${$#}\"\\nprintf junk > \"$out\"\\necho FORCED_ENCODER_FAILURE >&2\\nexit 42\\n' > \"$d/ffmpeg\"; chmod +x \"$d/ffmpeg\"; code=0; PATH=\"$d:/usr/local/bin:/usr/bin:/bin\" record-cdp rejected || code=$?; rm -rf \"$d\"; test \"$code\" -ne 0; echo ENCODE_FAILED", 25000, async || {}).await);
         assert_capture_seconds(&failure);
-        assert_eq!(exec(&api, &token, "browse eval \"typeof window.recordTimer === 'number' && document.querySelector('[data-cdp-recording]') === null\"").await["stdout"], "true\n", "record-cdp must remove its frame counter after capture");
+        assert_eq!(exec(&api, &token, "browse eval \"typeof window.recordTimer === 'undefined' && document.querySelector('[data-cdp-recording]') === null\"").await["stdout"], "true\n", "record-cdp must leave the page unchanged");
         assert!(failure["stdout"].as_str().unwrap().contains("CDP_FRAME_ELAPSED_MS="), "capture must complete before forced encoder failure: {failure}");
         assert_eq!(failure["stdout"].as_str().unwrap().lines().last(), Some("ENCODE_FAILED"));
         assert!(failure["stderr"].as_str().unwrap().contains("FORCED_ENCODER_FAILURE"), "the encode, not capture, must be the failing step: {failure}");
@@ -259,6 +259,21 @@ BROWSE"#).await;
         let selected = assert_recording(&api, &token, "current", 10.0).await;
         let pixel = (719 * 1280 + 1279) * 3;
         assert_eq!(&selected.preview[pixel..pixel + 3], &[0x11, 0xcc, 0x33], "recording must show the selected green tab, not the last purple tab");
+        exec(&api, &token, "browse record start session").await;
+        exec(&api, &token, "browse tab 1").await;
+        let result = succeeded(exec_job(&api, &token, r#"set -eu
+peak=0
+while test -d /scratch/recordings/active; do
+    used=$(awk '/^MemTotal:/ {total=$2} /^MemAvailable:/ {print total-$2}' /proc/meminfo)
+    if test "$used" -gt "$peak"; then peak=$used; fi
+    sleep 0.2
+done
+echo "peak_used_kib=$peak"
+browse record stop session"#, 1000, async || {}).await);
+        let report = result["stdout"].as_str().unwrap();
+        println!("five-minute recording on 1 vCPU / 512 MiB: {report}");
+        assert!(report.contains("time limit reached") && report.contains("encode_seconds="));
+        assert_recording(&api, &token, "session", 300.0).await;
         }
         pid
     }).await;
@@ -421,7 +436,7 @@ fn sampled_listing_rejects_partial_or_hidden_entries() {
 }
 fn valid_frame_cadence(frames: &[u64]) -> bool {
     frames.len() == 30
-        && frames[0] >= 1000
+        && frames[0] < 500
         && frames[29] >= 29_000
         && frames
             .windows(2)
@@ -429,7 +444,7 @@ fn valid_frame_cadence(frames: &[u64]) -> bool {
 }
 #[test]
 fn frame_cadence_rejects_bursts_and_missing_span() {
-    let good: Vec<u64> = (1..=30).map(|n| n * 1000).collect();
+    let good: Vec<u64> = (0..30).map(|n| n * 1000).collect();
     assert!(valid_frame_cadence(&good));
     let burst: Vec<u64> = (0..30).map(|n| 30_000 + n * 10).collect();
     assert!(!valid_frame_cadence(&burst));
@@ -501,7 +516,7 @@ async fn exec_job(
         "http://127.0.0.1:8080/jobs/{}",
         pending["jobId"].as_str().unwrap()
     );
-    tokio::time::timeout(Duration::from_secs(120), async {
+    tokio::time::timeout(Duration::from_secs(480), async {
         loop {
             let response = api.get(&job).bearer_auth(token).send().await.unwrap();
             assert_eq!(response.status(), 200, "job outcome must be known");
@@ -515,7 +530,7 @@ async fn exec_job(
         }
     })
     .await
-    .expect("job did not finish within 120 s of its 202")
+    .expect("job did not finish within 480 s of its 202")
 }
 async fn ended_commands_leave_the_vm_and_its_files(api: &reqwest::Client, token: &str) {
     let long = "echo kept > kept; sleep 600 & echo $$ $! > pids; wait";

@@ -38,25 +38,41 @@ function exec(argv, expectedCode = 0) {
   const server = http.createServer((request, response) => {
     requests.push({ url: request.url, headers: request.headers });
     response.setHeader('content-type', 'text/html');
-    response.end('<title>Identity smoke</title><script>window.browserIdentity={ua:navigator.userAgent,brands:navigator.userAgentData.brands,platform:navigator.userAgentData.platform}</script>');
+    response.end(`<link rel="icon" href="data:,"><a href="/next">Next</a>
+      <script>window.browserIdentity = {
+        ua: navigator.userAgent, data: navigator.userAgentData.toJSON()
+      }</script>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
-    const address = `http://127.0.0.1:${server.address().port}/identity`;
-    await exec(['browse', 'open', address]);
-    await exec(['browse', 'open', '--tab', address + '?tab=2']);
-    const identity = JSON.parse(await exec(['browse', 'eval', 'window.browserIdentity']));
-    assert.doesNotMatch(identity.ua, /HeadlessChrome/);
-    assert.equal(identity.platform, 'Linux');
-    assert.equal(identity.brands[0].brand, 'Chromium');
-    const navigations = requests.filter(request => request.url.startsWith('/identity'));
-    assert.equal(navigations.length, 2);
-    for (const request of navigations) {
-      assert.equal(request.headers['user-agent'], identity.ua);
-      assert.equal(request.headers['sec-ch-ua-platform'], '"Linux"');
-      assert.match(request.headers['sec-ch-ua'], /Chromium/);
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    for (const [path, selection, options] of [
+      ['/identity', [], []],
+      ['/identity?new', [], ['--tab']],
+      ['/identity?named', ['--tab', 'research'], []],
+      ['/identity?reuse', ['--tab', 'research'], []],
+    ]) {
+      await exec(['browse', ...selection, 'open', ...options, origin + path]);
+      const identity = JSON.parse(await exec(['browse', ...selection, 'eval', 'window.browserIdentity']));
+      assert.doesNotMatch(identity.ua, /HeadlessChrome/);
+      const version = identity.ua.match(/\bChrome\/(\d+)\./)[1];
+      assert.deepEqual(identity.data, {
+        brands: [{ brand: 'Chromium', version }], mobile: false, platform: 'Linux',
+      });
+      const navigations = requests.filter(request => request.url === path);
+      assert.equal(navigations.length, 1, path);
+      const { headers } = navigations[0];
+      assert.equal(headers['user-agent'], identity.ua);
+      assert.equal(headers['sec-ch-ua'], `"Chromium";v="${version}"`);
+      assert.equal(headers['sec-ch-ua-platform'], '"Linux"');
+      assert.equal(headers['sec-ch-ua-mobile'], '?0');
     }
-    console.log('desktop identity reaches the upstream and page JavaScript across execs and new tabs');
+    await exec(['browse', '--tab', 'research', 'click', 'link', 'Next']);
+    const browser = await (await fetch('http://127.0.0.1:9222/json/version')).json();
+    assert.deepEqual(requests.filter(r => r.url === '/next').map(r => r.headers['user-agent']),
+      [browser['User-Agent']]);
+    console.log('desktop identity matches each open and expires before a later click');
+    await exec(['browse', 'reset']);
     const help = await exec(['browse', '--help']);
     assert.match(help, /\/artifacts\/NAME\.mp4/);
     assert.match(help, /\/artifacts\/NAME\.png/);

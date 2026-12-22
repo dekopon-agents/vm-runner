@@ -208,6 +208,7 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         assert!(dropped().await > before, "negative packets must reach tap0's actual nft drop rule");
         assert!(tokio::fs::read_to_string("/run/vm-runner/console/serial.log").await.unwrap().contains("Run /sbin/vm-init as init process"));
         if pr_guest {
+        assert_browser_identity(&api, &token, &received_models).await;
         ended_commands_leave_the_vm_and_its_files(&api, &token).await;
         exec(&api, &token, "browse open 'data:text/html,<title>CDP proof</title><body style=\"background:#174b72;color:white\"><p>CDP proof without heading</p></body>'").await;
         assert_eq!(exec(&api, &token, "browse eval \"document.querySelector('h1') === null\"").await["stdout"], "true\n", "proof tab must have no heading");
@@ -291,6 +292,58 @@ fn succeeded(result: Value) -> Value {
     assert_eq!(result["outcome"], "executed", "{result}");
     assert_eq!(result["exitCode"], 0, "{result}");
     result
+}
+async fn assert_browser_identity(api: &reqwest::Client, token: &str, upstream: &ModelUpstream) {
+    exec(
+        api,
+        token,
+        "browse open https://models.vm.internal/browser-identity",
+    )
+    .await;
+    let result = exec(api, token, "browse eval window.browserIdentity").await;
+    let page: Value = serde_json::from_str(result["stdout"].as_str().unwrap()).unwrap();
+    let ua = page["userAgent"].as_str().unwrap();
+    assert!(!ua.contains("HeadlessChrome"), "{ua}");
+    let (_, chrome) = ua.split_once(" Chrome/").unwrap();
+    let (major, _) = chrome.split_once('.').unwrap();
+    assert!(major.parse::<u32>().unwrap() > 0);
+    assert_eq!(
+        page["userAgentData"],
+        json!({"brands":[{"brand":"Chromium","version":major}],"mobile":false,"platform":"Linux"})
+    );
+
+    let headers = upstream.browser.get().expect("missing HTTPS navigation");
+    let single = |name: &str| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next().unwrap_or_else(|| panic!("missing {name}"));
+        assert!(values.next().is_none(), "duplicate {name}");
+        value.to_str().unwrap()
+    };
+    assert_eq!(single("host"), format!("localhost:{}", upstream.port));
+    assert_eq!(single("x-dekopon-vm-subject"), "test:kvm-vm");
+    assert_eq!(
+        single("x-dekopon-vm-session"),
+        "01960000-0000-7000-8000-000000000001"
+    );
+    for name in ["authorization", "proxy-authorization", "cookie"] {
+        assert!(!headers.contains_key(name), "unexpected {name}");
+    }
+    assert_eq!(single("user-agent"), ua);
+    assert_eq!(single("sec-ch-ua"), format!(r#""Chromium";v="{major}""#));
+    assert_eq!(single("sec-ch-ua-mobile"), "?0");
+    assert_eq!(single("sec-ch-ua-platform"), r#""Linux""#);
+    let image = std::env::var("KVM_GUEST_IMAGE").unwrap();
+    let receipt = json!({
+        "guestDigest": image.split_once('@').unwrap().1,
+        "navigator": page,
+        "received": {
+            "User-Agent": single("user-agent"),
+            "Sec-CH-UA": single("sec-ch-ua"),
+            "Sec-CH-UA-Mobile": single("sec-ch-ua-mobile"),
+            "Sec-CH-UA-Platform": single("sec-ch-ua-platform"),
+        },
+    });
+    println!("Browser identity: {receipt}");
 }
 struct Recording {
     movie: Value,
@@ -735,6 +788,7 @@ struct Arrival {
 }
 struct ModelUpstream {
     port: u16,
+    browser: std::sync::Arc<std::sync::OnceLock<hyper::HeaderMap>>,
     requests: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Arrival>>,
     upstream: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -812,6 +866,8 @@ async fn model_upstream() -> (
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (sender, requests) = tokio::sync::mpsc::channel(4);
+    let browser = std::sync::Arc::new(std::sync::OnceLock::new());
+    let navigation = std::sync::Arc::clone(&browser);
     let upstream = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls = std::sync::Arc::clone(&upstream);
     let serve = async move {
@@ -825,6 +881,7 @@ async fn model_upstream() -> (
             };
             let sender = sender.clone();
             let calls = std::sync::Arc::clone(&calls);
+            let navigation = std::sync::Arc::clone(&navigation);
             let service = hyper::service::service_fn(
                 move |req: hyper::Request<hyper::body::Incoming>| {
                     let subjects: Vec<String> = req
@@ -840,7 +897,26 @@ async fn model_upstream() -> (
                         .map(|v| v.to_str().unwrap().to_owned());
                     let sender = sender.clone();
                     let calls = std::sync::Arc::clone(&calls);
+                    let navigation = std::sync::Arc::clone(&navigation);
                     async move {
+                        if req.method() == hyper::Method::GET && path == "/browser-identity" {
+                            assert!(
+                                navigation.set(req.into_parts().0.headers).is_ok(),
+                                "duplicate HTTPS navigation"
+                            );
+                            let html = br#"<link rel="icon" href="data:,"><script>
+                                window.browserIdentity = {
+                                    userAgent: navigator.userAgent,
+                                    userAgentData: navigator.userAgentData.toJSON()
+                                }
+                            </script>"#;
+                            return Ok(hyper::Response::builder()
+                                .header("content-type", "text/html")
+                                .body(http_body_util::Full::new(hyper::body::Bytes::from_static(
+                                    html,
+                                )))
+                                .unwrap());
+                        }
                         let body = http_body_util::BodyExt::collect(req.into_body())
                             .await
                             .unwrap()
@@ -900,6 +976,7 @@ async fn model_upstream() -> (
         serve,
         ModelUpstream {
             port,
+            browser,
             requests: tokio::sync::Mutex::new(requests),
             upstream,
         },

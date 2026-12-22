@@ -43,17 +43,29 @@ tabs, cookies and page state carry across execs. Playwright scripts can attach w
 `browse shot NAME` appends `.png` unless NAME ends in `.png`, `.jpg` or `.jpeg`
 (case-insensitive); the final file name must fit 128 characters.
 
-Before each `browse open` navigation, the CLI applies a desktop User-Agent without
-`HeadlessChrome` and client hints derived from the installed Chromium version.
-Node scripts share the same defaults with
-`const { configurePage } = require('/opt/playwright/browser.cjs')`: await
-`configurePage(page)` before navigating each new page. The returned CDP session
-is retained for that script's lifetime; do not detach it before navigation or
-extraction finishes. Overrides are scoped to the live attachment, not a persistent
-browser policy. A site recipe can apply an explicit identity after the default.
-This keeps Linux identity and software graphics; it adds no stealth package and
-does not change grants, egress or TLS verification. These defaults normalize page identity; site access still depends on the
-browser launch, session, network and site policy. They do not guarantee content access.
+## Desktop browser defaults
+
+Before each `browse open`, including new, named and reused tabs, the CLI applies
+a desktop User-Agent without `HeadlessChrome` and Linux client hints derived from
+the installed Chromium version. The override lasts only while that call is
+attached. A link clicked in the same batch on that tab uses the override.
+A separate `browse click` sends Chromium's own headless User-Agent and default
+hints, even on the same tab. A later `browse open` applies the defaults again.
+
+`browse record` films the selected tab without navigating or changing its identity.
+`agent-browser` runs its own browser and profile. Neither it nor raw Chromium
+inherits the override. In an attached Node script, use the helper inside an async function.
+
+```js
+const { configurePage } = require('/opt/playwright/browser.cjs');
+await configurePage(page);
+await page.goto('https://site.example');
+```
+
+Call the helper for each page and keep its returned CDP session attached through
+navigation and extraction. A site recipe can apply an explicit override after
+the default. Linux software graphics, grants, egress and TLS verification stay
+unchanged.
 
 The Guest image workflow builds both architectures on PRs without publishing. Its
 `KVM PR guest` job boots the amd64 artifact (not the released digest) against a
@@ -66,30 +78,21 @@ and is provenance-attested. Profiles must use its digest, not its tag.
 
 ## Compatibility evidence and validation boundary
 
-A headed macOS browser completed a Discord sign-in and an application-page reload
-on 2026-11-21 with its existing launch configuration: Chrome 158.0.8127.37,
-playwright-cli 0.1.24, `--enable-automation` omitted and
-`--disable-blink-features=AutomationControlled` supplied. No configuration change
-or CAPTCHA was needed on that successful attempt. This is neither a controlled
-attribution to those flags nor Linux, guest-proxy or restart-persistence proof.
-Do not copy macOS keychain settings or a signed-in desktop profile into a guest.
+Both image builds compare the page's load-time `navigator.userAgent` and
+`navigator.userAgentData` with the loopback server's request headers, including
+the Chromium brand and major version, platform and mobile flag. They also check
+that a click in a separate call returns to the browser's own User-Agent.
 
-The reusable layer is browser lifecycle plus platform-appropriate launch/page
-configuration. `configurePage` applies only to its live page attachment; raw
-Chromium and agent-browser clients do not inherit it as a persistent global
-policy. Site-specific exceptions should follow the common setup, not duplicate it.
-A startup-policy change needs its own tests rather than copying desktop flags and
-assuming a headless guest will be accepted.
+In `KVM PR guest`, `browse open` loads an HTTPS page on the test model route
+through the real jail egress proxy. The page snapshots the values while the
+override is live. A separate exec reads the snapshot and the test compares it
+with the local TLS upstream's request. The job log and step summary include
+both observations and the amd64 guest manifest digest. This proves the tested
+navigation in Firecracker. A headed desktop run cannot supply that evidence.
+Neither check establishes access to a particular site.
 
-Before calling a configuration VM-validated:
+Use these checks when validating a particular site.
 
-- Build and boot the candidate guest artifact in the existing dual-architecture
-  and PR KVM gates. Verify upstream HTTP headers against page JavaScript, separate
-  execs, new tabs, retained identity sessions, site overrides and resource bounds.
-- Use an authorized disposable Firecracker session through the actual runner
-  egress proxy and an explicitly authorized origin set. Record the guest digest,
-  architecture, subject/profile, browser version and final rendered evidence.
-  A Mac container or a local fake is not the real-site result.
 - Compare baseline, page helper and proposed launch changes in fresh sessions.
   Repeat successful public-content reads across two sessions and two threads;
   preserve DNS/egress failures, security blocks, CAPTCHA and partial renders.

@@ -12,6 +12,7 @@ const PROFILE = process.env.BROWSE_PROFILE || `${process.env.HOME || '/home/jail
 const ARTIFACTS = process.env.BROWSE_ARTIFACTS || '/artifacts';
 const MAX_OUT = Number(process.env.BROWSE_MAX_CHARS || 6000);
 const STATE = `${PROFILE}.state.json`;
+const RECORDING = '/scratch/recordings/active';
 const TABS = `${STATE}.tabs`;
 const TAB_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
@@ -28,7 +29,9 @@ browse text [SELECTOR]     visible text of the page or of SELECTOR
 browse eval JS             evaluate an expression in the page and print the JSON result
 browse wait MS             wait MS milliseconds (at most 20000)
 browse shot NAME           screenshot to /artifacts/NAME; adds .png unless .png/.jpg/.jpeg (case-insensitive)
-browse record NAME [--seconds N]  video of the current tab; 1–30 seconds (default 10)
+browse record NAME [--seconds N | N]  current tab for 1–30 seconds (default 10)
+browse record start NAME [--max-seconds N]  follow browse in the background (default 300, max 900)
+browse record stop NAME    finish and encode, or collect the automatic stop result
 browse tabs | tab N        list numbered and named tabs, or switch the unqualified selection to tab N
 browse reset               stop the browser and delete its profile (cookies, tabs); the next call starts clean
 
@@ -39,7 +42,15 @@ With no command, commands are read from stdin, one per line (quote arguments wit
 spaces), and run in order in one call. Output is capped at ${MAX_OUT} characters per command.
 Page loads are bounded so single commands finish well inside a 25 s exec; a load that times
 out still reports the page as it stands. Long batches may outlive the exec: poll the job.
-A recording longer than the exec's deadline returns a job to poll before attaching its files.
+One recorder uses scratch disk until stop, the time limit or low space. Encoding may take minutes.
+Note cue times from when start returns. Stop before reset, which closes all pages.
+If stop or film returns a job, poll GET /v1/jobs/{jobId} until complete before attaching files.
+  browse record start checkout
+  browse wait 2000
+  browse record stop checkout
+  echo '[{"at":0,"text":"Checkout"}]' > cues.json
+  film checkout.mp4 --cues cues.json --speed 5 --out checkout-5x.mp4
+film --help explains subtitles, clip times and the 7.5 MiB limit.
 Recordings write /artifacts/NAME.mp4 and /artifacts/NAME.png (the first-frame preview).
 Use browse record (record-cdp) for video, not a second browser context, Playwright
 recordVideo, or a screenshot loop: those can exhaust a 512 MiB jail.
@@ -168,6 +179,75 @@ function field(page, label) {
     .first();
 }
 
+async function follow(page) {
+  if (!fs.existsSync(RECORDING)) return;
+  const target = await targetId(page);
+  const temporary = `${RECORDING}/target.${process.pid}`;
+  try {
+    fs.writeFileSync(temporary, target);
+    fs.renameSync(temporary, `${RECORDING}/target`);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+async function record(page, args) {
+  const session = args.length > 1 && args[1] !== '--seconds';
+  const start = session && args[0] === 'start';
+  const stop = session && args[0] === 'stop';
+  const name = args[start || stop ? 1 : 0];
+  let options;
+  if (stop) {
+    if (args.length !== 2) throw new Error('usage: record stop NAME');
+    options = ['--stop'];
+  } else if (start) {
+    if (args.length !== 2 && !(args.length === 4 && args[2] === '--max-seconds')) {
+      throw new Error('usage: record start NAME [--max-seconds N]');
+    }
+    options = ['--start', args[3] ?? '300'];
+  } else {
+    if (args.length !== 1 && !(args.length === 2 && /^\d+$/.test(args[1])) &&
+        !(args.length === 3 && args[1] === '--seconds')) {
+      throw new Error('usage: record NAME [--seconds N | N], record start NAME [--max-seconds N] or record stop NAME');
+    }
+    options = ['--seconds', args[2] ?? args[1] ?? '10'];
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,123}$/.test(name) || name.endsWith('.mp4')) {
+    throw new Error('record NAME must be a flat file stem of at most 124 characters, without .mp4');
+  }
+  if (!stop && !start) {
+    for (const extension of ['mp4', 'png']) {
+      const file = `${ARTIFACTS}/${name}.${extension}`;
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) throw new Error(`record output already exists: ${file}`);
+    }
+  }
+  if (!stop) options.push('--target', await targetId(page));
+  const child = spawn('record-cdp', [...options, name], {
+    detached: start, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return new Promise((resolve, reject) => {
+    let output = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { output = (output + chunk).slice(0, MAX_OUT); });
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-MAX_OUT); });
+    child.on('error', reject);
+    child.stdout.on('end', () => {
+      if (start && output.startsWith('recording ')) {
+        child.unref();
+        resolve(output.trimEnd());
+      }
+    });
+    child.on('close', code => {
+      if (code === 0) resolve(output.trimEnd());
+      else {
+        const cause = stderr.trimEnd().split(/\r?\n/).at(-1);
+        if ((start || stop) && cause) return reject(new Error(cause));
+        reject(new Error(`record-cdp exited ${code}${cause ? `: ${cause}` : ''}`));
+      }
+    });
+  });
+}
+
 async function run(state, argv) {
   const [cmd, ...args] = argv;
   const page = state.page;
@@ -177,6 +257,7 @@ async function run(state, argv) {
       const url = tab ? args[1] : args[0];
       if (!url) throw new Error('usage: open [--tab] URL');
       if (tab) await select(state, await state.context.newPage());
+      await follow(state.page);
       await configurePage(state.page);
       // A slow page is still a page: report where it stands instead of failing the command.
       await state.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 }).catch((error) => {
@@ -221,43 +302,8 @@ async function run(state, argv) {
       await page.screenshot({ path: `${ARTIFACTS}/${file}`, type: /\.jpe?g$/i.test(file) ? 'jpeg' : 'png' });
       return `saved ${ARTIFACTS}/${file}`;
     }
-    case 'record': {
-      if (args.length !== 1 && !(args.length === 3 && args[1] === '--seconds')) {
-        throw new Error('usage: record NAME [--seconds N]');
-      }
-      const [name, , seconds = '10'] = args;
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,123}$/.test(name) || name.endsWith('.mp4')) {
-        throw new Error('record NAME must be a flat file stem of at most 124 characters, without .mp4');
-      }
-      if (!/^(?:[1-9]|[12][0-9]|30)$/.test(seconds)) throw new Error('record --seconds must be an integer from 1 to 30');
-      for (const extension of ['mp4', 'png']) {
-        const file = `${ARTIFACTS}/${name}.${extension}`;
-        try {
-          fs.lstatSync(file);
-        } catch (error) {
-          if (error.code === 'ENOENT') continue;
-          throw error;
-        }
-        throw new Error(`record output already exists: ${file}`);
-      }
-      const child = spawn('record-cdp', ['--target', await targetId(page), '--seconds', seconds, name], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let output = '';
-      let stderr = '';
-      child.stdout.on('data', (chunk) => { output = (output + chunk).slice(0, MAX_OUT); });
-      child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-MAX_OUT); });
-      return new Promise((resolve, reject) => {
-        child.on('error', reject);
-        child.on('close', (code) => {
-          if (code === 0) resolve(output.trimEnd());
-          else {
-            const cause = stderr.trimEnd().split(/\r?\n/).at(-1);
-            reject(new Error(`record-cdp exited ${code}${cause ? `: ${cause}` : ''}`));
-          }
-        });
-      });
-    }
+    case 'record':
+      return record(page, args);
     case 'tabs': {
       const names = tabNames();
       return (await Promise.all(state.context.pages().map(async (p, i) => {
@@ -270,6 +316,7 @@ async function run(state, argv) {
       if (!next) throw new Error(`no tab ${args[0]}`);
       await select(state, next);
       await next.bringToFront();
+      await follow(next);
       return where(next);
     }
     default:
@@ -307,6 +354,14 @@ async function main() {
   }
   const batch = argv.length ? [argv] : fs.readFileSync(0, 'utf8').split('\n').map(words).filter((w) => w.length);
   if (!batch.length) return process.stdout.write(HELP);
+  if (batch.length === 1 && argv[0] === 'record' && argv[1] === 'stop' && argv.length === 3) {
+    try {
+      return console.log(await record(null, argv.slice(1)));
+    } catch (error) {
+      process.exitCode = 1;
+      return console.log(`error: ${error.message}`);
+    }
+  }
   await ensureBrowser();
   const browser = await chromium.connectOverCDP(ENDPOINT, { timeout: 10000 });
   const context = browser.contexts()[0];
@@ -335,6 +390,9 @@ async function main() {
       }
       if (name && (verb === 'tab' || verb === 'reset')) {
         throw new Error(`use ${verb} without browse --tab NAME`);
+      }
+      if (!['tab', 'tabs', 'record', 'open'].includes(verb)) {
+        await follow(state.page);
       }
       console.log(cap(await run(state, command)));
     } catch (error) {

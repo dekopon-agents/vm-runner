@@ -161,35 +161,70 @@ is cleared: only `vm-proxy/sol` via the existing `models.vm.internal` Responses
 route, with a non-secret dummy key. It does not create a grant: absent model
 routing fails closed, and egress still requires the subject's proxy grant.
 
-Inside a jail, open a tab first (for example, `browse open 'data:text/html,<p>Capture me</p>'`),
-then run `browse record proof` to record the current tab (the `*` in `browse tabs`) for
-10 seconds. `browse record proof --seconds 3` selects a shorter duration; the range is 1–30.
-NAME has no `.mp4` suffix and must keep NAME.mp4 within the provider's 128-character flat-name limit.
-`record-cdp --help` describes the lower-level tool: `record-cdp proof` still records the last
-tab for 30 seconds, and `record-cdp --seconds 3 proof` selects a duration.
-Both commands capture one 1280×720 PNG frame per second from CDP `Page.startScreencast`,
-with a visible frame counter to keep static pages updating. They encode
-an H.264 MP4 with faststart and x264's `zerolatency` tune (no lookahead or B-frame
-buffering) in a private `/scratch/recordings` directory
-and probe it. Each finished file is copied into an unnamed `O_TMPFILE` in
-`/artifacts` and only then linked as `/artifacts/proof.mp4` and `/artifacts/proof.png` (the first
-captured frame), so listing and reads never see a partial file and an existing name is never
-replaced.
-Both print `/proc/meminfo` and `oom_kill /proc/vmstat` before and after encoding,
-and ffprobe duration/size/codec.
-A failed encode publishes nothing. A recording longer than the exec deadline returns a job;
-poll it to completion before attaching the files. Do not assume Stop reclaims a still-running
-child promptly.
+Use `browse record start NAME [--max-seconds N]` to follow the page that `browse`
+drives across execs, including named tabs. It returns after the first frame.
+Note elapsed seconds from then for your cues. Recording follows the selected
+tab as it loads. If it closes, the last frame repeats until the next page
+command selects a live tab. Losing the browser ends capture early.
+One recording can run at a time. It ends at 300 seconds by default (range 1–900).
+Use `browse record stop NAME` to finish early or collect the result of an automatic
+stop. If an exec returns a job, poll `GET /v1/jobs/{jobId}` to completion before
+using the files. A cancelled wait leaves the recorder running. Repeat the stop
+command to collect the result.
+
+```sh
+browse open 'data:text/html,<button onclick="this.textContent=42">Compute</button>'
+browse record start checkout
+browse wait 3000
+browse click button Compute
+browse wait 3000
+browse record stop checkout
+echo '[{"at":3,"text":"The button shows the result"}]' > cues.json
+film checkout.mp4 --cues cues.json --speed 5 --out checkout-5x.mp4
+```
+
+For a single exec, `browse record proof` captures the current tab for 10 seconds.
+`browse record proof 3` and `browse record proof --seconds 3` select 1–30 seconds.
+`record-cdp proof` is the lower-level command (30 seconds by default).
+Use a flat NAME without `.mp4`, up to 124 characters. Output is a silent 1280×720
+faststart H.264 movie in `/artifacts/NAME.mp4` and its first frame in
+`/artifacts/NAME.png`. Each file is linked only when complete. Existing files are
+never replaced. Stop recording before `browse reset`, which closes all pages.
+
+The recorder reads CDP screencast frames without modifying the page. It samples
+twice a second for sessions and once a second for short recordings. It stores
+session frames as JPEGs in `/scratch/recordings` and reuses the previous frame
+when nothing changes. Low free space ends capture early to leave room for encoding.
+Stop reports the reason, encode time and probe results. If a session encode or
+publication fails, the error names the directory with the saved frames.
+If scratch fills completely, free space and use the directory printed by
+`browse record stop NAME` to recover the movie under a fresh name. From that directory, run the following command, then
+pass `./recovered.mp4` to `film`.
+
+```sh
+ffmpeg -n -framerate 2 -i frame%04d.jpg \
+    -vf 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1' \
+    -c:v libx264 -threads 1 -tune zerolatency -pix_fmt yuv420p -movflags +faststart recovered.mp4
+```
+
+`film IN --cues FILE --speed N --out FILE` resolves bare movie names in
+`/artifacts` and reads relative cue paths from the working directory. Supply a
+JSON array of cue objects with `at` in seconds from the **start of the recording**
+and nonempty `text`. Use a speed multiplier of at least 1. At 5×, a cue at 61
+starts at 12.2 seconds. Captions use DejaVu Sans and last up to three seconds
+in the finished clip. The single JSON output line gives `out`, `bytes`, `seconds`
+and `timepoints` with each `at` rounded to a clip frame and its original `text`.
+Encoding may take minutes. It retries at lower quality, then smaller widths.
+If no version fits **under 7.5 MiB**, it publishes nothing. Increase the speed
+or use a shorter recording.
 
 ## Limits in a 512 MiB jail
 
 Use `browse record` for video within the existing browser. On `pw-1c512m` (one vCPU,
 512 MiB), a second Playwright context with `recordVideo` produced 12 KB of blank frames;
 a 40-screenshot loop took more than 3.5 minutes. Both reached the pod's 640 Mi
-`memory.peak` limit. Do not use either approach for video. Given the shipped tool's name,
-`record-cdp` produced a 30.0-second 1280×720 H.264 MP4 in 78 seconds. Capture plus encoding
-takes longer than the resulting video's playback duration; poll the job instead of starting
-another recorder.
+`memory.peak` limit. Do not use either approach for video. Encoding uses one thread with x264's
+`zerolatency` tune to limit buffering.
 
 For an offline memory regression check, run a built guest-stage image as `$guest_image`:
 
@@ -203,7 +238,9 @@ docker run --rm --init --network none --cpus 1 --memory 512m --memory-swap 512m 
   -i HOME=/home/jail PATH=/usr/local/bin:/usr/bin:/bin sh /tmp/recording-memory-smoke.sh
 ```
 
-This cgroup v2 check records the selected of two tabs for the default 10 seconds,
+This cgroup v2 check records the selected of two tabs for the default five minutes,
 requires no OOM kills (even if the encoder survives one), and checks the codec,
-dimensions, duration, selected-page pixels and first-frame preview. The KVM gate
-still proves the PR-built image in a 512 MiB guest.
+dimensions, duration, selected-page pixels and first-frame preview. It prints encode
+time and the cgroup memory peak in bytes. KVM PR guest also reports encode time
+and samples used guest memory (MemTotal minus MemAvailable) during the five-minute
+recording and encode in a 1 vCPU, 512 MiB VM.

@@ -81,17 +81,21 @@ RUN case "$TARGETARCH" in \
     && install -m 0755 /tmp/package/claude /usr/local/bin/claude-native \
     && rm /tmp/claude.tgz /tmp/package/claude && rmdir /tmp/package
 COPY --chmod=0755 claude-wrapper /usr/local/bin/claude
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core python3-websockets \
+    && rm -rf /var/lib/apt/lists/*
 COPY --chmod=0755 vm-guest-agent /usr/local/bin/vm-guest-agent
 COPY --chmod=0755 vm-init /sbin/vm-init
 COPY --chmod=0755 browse /usr/local/bin/browse
-COPY --chmod=0755 record-cdp /usr/local/bin/record-cdp
+COPY --chmod=0755 record-cdp film /usr/local/bin/
+COPY video.py /usr/local/bin/
 COPY browser.cjs /opt/playwright/browser.cjs
 COPY browser-smoke.cjs /tmp/browser-smoke.cjs
 # Match the guest agent's cleared environment and identity, not Docker ENV defaults.
-RUN install -d -o 1000 -g 1000 -m 0700 /scratch/recordings \
+RUN --mount=type=tmpfs,target=/scratch/recordings,size=32m \
+    install -d -o 1000 -g 1000 -m 0700 /scratch/recordings \
     && setpriv --reuid=1000 --regid=1000 --clear-groups \
     env -i HOME=/home/jail PATH=/usr/local/bin:/usr/bin:/bin node /tmp/browser-smoke.cjs \
-    && rm /tmp/browser-smoke.cjs && rmdir /scratch/recordings \
+    && rm /tmp/browser-smoke.cjs \
     && rm -rf /home/jail/.agent-browser /home/jail/.agent-browser-profile
 COPY toolkit-smoke.sh /tmp/toolkit-smoke.sh
 RUN --network=none setpriv --reuid=1000 --regid=1000 --clear-groups \

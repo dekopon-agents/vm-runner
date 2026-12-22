@@ -1,152 +1,306 @@
-#!/bin/sh
-set -eu
-# Capture a live CDP tab, then atomically publish only a probed MP4.
-usage() {
-    cat <<'HELP'
-usage: record-cdp [--seconds N] [--target ID] NAME
-
-Record an existing CDP tab as /artifacts/NAME.mp4 and its first frame as NAME.png.
-N is an integer from 1 to 30 (default 30); NAME is an ASCII flat file stem of
-at most 124 characters, beginning with an alphanumeric, without a .mp4 suffix.
-The last tab is recorded unless --target selects a CDP target ID (used by browse).
-Use browse record NAME [--seconds N] for browse's current tab (default 10 seconds).
-Recordings longer than the exec deadline return a job to poll before attaching files.
-HELP
-}
-name=
-seconds=30
-target=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -h|--help) usage; exit 0 ;;
-        --seconds|--target)
-            if [ "$#" -lt 2 ] || [ -z "$2" ]; then usage >&2; exit 2; fi
-            case "$1" in --seconds) seconds=$2 ;; --target) target=$2 ;; esac
-            shift 2 ;;
-        -*) usage >&2; exit 2 ;;
-        *)
-            if [ -n "$name" ] || [ -z "$1" ]; then usage >&2; exit 2; fi
-            name=$1
-            shift ;;
-    esac
-done
-export LC_ALL=C
-case "$name" in
-    [!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*|*.mp4|'')
-        echo 'record NAME must be a flat file stem of at most 124 characters, without .mp4' >&2; exit 2 ;;
-esac
-if [ "${#name}" -gt 124 ]; then
-    echo 'record NAME must be a flat file stem of at most 124 characters, without .mp4' >&2; exit 2
-fi
-case "$seconds" in
-    [1-9]|[12][0-9]|30) ;;
-    *) echo 'record --seconds must be an integer from 1 to 30' >&2; exit 2 ;;
-esac
-artifacts=${BROWSE_ARTIFACTS:-/artifacts}
-work=$(mktemp -d /scratch/recordings/.record.XXXXXX)
-trap 'rm -rf "$work"' EXIT HUP INT TERM
-node - "$work" "$seconds" "$target" <<'JS'
-const {chromium} = require(process.env.BROWSE_PLAYWRIGHT || '/opt/playwright/node_modules/playwright');
-const fs = require('node:fs');
-const path = require('node:path');
-(async () => {
-  const seconds = Number(process.argv[3]);
-  const target = process.argv[4];
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${process.env.BROWSE_PORT || 9222}`, {timeout:30000});
-  let page;
-  let cdp;
-  try {
-    const pages = browser.contexts()[0].pages();
-    if (!target) page = pages.at(-1);
-    else for (const candidate of pages) {
-      const session = await candidate.context().newCDPSession(candidate);
-      try {
-        if ((await session.send('Target.getTargetInfo')).targetInfo.targetId === target) page = candidate;
-      } finally {
-        await session.detach().catch(() => {});
-      }
-    }
-    if (!page) throw new Error(target ? `no CDP target ${target}` : 'no CDP tab to record');
-    await page.bringToFront();
-    await page.setViewportSize({width:1280, height:720});
-    cdp = await page.context().newCDPSession(page);
-    await cdp.send('Page.enable');
-    let count = 0;
-    const frameElapsed = [];
-    const started = performance.now();
-    await page.evaluate(() => {
-      const marker = document.createElement('div');
-      marker.dataset.cdpRecording = 'true';
-      marker.style.cssText = 'position:fixed;top:0;left:0;background:#174b72;color:white;z-index:2147483647';
-      (document.body || document.documentElement).append(marker);
-      let n = 0;
-      window.recordTimer = setInterval(() => {
-        marker.textContent = `CDP proof frame ${++n}`;
-      }, 1000);
-    });
-    await new Promise((resolve, reject) => {
-      const limit = setTimeout(() => reject(new Error(`screencast stalled at ${count}/${seconds} frames`)), 55000);
-      cdp.on('Page.screencastFrame', async ({data, sessionId}) => {
-        try {
-          const elapsed = Math.round(performance.now() - started);
-          if (count < seconds && elapsed >= (count + 1) * 1000 &&
-              (count === 0 || elapsed - frameElapsed.at(-1) >= 500)) {
-            fs.writeFileSync(path.join(process.argv[2], `frame${String(count++).padStart(2,'0')}.png`), Buffer.from(data, 'base64'));
-            frameElapsed.push(elapsed);
-          }
-          await cdp.send('Page.screencastFrameAck', {sessionId});
-          if (count === seconds) { clearTimeout(limit); resolve(); }
-        } catch (error) { clearTimeout(limit); reject(error); }
-      });
-      cdp.send('Page.startScreencast', {format:'png', everyNthFrame:1}).catch(error => { clearTimeout(limit); reject(error); });
-    });
-    console.log(`CDP_FRAME_ELAPSED_MS=${frameElapsed.join(',')}`);
-    console.log(`CDP_CAPTURE_ELAPSED_MS=${Math.round(performance.now() - started)}`);
-  } finally {
-    if (cdp) {
-      cdp.removeAllListeners('Page.screencastFrame');
-      await cdp.send('Page.stopScreencast').catch(() => {});
-      await page.evaluate(() => {
-        clearInterval(window.recordTimer);
-        document.querySelectorAll('[data-cdp-recording]').forEach((e) => e.remove());
-      }).catch(() => {});
-      await cdp.detach().catch(() => {});
-    }
-    await browser.close().catch(() => {});
-  }
-})().catch(e => {
-  console.error(e);
-  console.error(`record-cdp: ${String(e?.message ?? e).split('\n')[0]}`);
-  process.exit(1);
-});
-JS
-cp "$work/frame00.png" "$work/preview.png"
-grep -E 'MemTotal|MemFree|MemAvailable' /proc/meminfo
-grep oom_kill /proc/vmstat
-ffmpeg -hide_banner -loglevel error -framerate 1 -i "$work/frame%02d.png" \
-    -c:v libx264 -tune zerolatency -threads 1 -pix_fmt yuv420p -r 30 -movflags +faststart "$work/output.mp4"
-grep -E 'MemTotal|MemFree|MemAvailable' /proc/meminfo
-grep oom_kill /proc/vmstat
-ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height -of json "$work/output.mp4"
-python3 - "$work/output.mp4" <<'PY'
+#!/usr/bin/python3
+import argparse
+import base64
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
 import sys
-with open(sys.argv[1], 'rb') as f:
-    p = f.read(1 << 20)
-assert p.index(b'moov') < p.index(b'mdat')
-PY
-python3 - "$work" "$name" "$artifacts" <<'PY'
-import os, shutil, sys
-work, name, artifacts = sys.argv[1:]
-dir_fd = os.open(artifacts, os.O_RDONLY | os.O_DIRECTORY)
-try:
-    for src, dst in (('output.mp4', f'{name}.mp4'), ('preview.png', f'{name}.png')):
-        fd = os.open(artifacts, os.O_TMPFILE | os.O_WRONLY, 0o644)
-        with open(os.path.join(work, src), 'rb') as f, os.fdopen(fd, 'wb') as out:
-            shutil.copyfileobj(f, out)
-            out.flush()
-            os.fsync(fd)
-            os.link(f'/proc/self/fd/{fd}', dst, dst_dir_fd=dir_fd)
-finally:
-    os.close(dir_fd)
-PY
-printf 'published %s/%s.mp4 and matching PNG\n' "$artifacts" "$name"
+import tempfile
+import time
+from urllib.request import urlopen
+
+from websockets.exceptions import WebSocketException
+from websockets.sync.client import connect
+
+from video import ARTIFACTS, SCRATCH, H264, available, ffmpeg, probe, publish
+
+ACTIVE = SCRATCH / 'active'
+PORT = int(os.environ.get('BROWSE_PORT', 9222))
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=(
+        'Record the last CDP tab for 1–30 seconds (default 30) as /artifacts/NAME.mp4 '
+        'and NAME.png. Use browse record start NAME and browse record stop NAME for '
+        'a session. Poll the returned job if encoding exceeds the exec deadline.'))
+    parser.add_argument('name', metavar='NAME')
+    parser.add_argument('--target', metavar='ID')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--seconds', default='30', metavar='N')
+    mode.add_argument('--start', metavar='MAX', help=argparse.SUPPRESS)
+    mode.add_argument('--stop', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9._-]{0,123}', args.name) or args.name.endswith('.mp4'):
+        parser.error('record NAME must be a flat file stem of at most 124 characters, without .mp4')
+    if not re.fullmatch('[1-9]|[12][0-9]|30', args.seconds):
+        parser.error('record --seconds must be an integer from 1 to 30')
+    if args.start is not None and not re.fullmatch('[1-9][0-9]?|[1-8][0-9]{2}|900', args.start):
+        parser.error('record --max-seconds must be an integer from 1 to 900')
+    return args
+
+
+def pages():
+    with urlopen(f'http://127.0.0.1:{PORT}/json/list', timeout=2) as response:
+        return [tab['id'] for tab in json.load(response) if tab['type'] == 'page']
+
+
+def page_frames(target, session):
+    if not target:
+        targets = pages()
+        if not targets:
+            raise RuntimeError('no CDP tab to record, open a page and retry')
+        target = targets[0]
+    commands = [('Page.bringToFront', {})]
+    if not session:
+        commands.append(('Emulation.setDeviceMetricsOverride', {
+            'width': 1280, 'height': 720, 'deviceScaleFactor': 1, 'mobile': False}))
+    commands.append(('Page.startScreencast', {
+        'format': 'jpeg' if session else 'png', 'quality': 82, 'maxWidth': 1280, 'maxHeight': 900}))
+    with connect(f'ws://127.0.0.1:{PORT}/devtools/page/{target}',
+                 open_timeout=5, close_timeout=1, max_size=8 << 20, compression=None) as socket:
+        for i, (method, params) in enumerate(commands):
+            socket.send(json.dumps(dict(id=i, method=method, params=params)))
+        while True:
+            try:
+                event = json.loads(socket.recv(timeout=0.1))
+            except TimeoutError:
+                yield None
+                continue
+            if 'error' in event:
+                raise RuntimeError(event['error']['message'])
+            if event.get('method') != 'Page.screencastFrame':
+                yield None
+                continue
+            params = event['params']
+            socket.send(json.dumps(dict(id=4, method='Page.screencastFrameAck',
+                                        params={'sessionId': params['sessionId']})))
+            yield base64.b64decode(params['data'])
+
+
+def screencast(target, session):
+    retry_until = None
+    while True:
+        try:
+            for frame in page_frames(target, session):
+                if frame is not None:
+                    retry_until = None
+                yield frame
+        except (WebSocketException, OSError, RuntimeError):
+            if not session:
+                raise
+            while target not in pages():
+                for _ in range(10):
+                    time.sleep(0.1)
+                    yield None
+            if retry_until is None:
+                retry_until = time.monotonic() + 5
+            if time.monotonic() >= retry_until:
+                raise
+            time.sleep(0.1)
+            yield None
+
+
+def save_frame(work, pattern, index, latest, used):
+    frame = work / (pattern % index)
+    needed = (16 << 20) + 2 * (used + len(latest or b''))
+    if shutil.disk_usage(work).free < needed:
+        raise OSError(errno.ENOSPC, 'low disk space, free space before recording')
+    if latest is None:
+        os.link(work / (pattern % (index - 1)), frame)
+        return used
+    try:
+        frame.write_bytes(latest)
+    except OSError:
+        frame.unlink(missing_ok=True)
+        raise
+    return used + len(latest)
+
+
+def capture(work, target, seconds, session, ready):
+    rate = 2 if session else 1
+    pattern = 'frame%04d.' + ('jpg' if session else 'png')
+    elapsed = []
+    started = None
+    latest = None
+    used = 0
+    stream = screencast(target, session)
+    first_deadline = time.monotonic() + 10
+    reason = 'time limit reached'
+    try:
+        while True:
+            now = time.monotonic()
+            if started is None and now > first_deadline:
+                raise TimeoutError('no CDP frame in 10 seconds, open a page and retry')
+            if started is not None:
+                if session and not (work / 'running').exists():
+                    reason = 'stopped'
+                    break
+                if now >= started + seconds:
+                    break
+                if session:
+                    selected = (work / 'target').read_text()
+                    if selected != target:
+                        stream.close()
+                        target = selected
+                        stream = screencast(target, session)
+                        latest = None
+                        continue
+                if now >= started + len(elapsed) / rate:
+                    try:
+                        used = save_frame(work, pattern, len(elapsed), latest, used)
+                    except OSError as error:
+                        if error.errno != errno.ENOSPC or not elapsed:
+                            raise
+                        reason = 'low disk space, stopped early and kept captured frames'
+                        break
+                    latest = None
+                    elapsed.append(round((now - started) * 1000))
+                    if len(elapsed) == 1 and session:
+                        ready()
+                    continue
+            try:
+                frame = next(stream)
+            except (WebSocketException, OSError, RuntimeError, ValueError) as error:
+                if not session or not elapsed:
+                    raise
+                reason = f'screencast stopped early: {error}'
+                break
+            if frame is not None:
+                latest = frame
+                if started is None:
+                    started = time.monotonic()
+    finally:
+        stream.close()
+    if not session:
+        print('CDP_FRAME_ELAPSED_MS=' + ','.join(map(str, elapsed)))
+        print(f'CDP_CAPTURE_ELAPSED_MS={round((now - started) * 1000)}', flush=True)
+    return pattern, rate, len(elapsed), reason
+
+
+def encode(work, name, pattern, rate, count, reason):
+    start = time.monotonic()
+    movie = work / 'output.mp4'
+    preview = work / 'preview.png'
+    scale = 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1'
+    ffmpeg('-framerate', str(rate), '-i', work / pattern, '-vf', scale, *H264, movie)
+    ffmpeg('-i', work / (pattern % 0), '-vf', scale, '-frames:v', '1', '-threads', '1', preview)
+    data = probe(movie)
+    if abs(float(data['format']['duration']) - count / rate) > 0.1:
+        raise ValueError('encoded duration does not match capture')
+    with movie.open('rb') as file:
+        header = file.read(1 << 20)
+        if header.index(b'moov') > header.index(b'mdat'):
+            raise ValueError('missing MP4 faststart')
+    elapsed = time.monotonic() - start
+    output = ARTIFACTS / f'{name}.mp4'
+    publish([(movie, output), (preview, ARTIFACTS / f'{name}.png')])
+    return f'{reason}\nencode_seconds={elapsed:.3f}\n{json.dumps(data)}\npublished {output} and matching PNG'
+
+
+def current_name():
+    try:
+        return (ACTIVE / 'name').read_text()
+    except FileNotFoundError:
+        return None
+
+
+def stop(name, lock, receipt):
+    running = current_name()
+    if running == name:
+        print('If stop returns a job, poll GET /v1/jobs/{jobId} until complete.', flush=True)
+        (ACTIVE / 'running').unlink(missing_ok=True)
+        fcntl.flock(lock, fcntl.LOCK_SH)
+    if receipt.exists():
+        result = json.loads(receipt.read_text())
+        receipt.unlink()
+        if 'error' in result:
+            raise RuntimeError(result['error'])
+        print(result['output'])
+    elif running:
+        if running == name:
+            raise RuntimeError(f'recorder exited unexpectedly, inspect {ACTIVE.resolve()}')
+        raise RuntimeError(f'recording {running}, use browse record stop {running}')
+    else:
+        raise RuntimeError('no recording running, use browse record start NAME')
+
+
+def memory():
+    for file in ('/proc/meminfo', '/proc/vmstat'):
+        for line in Path(file).read_text().splitlines():
+            if line.startswith(('MemTotal:', 'MemFree:', 'MemAvailable:', 'oom_kill ')):
+                print(line)
+
+
+def main():
+    args = arguments()
+    name = args.name
+    lock = os.open(SCRATCH, os.O_DIRECTORY)
+    receipt = SCRATCH / f'{name}.result'
+    if args.stop:
+        return stop(name, lock, receipt)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        running = current_name()
+        if not running:
+            raise RuntimeError('recorder is starting or finishing, retry shortly') from None
+        raise RuntimeError(f'already recording {running}, use browse record stop {running}') from None
+    ACTIVE.unlink(missing_ok=True)
+    if args.start:
+        for ext in ('mp4', 'png'):
+            available(ARTIFACTS / f'{name}.{ext}')
+        receipt.unlink(missing_ok=True)
+    work = Path(tempfile.mkdtemp(dir=SCRATCH, prefix='.record.'))
+    detached = False
+
+    def save_result(**result):
+        pending = work / 'result'
+        pending.write_text(json.dumps(result))
+        pending.replace(receipt)
+
+    def ready():
+        nonlocal detached
+        save_result(error=f'recorder interrupted or scratch disk full (ENOSPC), free space and inspect {work}')
+        print(f'recording {name} for up to {args.start} seconds, use browse record stop {name}. '
+              'If stop returns a job, poll GET /v1/jobs/{jobId} until complete.', flush=True)
+        with (work / 'log').open('w') as log:
+            os.dup2(log.fileno(), 1)
+            os.dup2(log.fileno(), 2)
+        detached = True
+
+    try:
+        (work / 'name').write_text(name)
+        (work / 'target').write_text(args.target or '')
+        (work / 'running').touch()
+        ACTIVE.symlink_to(work)
+        frames = capture(work, args.target, int(args.start or args.seconds), bool(args.start), ready)
+        if not detached:
+            memory()
+        output = encode(work, name, *frames)
+        if not detached:
+            memory()
+            print(output)
+    except Exception as error:
+        if not detached:
+            shutil.rmtree(work)
+            raise
+        save_result(error=f'{type(error).__name__}: {error}, recording files kept in {work}')
+    else:
+        if detached:
+            save_result(output=output)
+        shutil.rmtree(work)
+    finally:
+        ACTIVE.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except RuntimeError as error:
+        sys.exit(str(error))
+    except Exception as error:
+        sys.exit(f'{type(error).__name__}: {error}')

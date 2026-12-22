@@ -328,7 +328,9 @@ selected by that npm version's postinstall), on both amd64 and arm64. Both tools
 `/usr/local/bin/chromium`, the baked Playwright Chromium; no `agent-browser install`
 or runtime browser download is needed.
 
-Use `browse record NAME [--seconds N]` for a video of browse's current tab; see the
+Use `browse record start NAME` and `browse record stop NAME` across browser commands,
+or `browse record NAME [--seconds N]` for a short video of the current tab. Use
+`film` to speed it up and burn in subtitles. See the
 [CDP video recipe and jail limits](images/guest/README.md#cdp-video-recipe).
 
 ```sh
@@ -354,7 +356,7 @@ The image build runs a uid-1000, cleared-environment smoke test with data URLs
 and a loopback HTTP server. It compares page identity with request headers,
 checks open/snapshot/close across separate exec groups, kills each
 client group on exit, and verifies browse and AB coexist without sharing pages. It also checks
-recording argument refusals before capture and marker cleanup after capture failure.
+recording refusals, page and tab changes, still time and subtitle timing in a 5× clip.
 `verify.sh` checks the exported ext4 contains both CLIs, AB's native binary and the
 Chromium target. Both architectures run the image checks. `KVM PR guest` boots
 the amd64 artifact and checks the same identity through the jail's HTTPS proxy.

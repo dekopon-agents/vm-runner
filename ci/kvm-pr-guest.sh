@@ -40,4 +40,9 @@ docker run --rm --user 0:0 --group-add 1000 --cap-drop ALL \
   --sysctl net.ipv6.conf.default.disable_ipv6=0 \
   --tmpfs /run/vm-runner:rw,gid=1000,mode=2770 \
   -v "$RUNNER_TEMP/images:/images:ro" -v "$PWD:$PWD:ro" -w "$PWD" \
-  -e KVM_GUEST_IMAGE -e KVM_PR_GUEST=1 --entrypoint "$(cat "$RUNNER_TEMP/kvm-executable")" vm-runner:kvm --nocapture
+  -e KVM_GUEST_IMAGE -e KVM_PR_GUEST=1 --entrypoint "$(cat "$RUNNER_TEMP/kvm-executable")" vm-runner:kvm --nocapture \
+  | tee "$RUNNER_TEMP/kvm-pr.log"
+receipt=$(sed -n 's/^Browser identity: //p' "$RUNNER_TEMP/kvm-pr.log" | jq -es --arg digest "sha256:$hash" '
+  if length == 1 and .[0].guestDigest == $digest then .[0]
+  else error("expected one browser receipt for the PR guest manifest") end')
+printf '### Browser identity (amd64 Firecracker)\n\n~~~json\n%s\n~~~\n' "$receipt" >> "$GITHUB_STEP_SUMMARY"

@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 
 // Separate exec groups, cleared env, and group cleanup after EVERY command, as in guest.rs.
 // AB must setsid its own daemon; merely surviving a shell exit is not sufficient.
@@ -33,7 +34,45 @@ function exec(argv, expectedCode = 0) {
 (async () => {
   assert.equal(process.getuid(), 1000);
   const page = title => `data:text/html,${encodeURIComponent(`<title>${title}</title><h1>${title}</h1><button>Local action</button>`)}`;
+  const requests = [];
+  const server = http.createServer((request, response) => {
+    requests.push({ url: request.url, headers: request.headers });
+    response.setHeader('content-type', 'text/html');
+    response.end(`<link rel="icon" href="data:,"><a href="/next">Next</a>
+      <script>window.browserIdentity = {
+        ua: navigator.userAgent, data: navigator.userAgentData.toJSON()
+      }</script>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    for (const [path, selection, options] of [
+      ['/identity', [], []],
+      ['/identity?new', [], ['--tab']],
+      ['/identity?named', ['--tab', 'research'], []],
+      ['/identity?reuse', ['--tab', 'research'], []],
+    ]) {
+      await exec(['browse', ...selection, 'open', ...options, origin + path]);
+      const identity = JSON.parse(await exec(['browse', ...selection, 'eval', 'window.browserIdentity']));
+      assert.doesNotMatch(identity.ua, /HeadlessChrome/);
+      const version = identity.ua.match(/\bChrome\/(\d+)\./)[1];
+      assert.deepEqual(identity.data, {
+        brands: [{ brand: 'Chromium', version }], mobile: false, platform: 'Linux',
+      });
+      const navigations = requests.filter(request => request.url === path);
+      assert.equal(navigations.length, 1, path);
+      const { headers } = navigations[0];
+      assert.equal(headers['user-agent'], identity.ua);
+      assert.equal(headers['sec-ch-ua'], `"Chromium";v="${version}"`);
+      assert.equal(headers['sec-ch-ua-platform'], '"Linux"');
+      assert.equal(headers['sec-ch-ua-mobile'], '?0');
+    }
+    await exec(['browse', '--tab', 'research', 'click', 'link', 'Next']);
+    const browser = await (await fetch('http://127.0.0.1:9222/json/version')).json();
+    assert.deepEqual(requests.filter(r => r.url === '/next').map(r => r.headers['user-agent']),
+      [browser['User-Agent']]);
+    console.log('desktop identity matches each open and expires before a later click');
+    await exec(['browse', 'reset']);
     const help = await exec(['browse', '--help']);
     assert.match(help, /\/artifacts\/NAME\.mp4/);
     assert.match(help, /\/artifacts\/NAME\.png/);
@@ -140,6 +179,7 @@ function exec(argv, expectedCode = 0) {
     assert.equal(fs.existsSync('/home/jail/.agent-browser/guest.sock'), false);
     console.log('jail browser smoke passed: open/snapshot/close across cleaned exec groups');
   } finally {
+    await new Promise(resolve => server.close(resolve));
     await exec(['agent-browser', 'close']);
     await exec(['browse', 'reset']);
   }

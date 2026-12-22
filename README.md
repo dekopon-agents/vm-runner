@@ -318,6 +318,10 @@ build-time offline smoke checks and image verification.
 ## Guest browser tools
 
 The guest keeps its existing Playwright-backed custom `browse` CLI as the default.
+`browse open` applies a desktop User-Agent and matching Chromium client hints.
+Attached Node scripts can call `configurePage(page)` from `/opt/playwright/browser.cjs`
+before navigating. See [the guest browser defaults](images/guest/README.md#desktop-browser-defaults)
+for attachment lifetime, later clicks and site overrides.
 It does **not** install Microsoft's `playwright-cli`. Alongside it, `agent-browser`
 0.38.1 uses the checksum-pinned upstream Linux native binary (the same release asset
 selected by that npm version's postinstall), on both amd64 and arm64. Both tools use
@@ -346,14 +350,14 @@ Unix daemon calls `setsid`, like browse's detached Chromium, so exec process-gro
 cleanup does not kill it; the VM lifetime still bounds both. No guest-agent or
 isolation policy changes are required, and TLS verification remains enabled.
 
-The image build runs a uid-1000, cleared-environment smoke test using only static
-data URLs. It checks open/snapshot/close across separate exec groups, kills each
+The image build runs a uid-1000, cleared-environment smoke test with data URLs
+and a loopback HTTP server. It compares page identity with request headers,
+checks open/snapshot/close across separate exec groups, kills each
 client group on exit, and verifies browse and AB coexist without sharing pages. It also checks
 recording argument refusals before capture and marker cleanup after capture failure.
 `verify.sh` checks the exported ext4 contains both CLIs, AB's native binary and the
-Chromium target. Dual-arch guest PR CI is the full image gate. **An image build is
-not Firecracker/KVM proof**: guest boot, trusted-CA egress and real execs still need
-separate authorized KVM validation before deployment.
+Chromium target. Both architectures run the image checks. `KVM PR guest` boots
+the amd64 artifact and checks the same identity through the jail's HTTPS proxy.
 
 ### Paired evaluation (instructions only)
 

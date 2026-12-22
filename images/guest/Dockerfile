@@ -88,6 +88,7 @@ COPY --chmod=0755 vm-init /sbin/vm-init
 COPY --chmod=0755 browse /usr/local/bin/browse
 COPY --chmod=0755 record-cdp film /usr/local/bin/
 COPY video.py /usr/local/bin/
+COPY browser.cjs /opt/playwright/browser.cjs
 COPY browser-smoke.cjs /tmp/browser-smoke.cjs
 # Match the guest agent's cleared environment and identity, not Docker ENV defaults.
 RUN --mount=type=tmpfs,target=/scratch/recordings,size=32m \

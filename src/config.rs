@@ -69,6 +69,60 @@ pub(crate) struct Profile {
     pub idle_seconds: u64,
     pub max_seconds: u64,
     pub egress: Egress,
+    #[serde(default, skip_serializing_if = "Requirements::is_empty")]
+    pub preconditions: Requirements,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<bool>,
+}
+impl Profile {
+    pub fn omit(&self, telemetry: Option<&Telemetry>) -> Omit {
+        let mut omit = telemetry.map_or_else(Omit::default, |t| t.omit.clone());
+        omit.sensitive = !self.preconditions.is_empty();
+        omit
+    }
+    pub fn models_enabled(&self) -> bool {
+        self.models.unwrap_or(self.preconditions.is_empty())
+    }
+}
+pub(crate) type Requirements = Names<Requirement>;
+
+impl Default for Requirements {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl serde::Serialize for Requirements {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(name, requirement)| (name, requirement)))
+    }
+}
+
+impl Requirements {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|(key, _)| key)
+    }
+
+    pub fn sorted_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.keys().cloned().collect();
+        names.sort();
+        names
+    }
+}
+
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Requirement {
+    pub kind: String,
+    #[serde(default = "thirty_seconds")]
+    pub min_remaining_seconds: u64,
+}
+fn thirty_seconds() -> u64 {
+    30
 }
 #[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -277,6 +331,8 @@ impl DetailConfig {
 #[derive(Clone, Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Omit {
+    #[serde(skip)]
+    pub sensitive: bool,
     #[serde(default)]
     pub headers: Vec<OmitName>,
     #[serde(default)]
@@ -342,6 +398,8 @@ pub(crate) struct Jails {
     pub cpu_request_milli: Option<NonZeroU32>,
     #[serde(default = "fetch_timeout")]
     pub fetch_timeout_seconds: u64,
+    #[serde(default = "thirty_seconds")]
+    pub precondition_wait_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Models>,
 }
@@ -366,6 +424,14 @@ pub(crate) fn digest_pinned(image: &str) -> bool {
     })
 }
 pub(crate) struct Names<T>(pub Vec<(String, T)>);
+impl<T> Names<T> {
+    pub fn get(&self, key: &str) -> Option<&T> {
+        self.0
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+}
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Names<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Entries<T>(std::marker::PhantomData<T>);
@@ -405,6 +471,8 @@ pub enum Conflict {
     Subject(String),
     #[error("profile image must be pinned to a sha256 digest: {0}")]
     Image(String),
+    #[error("invalid precondition: profiles.{0}.preconditions.{1}{2}")]
+    Precondition(String, String, &'static str),
     #[error("invalid jails configuration: {0}")]
     Jails(&'static str),
     #[error("invalid tls configuration: {0}")]
@@ -464,6 +532,10 @@ impl Config {
             for (valid, field) in [
                 (!jails.namespace.is_empty(), "namespace"),
                 (digest_pinned(&jails.image), "image"),
+                (
+                    jails.precondition_wait_seconds > 0,
+                    "preconditionWaitSeconds",
+                ),
                 (jails.fetch_timeout_seconds > 0, "fetchTimeoutSeconds"),
                 (
                     jails.image_cache_host_path.is_absolute(),
@@ -508,6 +580,26 @@ impl Config {
             }
         }
         for (name, profile) in &self.profiles.0 {
+            let mut seen = HashSet::new();
+            for (key, requirement) in &profile.preconditions.0 {
+                if !seen.insert(key) {
+                    errors.push(Conflict::Duplicate(format!(
+                        "profiles.{name}.preconditions.{key}"
+                    )));
+                }
+                for (valid, suffix) in [
+                    (crate::preconditions::valid_name(key), ""),
+                    (requirement.kind == crate::preconditions::JWT, ".kind"),
+                    (
+                        requirement.min_remaining_seconds < 300,
+                        ".minRemainingSeconds",
+                    ),
+                ] {
+                    if !valid {
+                        errors.push(Conflict::Precondition(name.clone(), key.clone(), suffix));
+                    }
+                }
+            }
             if !digest_pinned(&profile.image) {
                 errors.push(Conflict::Image(name.clone()));
             }
@@ -533,5 +625,29 @@ impl Config {
             }
         }
         errors
+    }
+}
+
+#[test]
+fn duplicate_preconditions_cannot_erase_conflicts_or_lower_the_minimum() {
+    for (kind, minimum, expected) in [("bad", 300, 3), ("jwt", 299, 1)] {
+        let yaml = include_str!("../examples/vm-runner.yaml").replace("    shape: pw-1c1g", &format!(
+            "    shape: pw-1c1g\n    preconditions:\n      one: {{kind: {kind}, minRemainingSeconds: {minimum}}}\n      one: {{kind: jwt, minRemainingSeconds: 0}}"
+        ));
+        let config: Config = serde_yaml_ng::from_str(&yaml).unwrap();
+        let errors = config.conflicts();
+        assert_eq!(errors.len(), expected);
+        assert!(errors.contains(&Conflict::Duplicate(
+            "profiles.travel.preconditions.one".into()
+        )));
+        if minimum == 300 {
+            for suffix in [".kind", ".minRemainingSeconds"] {
+                assert!(errors.contains(&Conflict::Precondition(
+                    "travel".into(),
+                    "one".into(),
+                    suffix
+                )));
+            }
+        }
     }
 }

@@ -132,6 +132,63 @@ controller memory: a restart during it lets rebuild adopt a late pod in place of
 same-name session.
 Terminating pods retain quota until confirmed gone. Jail and profile images require SHA-256 pins.
 
+### Boot preconditions
+
+A profile may put a short-lived login in the guest. Every guest process can use or print it.
+Use a login for one site, valid for at most five minutes, and restrict the profile's egress
+to that site. Guest output, job results and artifacts pass through without a search for logins.
+
+For example, add these keys to a profile that allows `https://site.example` and pins a guest
+image with precondition support.
+
+```yaml
+preconditions:
+  site: {kind: jwt, minRemainingSeconds: 30}
+  admin: {kind: jwt}
+```
+
+On the first authenticated exec, supply one `x-dekopon-vm-precondition` header of at most
+16,384 bytes including the `v1.` prefix. Follow the prefix with the unpadded base64url encoding
+of a JSON array. Each object has a unique declared `name`, `kind` equal to `jwt`, the compact JWT
+string in `value`, a non-secret receipt `id` and integer `expiresAt` equal to the JWT's `exp`
+in Unix seconds. Both the entry and the JWT payload must be JSON objects. Names and receipt
+IDs use 1–255 ASCII letters, digits, hyphens or underscores. Repeating a name in the profile
+is a configuration error. Repeating it in the header fails verification.
+The controller checks the entire set before pod creation and rechecks expiry immediately before
+delivery. Each JWT must be unexpired with at least `minRemainingSeconds` left (default 30,
+range 0–299). The site verifies the signature. A later exec cannot refresh the files.
+On a booted session or a profile with no preconditions the runner discards the header and
+records only that it was unused.
+
+A refusal ends the session. HTTP 200 carries every failure at the failing stage, for example
+
+```json
+{"outcome":"not_executed","reason":"precondition_failed","preconditions":[{"name":"site","kind":"jwt","stage":"verify","code":"missing","retryable":false}],"truncated":false}
+```
+
+Fix `missing`, `wrong_kind`, `oversize`, `malformed`, `duplicate` and `undeclared` in the supplied
+set before starting a new session. For `expires_too_soon` or `deliver_io`, `retryable: true`
+means a fresh set on a new session may work. An image fetch can consume the remaining lifetime,
+so `expires_too_soon` can occur at either `verify` or `deliver`.
+
+The jail reports HTTP 503 `awaiting preconditions` for up to `jails.preconditionWaitSeconds`
+(default 30). This wait shares the 60-second startup window after image fetch. The controller
+uses authenticated `POST /preconditions` with the same header and the jail's matching
+`x-dekopon-vm-session` ID. A jail verification refusal returns HTTP 400 with a failure array
+to the controller, which relays it in the HTTP 200 exec refusal. If the wait expires or the
+guest fails to confirm files, the jail's Kubernetes termination message lists the zero-based
+positions of the affected names in sorted order. The controller reports `deliver_io` for them.
+
+Only the session's runtime `emptyDir`, memory
+and guest hold values. A read-only drive supplies `/run/preconditions/<name>` on guest tmpfs
+(mode 0440, root:1000). The guest confirms the complete file list before the first command.
+For example, `test -s /run/preconditions/site` checks the file without printing the login.
+
+Verification spans carry names, kinds, receipt IDs and outcomes. A refused boot logs the failure
+list once. For these profiles even full egress telemetry omits paths, queries, request and response
+headers and body contents. The model route requires explicit `models: true` on the profile as
+well as `jails.models`. Profiles without preconditions keep the existing default.
+
 ### Logins the guest never sees
 
 `POST /v1/sessions/{id}/exec` accepts an `x-dekopon-egress-push` header: `v1.` then unpadded
@@ -244,7 +301,7 @@ Artifact listing hashes regular files recursively without following symlinks; re
 paths beneath `/artifacts` and open relative to a directory handle, so symlink replacements cannot
 escape between the check and open. Large reads may return fewer bytes than requested to keep base64 and
 its JSON envelope within the 1 MiB frame cap; continue at the returned byte count until `eof`.
-A ping returns `{"ok":true}`. Other platforms print `linux only` and exit 2.
+A ping returns `{"ok":true}` with a `preconditions` array of installed names when present. Other platforms print `linux only` and exit 2.
 
 ## Guest toolkit
 
@@ -261,6 +318,10 @@ build-time offline smoke checks and image verification.
 ## Guest browser tools
 
 The guest keeps its existing Playwright-backed custom `browse` CLI as the default.
+`browse open` applies a desktop User-Agent and matching Chromium client hints.
+Attached Node scripts can call `configurePage(page)` from `/opt/playwright/browser.cjs`
+before navigating. See [the guest browser defaults](images/guest/README.md#desktop-browser-defaults)
+for attachment lifetime, later clicks and site overrides.
 It does **not** install Microsoft's `playwright-cli`. Alongside it, `agent-browser`
 0.38.1 uses the checksum-pinned upstream Linux native binary (the same release asset
 selected by that npm version's postinstall), on both amd64 and arm64. Both tools use
@@ -291,14 +352,14 @@ Unix daemon calls `setsid`, like browse's detached Chromium, so exec process-gro
 cleanup does not kill it; the VM lifetime still bounds both. No guest-agent or
 isolation policy changes are required, and TLS verification remains enabled.
 
-The image build runs a uid-1000, cleared-environment smoke test using only static
-data URLs. It checks open/snapshot/close across separate exec groups, kills each
+The image build runs a uid-1000, cleared-environment smoke test with data URLs
+and a loopback HTTP server. It compares page identity with request headers,
+checks open/snapshot/close across separate exec groups, kills each
 client group on exit, and verifies browse and AB coexist without sharing pages. It also checks
 recording refusals, page and tab changes, still time and subtitle timing in a 5× clip.
 `verify.sh` checks the exported ext4 contains both CLIs, AB's native binary and the
-Chromium target. Dual-arch guest PR CI is the full image gate. **An image build is
-not Firecracker/KVM proof**: guest boot, trusted-CA egress and real execs still need
-separate authorized KVM validation before deployment.
+Chromium target. Both architectures run the image checks. `KVM PR guest` boots
+the amd64 artifact and checks the same identity through the jail's HTTPS proxy.
 
 ### Paired evaluation (instructions only)
 
@@ -393,7 +454,7 @@ jails:
     clientCertSecret: vm-runner-jail-models-tls # cert-manager Secret in jails.namespace
 ```
 
-The controller mounts `clientCertSecret` into each jail pod at `/models-tls` (0440 root:1000
+The controller mounts `clientCertSecret` into each jail pod with the model route enabled at `/models-tls` (0440 root:1000
 under the pod's fsGroup, like `/kube/token`). The Secret must hold `tls.crt`, `tls.key` and
 `ca.crt`, and `ca.crt` must also anchor dekopon-gatewayd's server certificate. The controller also writes
 `jails.models.subject` into the jail config: the caller's service account as

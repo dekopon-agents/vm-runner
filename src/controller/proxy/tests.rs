@@ -1,6 +1,7 @@
 #![cfg(unix)]
 use super::*;
 mod cancel;
+mod preconditions;
 mod resilience;
 mod wait;
 use base64::{
@@ -221,6 +222,7 @@ impl Fixture {
                         let body = match request.uri().path() {
                             "/healthz" => { response = response.status(u16::try_from(health.load(Ordering::SeqCst)).unwrap()); "ok".into() },
                             "/exec" => {
+                                assert!(!request.headers().contains_key(crate::preconditions::HEADER));
                                 let bytes = request.into_body().collect().await.unwrap().to_bytes();
                                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                                 assert_eq!(body["argv"], json!(["echo","ok"]));
@@ -326,7 +328,8 @@ impl Fixture {
 impl Controller {
     async fn exec(&self, subject: &str, id: &str, exec: &Exec) -> Result<ExecResponse, Error> {
         let (_connected, caller) = Caller::connect();
-        self.submit(subject, id, exec, None, &caller).await
+        self.submit(subject, id, exec, &hyper::HeaderMap::new(), &caller)
+            .await
     }
 }
 fn exec() -> Exec {

@@ -24,6 +24,8 @@ pub(super) enum Error {
     Handshake,
     #[error("guest exchange deadline")]
     Deadline,
+    #[error("guest did not confirm the required precondition files")]
+    Preconditions(crate::preconditions::Unconfirmed),
     #[error("unexpected guest exec deadline probe response")]
     ExecDeadlineProbe,
 }
@@ -75,18 +77,27 @@ impl Guest {
         clippy::map_err_ignore,
         reason = "Elapsed adds no cause; the boot phase records the typed deadline once"
     )]
-    pub(super) async fn ready(&self) -> Result<(), Error> {
+    pub(super) async fn ready_with(&self, required: &[String]) -> Result<(), Error> {
         #[derive(serde::Deserialize)]
         struct Pong {
             ok: bool,
+            #[serde(default)]
+            preconditions: Vec<String>,
         }
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut probe = tokio::time::interval(Duration::from_millis(100));
             loop {
                 probe.tick().await;
-                if let Ok(Pong { ok: true }) =
-                    self.call(&Request::Ping, Duration::from_secs(1)).await
+                if let Ok(Pong {
+                    ok: true,
+                    preconditions,
+                }) = self.call(&Request::Ping, Duration::from_secs(1)).await
                 {
+                    if preconditions != required {
+                        return Err(Error::Preconditions(
+                            crate::preconditions::Unconfirmed::files(required, &preconditions),
+                        ));
+                    }
                     break;
                 }
             }

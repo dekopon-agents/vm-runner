@@ -4,6 +4,12 @@
 cargo-machete and cargo-deny on native GitHub-hosted amd64 and arm64 runners.
 The repository's `rust-toolchain.toml` selects Rust; actions use commit pins.
 
+After both Guest builds pass their browser smoke, `KVM PR guest` boots the
+PR-built amd64 image. It requires the desktop User-Agent and Chromium hints
+observed by page JavaScript to match the HTTPS request at the test model upstream.
+The job prints one [browser receipt](../images/guest/README.md#compatibility-evidence-and-validation-boundary)
+in the log and step summary and checks its digest against the downloaded manifest.
+
 The amd64 conformance job uses disposable, digest-pinned OpenObserve 1.0.4 and
 Quickwit 0.8.2 service containers. Quickwit is started with `docker run` because
 GitHub's service syntax cannot pass its required `run` subcommand. Version 0.8.2

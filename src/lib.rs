@@ -9,6 +9,7 @@ pub mod guest;
 #[cfg(unix)]
 pub mod jail;
 mod job_wait;
+mod preconditions;
 mod request_rollups;
 pub mod telemetry;
 mod tls;
@@ -193,22 +194,42 @@ pub(crate) struct Health(pub Option<std::sync::Arc<std::sync::atomic::AtomicBool
 #[derive(ApiResponse)]
 enum HealthResponse {
     #[oai(status = 200)]
-    Ready(PlainText<&'static str>),
+    Ready(
+        PlainText<&'static str>,
+        #[oai(header = "x-dekopon-vm-session")] Option<String>,
+    ),
     #[oai(status = 503)]
-    Starting(PlainText<&'static str>),
+    Starting(
+        PlainText<&'static str>,
+        #[oai(header = "x-dekopon-vm-session")] Option<String>,
+    ),
 }
 #[OpenApi]
 impl Health {
     #[oai(path = "/healthz", method = "get")]
-    async fn healthz(&self) -> HealthResponse {
+    async fn healthz(&self, request: &Request) -> HealthResponse {
+        #[cfg(unix)]
+        let session = if let Some(gate) = request.data::<std::sync::Arc<jail::delivery::Gate>>() {
+            if gate.waiting().await {
+                return HealthResponse::Starting(
+                    PlainText(preconditions::WAITING),
+                    Some(gate.session.clone()),
+                );
+            }
+            Some(gate.session.clone())
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let session = None;
         if self
             .0
             .as_ref()
             .is_none_or(|ready| ready.load(std::sync::atomic::Ordering::Acquire))
         {
-            HealthResponse::Ready(PlainText("ok"))
+            HealthResponse::Ready(PlainText("ok"), session)
         } else {
-            HealthResponse::Starting(PlainText("starting"))
+            HealthResponse::Starting(PlainText("starting"), session)
         }
     }
 }
@@ -642,8 +663,8 @@ pub fn server<L: poem::listener::Listener>(listener: L) -> poem::Server<L, std::
 where
     L::Acceptor: 'static,
 {
-    // Poem's 16 KiB default for all headers together refuses a full-size egress push over HTTP/2.
-    poem::Server::new(listener).http2_max_header_list_size(32 * 1024)
+    // Allow both 16 KiB exec headers plus authentication and HTTP/2 field overhead.
+    poem::Server::new(listener).http2_max_header_list_size(48 * 1024)
 }
 /// Stop admission on either terminal interruption or pod termination.
 /// Callers drain their requests before shutting down (and flushing) telemetry.

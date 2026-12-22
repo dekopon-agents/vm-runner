@@ -16,7 +16,9 @@ content size + 256 MiB. It downloads Firecracker CI's `vmlinux-6.1.155` and
 checks the architecture-specific SHA-256 embedded in `build.sh`.
 
 Boot with `init=/sbin/vm-init ro`, a read-only rootfs on vda, the session CA PEM
-on vdb, and a formatted scratch ext4 on vdc. Init pivots into an overlay backed
+on vdb, and a formatted scratch ext4 on vdc. For profiles with boot preconditions the jail
+attaches a read-only vdd. Init installs its logins under `/run/preconditions` on tmpfs
+as 0440 root:1000 before the agent starts. Init pivots into an overlay backed
 by scratch, mounts `/artifacts` there for uid 1000, installs system/NSS/Node
 trust, and configures eth0 as 10.0.2.2/30 via 10.0.2.1, then execs Debian's `tini` as
 PID 1 with the agent as its only child. Orphans such as `browse`'s detached Chromium
@@ -43,6 +45,30 @@ tabs, cookies and page state carry across execs. Playwright scripts can attach w
 `browse shot NAME` appends `.png` unless NAME ends in `.png`, `.jpg` or `.jpeg`
 (case-insensitive); the final file name must fit 128 characters.
 
+## Desktop browser defaults
+
+Before each `browse open`, including new, named and reused tabs, the CLI applies
+a desktop User-Agent without `HeadlessChrome` and Linux client hints derived from
+the installed Chromium version. The override lasts only while that call is
+attached. A link clicked in the same batch on that tab uses the override.
+A separate `browse click` sends Chromium's own headless User-Agent and default
+hints, even on the same tab. A later `browse open` applies the defaults again.
+
+`browse record` films the selected tab without navigating or changing its identity.
+`agent-browser` runs its own browser and profile. Neither it nor raw Chromium
+inherits the override. In an attached Node script, use the helper inside an async function.
+
+```js
+const { configurePage } = require('/opt/playwright/browser.cjs');
+await configurePage(page);
+await page.goto('https://site.example');
+```
+
+Call the helper for each page and keep its returned CDP session attached through
+navigation and extraction. A site recipe can apply an explicit override after
+the default. Linux software graphics, grants, egress and TLS verification stay
+unchanged.
+
 The Guest image workflow builds both architectures on PRs without publishing. Its
 `KVM PR guest` job boots the amd64 artifact (not the released digest) against a
 local fake; if hosted `/dev/kvm` is absent the job fails rather than proving a
@@ -51,6 +77,34 @@ An owner-pushed annotated `guest-v*` tag on main additionally publishes
 `ghcr.io/dekopon-agents/vm-runner-guest:v*`. Each platform manifest has two
 annotated layers (zstd ext4 and kernel); the OCI index advertises both platforms
 and is provenance-attested. Profiles must use its digest, not its tag.
+
+## Compatibility evidence and validation boundary
+
+Both image builds compare the page's load-time `navigator.userAgent` and
+`navigator.userAgentData` with the loopback server's request headers, including
+the Chromium brand and major version, platform and mobile flag. They also check
+that a click in a separate call returns to the browser's own User-Agent.
+
+In `KVM PR guest`, `browse open` loads an HTTPS page on the test model route
+through the real jail egress proxy. The page snapshots the values while the
+override is live. A separate exec reads the snapshot and the test compares it
+with the local TLS upstream's request. The job log and step summary include
+both observations and the amd64 guest manifest digest. This proves the tested
+navigation in Firecracker. A headed desktop run cannot supply that evidence.
+Neither check establishes access to a particular site.
+
+Use these checks when validating a particular site.
+
+- Compare baseline, page helper and proposed launch changes in fresh sessions.
+  Repeat successful public-content reads across two sessions and two threads;
+  preserve DNS/egress failures, security blocks, CAPTCHA and partial renders.
+- Treat authenticated browsing as a separate credential and persistence design.
+  The guest currently holds no credential and loses its profile at jail expiry.
+  Do not import desktop passwords, cookies, tokens or keychain material. A human
+  verification requirement needs an owner interaction path, not a CAPTCHA solver.
+- Publish only an owner-authorized version, then review the deployment digest
+  change and verify a new authorized test session. Source, image publication,
+  deployed pin and successful site access are different claims.
 
 ## Small offline toolkit
 

@@ -14,10 +14,20 @@ paths:
             text/plain; charset=utf-8:
               schema:
                 type: string
+          headers:
+            X-DEKOPON-VM-SESSION:
+              deprecated: false
+              schema:
+                type: string
         '503':
           description: ''
           content:
             text/plain; charset=utf-8:
+              schema:
+                type: string
+          headers:
+            X-DEKOPON-VM-SESSION:
+              deprecated: false
               schema:
                 type: string
   /v1/sessions:
@@ -168,6 +178,13 @@ paths:
         deprecated: false
         explode: true
       - name: x-dekopon-egress-push
+        schema:
+          type: string
+        in: header
+        required: false
+        deprecated: false
+        explode: true
+      - name: x-dekopon-vm-precondition
         schema:
           type: string
         in: header
@@ -511,6 +528,34 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ExecResult'
+  /preconditions:
+    post:
+      parameters:
+      - name: x-dekopon-vm-session
+        schema:
+          type: string
+        in: header
+        required: true
+        deprecated: false
+        explode: true
+      - name: x-dekopon-vm-precondition
+        schema:
+          type: string
+        in: header
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PreconditionFailure'
   /artifacts:
     get:
       responses:
@@ -850,6 +895,10 @@ components:
       properties:
         reason:
           type: string
+        preconditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PreconditionFailure'
         truncated:
           type: boolean
     ExecResult:
@@ -994,6 +1043,42 @@ components:
           $ref: '#/components/schemas/ControllerUnknown'
         jobId:
           type: string
+    PreconditionCode:
+      type: string
+      enum:
+      - missing
+      - wrong_kind
+      - oversize
+      - malformed
+      - duplicate
+      - undeclared
+      - expires_too_soon
+      - deliver_io
+    PreconditionFailure:
+      type: object
+      title: PreconditionFailure
+      required:
+      - name
+      - kind
+      - stage
+      - code
+      - retryable
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+        stage:
+          $ref: '#/components/schemas/PreconditionStage'
+        code:
+          $ref: '#/components/schemas/PreconditionCode'
+        retryable:
+          type: boolean
+    PreconditionStage:
+      type: string
+      enum:
+      - verify
+      - deliver
     Quota:
       type: object
       title: Quota

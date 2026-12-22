@@ -189,15 +189,17 @@ fn terminal_pod(pod: &Pod) -> bool {
         )
 }
 
+fn jail_terminated(pod: &Pod) -> Option<&k8s_openapi::api::core::v1::ContainerStateTerminated> {
+    pod.status
+        .as_ref()
+        .and_then(|s| s.container_statuses.as_ref())
+        .and_then(|statuses| statuses.iter().find(|s| s.name == "jail"))
+        .and_then(|s| s.state.as_ref())
+        .and_then(|s| s.terminated.as_ref())
+}
 impl PodEnd {
     fn from_pod(pod: &Pod) -> Self {
-        let terminated = pod
-            .status
-            .as_ref()
-            .and_then(|s| s.container_statuses.as_ref())
-            .and_then(|statuses| statuses.iter().find(|s| s.name == "jail"))
-            .and_then(|s| s.state.as_ref())
-            .and_then(|s| s.terminated.as_ref());
+        let terminated = jail_terminated(pod);
         Self {
             uid: pod.metadata.uid.clone(),
             phase: pod.status.as_ref().and_then(|s| s.phase.clone()),

@@ -8,8 +8,10 @@ async fn a_caller_that_hangs_up_during_boot_never_reaches_the_jail() {
     let hold = f.create_pause.acquire().await.unwrap();
     let (connected, caller) = Caller::connect();
     let command = exec();
+    let headers = hyper::HeaderMap::new();
     let (result, ()) = tokio::join!(
-        f.controller.submit(SUBJECT, &id, &command, None, &caller),
+        f.controller
+            .submit(SUBJECT, &id, &command, &headers, &caller),
         async {
             f.create_started.notified().await;
             drop(connected);
@@ -80,7 +82,7 @@ async fn a_caller_that_hangs_up_as_its_job_id_arrives_cancels_that_job_once() {
     let id = f.session();
     let result = f
         .controller
-        .submit(SUBJECT, &id, &exec(), None, &caller)
+        .submit(SUBJECT, &id, &exec(), &hyper::HeaderMap::new(), &caller)
         .await
         .unwrap();
     assert!(matches!(
@@ -135,7 +137,11 @@ async fn a_caller_gone_before_a_received_job_id_is_read_still_cancels_that_job()
     let id = f.session();
     let (connected, caller) = Caller::connect();
     let command = exec();
-    let mut submit = Box::pin(f.controller.submit(SUBJECT, &id, &command, None, &caller));
+    let headers = hyper::HeaderMap::new();
+    let mut submit = Box::pin(
+        f.controller
+            .submit(SUBJECT, &id, &command, &headers, &caller),
+    );
     tokio::select! {
         biased;
         () = answered.notified() => {}

@@ -193,7 +193,7 @@ fn protocol_refusal(host: Option<&str>, rollups: &Arc<Mutex<Rollups>>) {
         "",
         "",
         &hyper::HeaderMap::new(),
-        &[],
+        &Default::default(),
         Arc::clone(rollups),
     );
     let Recorded = exchange.finish(Outcome::ProtocolError, None);
@@ -717,7 +717,7 @@ impl Engine {
             req.method().as_str(),
             &url,
             req.headers(),
-            &self.omit.query_keys,
+            &self.omit,
             Arc::clone(&self.rollups),
         );
         exchange.headers(req.headers(), HeaderSide::Request, &self.omit.headers);
@@ -873,7 +873,7 @@ impl Engine {
                                 "",
                                 "https://",
                                 &hyper::HeaderMap::new(),
-                                &self.omit.query_keys,
+                                &self.omit,
                                 Arc::clone(&self.rollups),
                             );
                             let Recorded = exchange
@@ -1424,10 +1424,7 @@ pub async fn run(
             ca,
             egress: selected.1.egress.clone(),
             tls: client_config(roots)?,
-            omit: config
-                .telemetry
-                .as_ref()
-                .map_or_else(Default::default, |telemetry| telemetry.omit.clone()),
+            omit: selected.1.omit(config.telemetry.as_ref()),
             rollups: Arc::new(Mutex::new(Rollups::new())),
             // The standalone egress proxy serves no VM, so it has no subject to assert.
             models: None,

@@ -21,6 +21,7 @@ use tracing::Instrument;
 
 pub(crate) mod api;
 mod client;
+pub(crate) mod delivery;
 mod firewall;
 pub mod image;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -30,6 +31,8 @@ enum Error {
     LinuxOnly,
     #[error("runtime directory requires fsGroup 1000")]
     RuntimeGroup,
+    #[error("controller disconnected during precondition delivery")]
+    DeliveryClosed,
     #[error("jail worker stopped unexpectedly")]
     WorkerStopped,
     #[error("image must have a sha256 digest pin")]
@@ -157,16 +160,20 @@ async fn network(work: &Path) -> Result<()> {
     .await
 }
 
-fn vm_config(image: &Path, work: &Path, shape: &Shape) -> serde_json::Value {
+fn vm_config(image: &Path, work: &Path, shape: &Shape, required: &[String]) -> serde_json::Value {
     let limiter = |bytes_per_second: u64| json!({"bandwidth": {"size": bytes_per_second, "refill_time": 1000}});
     let net = limiter(u64::from(shape.net_mbps.get()) * 1_000_000 / 8);
+    let mut drives = vec![
+        json!({"drive_id": "rootfs", "path_on_host": image.join("rootfs.ext4"), "is_root_device": true, "is_read_only": true}),
+        json!({"drive_id": "ca", "path_on_host": work.join("ca.pem"), "is_root_device": false, "is_read_only": true}),
+        json!({"drive_id": "scratch", "path_on_host": work.join("scratch.ext4"), "is_root_device": false, "is_read_only": false, "rate_limiter": limiter(u64::from(shape.disk_mbps.get()) * 1_000_000)}),
+    ];
+    if !required.is_empty() {
+        drives.push(json!({"drive_id":"preconditions","path_on_host":work.join("preconditions"),"is_root_device":false,"is_read_only":true}));
+    }
     json!({
         "boot-source": {"kernel_image_path": image.join("vmlinux"), "boot_args": "console=ttyS0 reboot=k panic=1 init=/sbin/vm-init ro"},
-        "drives": [
-            {"drive_id": "rootfs", "path_on_host": image.join("rootfs.ext4"), "is_root_device": true, "is_read_only": true},
-            {"drive_id": "ca", "path_on_host": work.join("ca.pem"), "is_root_device": false, "is_read_only": true},
-            {"drive_id": "scratch", "path_on_host": work.join("scratch.ext4"), "is_root_device": false, "is_read_only": false, "rate_limiter": limiter(u64::from(shape.disk_mbps.get()) * 1_000_000)}
-        ],
+        "drives": drives,
         "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "tap0", "rx_rate_limiter": net, "tx_rate_limiter": net}],
         "vsock": {"guest_cid": 3, "uds_path": work.join("guest.sock")},
         "machine-config": {"vcpu_count": shape.vcpus.get(), "mem_size_mib": shape.memory.get()}
@@ -240,6 +247,7 @@ async fn launch(
     work: &Path,
     shape: &Shape,
     pem: &str,
+    required: &[String],
 ) -> Result<tokio::process::Child> {
     let (config, console) = phase("drives", async {
         ca_drive(&work.join("ca.pem"), pem).await?;
@@ -264,7 +272,7 @@ async fn launch(
         let config = work.join("vm.json");
         shared_file(
             &config,
-            &serde_json::to_vec(&vm_config(image, work, shape))?,
+            &serde_json::to_vec(&vm_config(image, work, shape, required))?,
         )
         .await?;
         // Kubernetes mounts a separately bounded emptyDir here; direct jail runs create it.
@@ -312,7 +320,14 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
     }
     let jails = config.jails.ok_or(Error::ControllerSubject)?;
     let controller_subject = jails.controller_subject;
-    let models = match jails.models {
+    let selected = config
+        .profiles
+        .0
+        .into_iter()
+        .find(|(name, _)| name == profile)
+        .ok_or(Error::Profile)?
+        .1;
+    let models = match jails.models.filter(|_| selected.models_enabled()) {
         Some(models) => Some(crate::egress::models::Route::new(
             &models.upstream,
             models.subject.as_deref().ok_or(Error::ModelsSubject)?,
@@ -321,13 +336,14 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
         )?),
         None => None,
     };
-    let selected = config
-        .profiles
-        .0
-        .into_iter()
-        .find(|(name, _)| name == profile)
-        .ok_or(Error::Profile)?
-        .1;
+    let omit = selected.omit(config.telemetry.as_ref());
+    let required = selected.preconditions.sorted_names();
+    let (gate, delivery) = if required.is_empty() {
+        (None, None)
+    } else {
+        let (gate, receiver) = delivery::Gate::new(session, selected.preconditions);
+        (Some(gate), Some(receiver))
+    };
     let shape = config
         .shapes
         .0
@@ -335,10 +351,6 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
         .find(|(name, _)| name == &selected.shape)
         .ok_or(Error::Profile)?
         .1;
-    let omit = config
-        .telemetry
-        .as_ref()
-        .map_or_else(Default::default, |telemetry| telemetry.omit.clone());
     let provider = telemetry::init_jail(
         config.telemetry.as_ref(),
         profile,
@@ -361,9 +373,14 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                 }
                 tokio::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o2770)).await?;
                 let guest = Arc::new(client::Guest::new(work.join("guest.sock")));
-                let (endpoint, requests, state) =
-                    api::endpoint(config.auth, controller_subject, Arc::clone(&guest), logins)
-                        .await?;
+                let (endpoint, requests, state) = api::configured_endpoint(
+                    config.auth,
+                    controller_subject,
+                    Arc::clone(&guest),
+                    logins,
+                    gate,
+                )
+                .await?;
                 let acceptor =
                     crate::caller::DropsHungUp(poem::listener::TcpListener::bind("0.0.0.0:8080"))
                         .into_acceptor()
@@ -394,6 +411,16 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
         let mut vm = None;
         let mut firewall = None;
         let result = async {
+            let shutdown = crate::shutdown_signal();
+            tokio::pin!(shutdown);
+            let termination_log = Path::new("/dev/termination-log");
+            if let Some(delivery) = delivery {
+                tokio::select! {
+                    result = phase("preconditions", delivery::Delivery::wait(delivery, jails.precondition_wait_seconds, &work, &required, termination_log)) => result?,
+                    _ = &mut shutdown => return Ok(()),
+                    worker = workers.join_next() => return Err(worker_error(worker)),
+                }
+            }
             let (ca, pem) = phase("ca", async { crate::egress::Ca::new() }).await?;
             network(&work).await?;
             firewall = Some(firewall::Firewall::new());
@@ -413,17 +440,15 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                     handle.block_on(gateway.serve(stopped(stopping)))
                 })
             });
-            let shutdown = crate::shutdown_signal();
-            tokio::pin!(shutdown);
             let child = tokio::select! {
-                child = launch(&image, &work, &shape, &pem) => child?,
+                child = launch(&image, &work, &shape, &pem,&required) => child?,
                 _ = &mut shutdown => return Ok(()),
             };
             let pid = child.id();
             vm = Some(child);
             let child = vm.as_mut().ok_or(Error::WorkerStopped)?;
             let ready = phase("ready", async {
-                let ready = guest.ready();
+                let ready = guest.ready_with(&required);
                 tokio::pin!(ready);
                 loop {
                     tokio::select! {
@@ -431,7 +456,13 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                             requests.tick();
                             if let Some(firewall) = firewall.as_mut() { firewall.sample(firewall::Interval::Regular).await; }
                         }
-                        result = &mut ready => break { result?; Ok(true) },
+                        result = &mut ready => {
+                            if let Err(client::Error::Preconditions(unconfirmed)) = &result {
+                                delivery::report(termination_log, unconfirmed).await;
+                            }
+                            result?;
+                            break Ok(true);
+                        }
                         _ = &mut shutdown => break Ok(false),
                         status = child.wait() => break Err(firecracker_exit(status?, &work).await.into()),
                         worker = workers.join_next() => break Err(worker_error(worker)),
@@ -639,7 +670,7 @@ mod tests {
             let socket = cache.path().join("silent.sock");
             let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
             let guest = client::Guest::new(socket);
-            let error = phase("ready", async { Ok(guest.ready().await?) }).await.unwrap_err();
+            let error = phase("ready", async { Ok(guest.ready_with(&[]).await?) }).await.unwrap_err();
             assert!(matches!(error.downcast_ref::<client::Error>(), Some(client::Error::Deadline)));
         }.with_subscriber(subscriber).await;
         let spans = exporter.get_finished_spans().unwrap();
@@ -674,6 +705,7 @@ mod tests {
             Path::new("/images/test"),
             Path::new("/run/vm-runner"),
             &shape,
+            &[],
         );
         assert_eq!(
             value["drives"][2]["rate_limiter"],
@@ -700,6 +732,7 @@ mod tests {
             Path::new("/images/test"),
             Path::new("/run/vm-runner"),
             &shape,
+            &[],
         );
         assert_eq!(
             value["machine-config"],
@@ -716,6 +749,16 @@ mod tests {
                 ))
                 .collect::<Vec<_>>(),
             [("rootfs", true), ("ca", true), ("scratch", false)]
+        );
+        let gated = vm_config(
+            Path::new("/images/test"),
+            Path::new("/run/vm-runner"),
+            &shape,
+            &["login".into()],
+        );
+        assert_eq!(
+            gated["drives"][3],
+            json!({"drive_id":"preconditions","path_on_host":"/run/vm-runner/preconditions","is_root_device":false,"is_read_only":true})
         );
         assert_eq!(value["vsock"]["uds_path"], "/run/vm-runner/guest.sock");
         assert_eq!(

@@ -13,6 +13,7 @@ import tempfile
 import time
 from urllib.request import urlopen
 
+from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
 from video import ARTIFACTS, SCRATCH, H264, available, ffmpeg, probe, publish
@@ -42,21 +43,65 @@ def arguments():
     return args
 
 
-def screencast(target, session):
+def pages():
+    with urlopen(f'http://127.0.0.1:{PORT}/json/list', timeout=2) as response:
+        return [tab['id'] for tab in json.load(response) if tab['type'] == 'page']
+
+
+def page_frames(target, session):
     if not target:
-        with urlopen(f'http://127.0.0.1:{PORT}/json/list', timeout=5) as response:
-            target = next(tab['id'] for tab in json.load(response) if tab['type'] == 'page')
-    socket = connect(f'ws://127.0.0.1:{PORT}/devtools/page/{target}',
-                     open_timeout=5, close_timeout=1, max_size=8 << 20, compression=None)
+        targets = pages()
+        if not targets:
+            raise RuntimeError('no CDP tab to record, open a page and retry')
+        target = targets[0]
     commands = [('Page.bringToFront', {})]
     if not session:
         commands.append(('Emulation.setDeviceMetricsOverride', {
             'width': 1280, 'height': 720, 'deviceScaleFactor': 1, 'mobile': False}))
     commands.append(('Page.startScreencast', {
         'format': 'jpeg' if session else 'png', 'quality': 82, 'maxWidth': 1280, 'maxHeight': 900}))
-    for i, (method, params) in enumerate(commands):
-        socket.send(json.dumps(dict(id=i, method=method, params=params)))
-    return socket
+    with connect(f'ws://127.0.0.1:{PORT}/devtools/page/{target}',
+                 open_timeout=5, close_timeout=1, max_size=8 << 20, compression=None) as socket:
+        for i, (method, params) in enumerate(commands):
+            socket.send(json.dumps(dict(id=i, method=method, params=params)))
+        while True:
+            try:
+                event = json.loads(socket.recv(timeout=0.1))
+            except TimeoutError:
+                yield None
+                continue
+            if 'error' in event:
+                raise RuntimeError(event['error']['message'])
+            if event.get('method') != 'Page.screencastFrame':
+                yield None
+                continue
+            params = event['params']
+            socket.send(json.dumps(dict(id=4, method='Page.screencastFrameAck',
+                                        params={'sessionId': params['sessionId']})))
+            yield base64.b64decode(params['data'])
+
+
+def screencast(target, session):
+    retry_until = None
+    while True:
+        try:
+            for frame in page_frames(target, session):
+                if frame is not None:
+                    retry_until = None
+                yield frame
+        except (WebSocketException, OSError, RuntimeError):
+            if not session:
+                raise
+            while target not in pages():
+                for _ in range(10):
+                    time.sleep(0.1)
+                    yield None
+            if retry_until is None:
+                retry_until = time.monotonic() + 5
+            if time.monotonic() >= retry_until:
+                raise
+            time.sleep(0.1)
+            yield None
 
 
 def save_frame(work, pattern, index, latest, used):
@@ -82,7 +127,7 @@ def capture(work, target, seconds, session, ready):
     started = None
     latest = None
     used = 0
-    socket = screencast(target, session)
+    stream = screencast(target, session)
     first_deadline = time.monotonic() + 10
     reason = 'time limit reached'
     try:
@@ -99,9 +144,9 @@ def capture(work, target, seconds, session, ready):
                 if session:
                     selected = (work / 'target').read_text()
                     if selected != target:
-                        socket.close()
+                        stream.close()
                         target = selected
-                        socket = screencast(target, session)
+                        stream = screencast(target, session)
                         latest = None
                         continue
                 if now >= started + len(elapsed) / rate:
@@ -118,20 +163,18 @@ def capture(work, target, seconds, session, ready):
                         ready()
                     continue
             try:
-                event = json.loads(socket.recv(timeout=0.1))
-            except TimeoutError:
-                continue
-            if 'error' in event:
-                raise RuntimeError(event['error']['message'])
-            if event.get('method') == 'Page.screencastFrame':
-                params = event['params']
-                socket.send(json.dumps(dict(id=4, method='Page.screencastFrameAck',
-                                            params={'sessionId': params['sessionId']})))
-                latest = base64.b64decode(params['data'])
+                frame = next(stream)
+            except (WebSocketException, OSError, RuntimeError, ValueError) as error:
+                if not session or not elapsed:
+                    raise
+                reason = f'screencast stopped early: {error}'
+                break
+            if frame is not None:
+                latest = frame
                 if started is None:
                     started = time.monotonic()
     finally:
-        socket.close()
+        stream.close()
     if not session:
         print('CDP_FRAME_ELAPSED_MS=' + ','.join(map(str, elapsed)))
         print(f'CDP_CAPTURE_ELAPSED_MS={round((now - started) * 1000)}', flush=True)
@@ -214,8 +257,14 @@ def main():
     work = Path(tempfile.mkdtemp(dir=SCRATCH, prefix='.record.'))
     detached = False
 
+    def save_result(**result):
+        pending = work / 'result'
+        pending.write_text(json.dumps(result))
+        pending.replace(receipt)
+
     def ready():
         nonlocal detached
+        save_result(error=f'recorder interrupted or scratch disk full (ENOSPC), free space and inspect {work}')
         print(f'recording {name} for up to {args.start} seconds, use browse record stop {name}. '
               'If stop returns a job, poll GET /v1/jobs/{jobId} until complete.', flush=True)
         with (work / 'log').open('w') as log:
@@ -232,21 +281,20 @@ def main():
         if not detached:
             memory()
         output = encode(work, name, *frames)
-        if detached:
-            receipt.write_text(json.dumps({'output': output}))
-        else:
+        if not detached:
             memory()
             print(output)
     except Exception as error:
         if not detached:
             shutil.rmtree(work)
             raise
-        message = f'{type(error).__name__}: {error}, recording files kept in {work}'
-        receipt.write_text(json.dumps({'error': message}))
-        return
+        save_result(error=f'{type(error).__name__}: {error}, recording files kept in {work}')
+    else:
+        if detached:
+            save_result(output=output)
+        shutil.rmtree(work)
     finally:
         ACTIVE.unlink(missing_ok=True)
-    shutil.rmtree(work)
 
 
 if __name__ == '__main__':

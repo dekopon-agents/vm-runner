@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 ARTIFACTS = Path(os.environ.get('BROWSE_ARTIFACTS', '/artifacts'))
 SCRATCH = Path('/scratch/recordings')
@@ -29,7 +30,7 @@ def probe(movie):
 
 def available(path):
     if os.path.lexists(path):
-        raise FileExistsError(f'record output already exists: {path}')
+        raise FileExistsError(f'output already exists: {path}, choose another name')
 
 
 def publish(files):
@@ -41,7 +42,14 @@ def publish(files):
         except OSError as error:
             if error.errno != errno.EOPNOTSUPP:
                 raise
-            os.link(source, path)
+            if source.stat().st_dev == path.parent.stat().st_dev:
+                os.link(source, path)
+            else:
+                with source.open('rb') as src, tempfile.NamedTemporaryFile(dir='/home/jail') as out:
+                    shutil.copyfileobj(src, out)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    os.link(out.name, path)
             continue
         with source.open('rb') as src, os.fdopen(fd, 'wb') as out:
             shutil.copyfileobj(src, out)

@@ -109,6 +109,9 @@ routing fails closed, and egress still requires the subject's proxy grant.
 
 Use `browse record start NAME [--max-seconds N]` to follow the page that `browse`
 drives across execs, including named tabs. It returns after the first frame.
+Note elapsed seconds from then for your cues. Recording follows the selected
+tab as it loads. If it closes, the last frame repeats until the next page
+command selects a live tab. Losing the browser ends capture early.
 One recording can run at a time. It ends at 300 seconds by default (range 1–900).
 Use `browse record stop NAME` to finish early or collect the result of an automatic
 stop. If an exec returns a job, poll `GET /v1/jobs/{jobId}` to completion before
@@ -140,6 +143,15 @@ session frames as JPEGs in `/scratch/recordings` and reuses the previous frame
 when nothing changes. Low free space ends capture early to leave room for encoding.
 Stop reports the reason, encode time and probe results. If a session encode or
 publication fails, the error names the directory with the saved frames.
+If scratch fills completely, free space and use the directory printed by
+`browse record stop NAME` to recover the movie under a fresh name. From that directory, run the following command, then
+pass `./recovered.mp4` to `film`.
+
+```sh
+ffmpeg -n -framerate 2 -i frame%04d.jpg \
+    -vf 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1' \
+    -c:v libx264 -threads 1 -tune zerolatency -pix_fmt yuv420p -movflags +faststart recovered.mp4
+```
 
 `film IN --cues FILE --speed N --out FILE` resolves bare movie names in
 `/artifacts` and reads relative cue paths from the working directory. Supply a

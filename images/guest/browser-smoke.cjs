@@ -55,8 +55,95 @@ function captionPixels(movie, at) {
   return white;
 }
 
+async function loadingTab(open) {
+  let requested;
+  const server = require('node:http').createServer((request, response) => {
+    if (request.url === '/paint.js') {
+      requested = performance.now();
+      response.setHeader('Content-Type', 'application/javascript');
+      setTimeout(() => response.end("document.body.style.background = '#0000aa'"), 3500);
+    } else {
+      response.setHeader('Content-Type', 'text/html');
+      response.end('<body style="background:#00aa00"><script defer src="/paint.js"></script>');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await exec(['browse', 'open', 'data:text/html,<body style="background:%23aa0000">']);
+    await exec(['browse', 'record', 'start', 'loading']);
+    const start = performance.now();
+    await exec(['browse', ...open, `http://127.0.0.1:${server.address().port}/`]);
+    const loaded = Math.ceil((performance.now() - start) / 1000);
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    await exec(['browse', 'record', 'stop', 'loading']);
+    colorAt('/artifacts/loading.mp4', 0, [170, 0, 0]);
+    colorAt('/artifacts/loading.mp4', (requested - start) / 1000 + 1.5, [0, 170, 0]);
+    colorAt('/artifacts/loading.mp4', loaded, [0, 0, 170]);
+    for (const ext of ['mp4', 'png']) fs.unlinkSync(`/artifacts/loading.${ext}`);
+  } finally {
+    server.close();
+  }
+}
+
+async function closedPopup() {
+  await exec(['browse', 'reset']);
+  await exec(['browse', 'open', 'data:text/html,<body style="background:%23aa0000">']);
+  await exec(['browse', 'record', 'start', 'popup']);
+  const start = performance.now();
+  const elapsed = () => Math.ceil((performance.now() - start) / 1000);
+  await exec(['sh', '-c', `browse <<'BROWSE'
+eval "void window.open('about:blank')"
+wait 500
+tab 1
+eval "document.body.style.background = '#0000aa'"
+BROWSE`]);
+  const popup = elapsed() + 1;
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  await exec(['browse', 'eval', 'setTimeout(() => window.close(), 100)']);
+  const gap = elapsed() + 1;
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  assert.equal(await exec(['browse', 'eval', 'window.opener === null']), 'true\n');
+  await exec(['browse', 'eval', "document.body.style.background = '#00aa00'"]);
+  const resumed = elapsed() + 1;
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  await exec(['browse', 'record', 'stop', 'popup']);
+  colorAt('/artifacts/popup.mp4', 0, [170, 0, 0]);
+  colorAt('/artifacts/popup.mp4', popup, [0, 0, 170]);
+  colorAt('/artifacts/popup.mp4', gap, [0, 0, 170]);
+  colorAt('/artifacts/popup.mp4', resumed, [0, 170, 0]);
+  for (const ext of ['mp4', 'png']) fs.unlinkSync(`/artifacts/popup.${ext}`);
+}
+
+async function fullScratch() {
+  const scratch = '/scratch/recordings';
+  await exec(['browse', 'record', 'start', 'full']);
+  const frames = fs.realpathSync(`${scratch}/active`);
+  const {type, bsize, blocks, bavail} = fs.statfsSync(scratch);
+  assert.ok(type === 0x01021994 && blocks * bsize <= 32 * 1024 * 1024,
+    'run the smoke with a dedicated 32 MiB tmpfs at /scratch/recordings');
+  execFileSync('fallocate', ['-l', String(bavail * bsize), `${scratch}/filler`]);
+  try {
+    for (let i = 0; i < 100 && fs.existsSync(`${scratch}/active`); i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(!fs.existsSync(`${scratch}/active`));
+    const message = await exec(['browse', 'record', 'stop', 'full'], 1);
+    assert.match(message, /low disk space|ENOSPC/);
+    assert.ok(message.includes(frames), message);
+    assert.ok(fs.statSync(`${frames}/frame0000.jpg`).size);
+  } finally {
+    fs.unlinkSync(`${scratch}/filler`);
+  }
+  fs.rmSync(frames, {recursive: true});
+}
+
 async function recordingEdges() {
   const record = (...args) => ['browse', 'record', ...args];
+  for (const stem of ['start', 'stop']) {
+    fs.writeFileSync(`/artifacts/${stem}.png`, 'taken');
+    assert.match(await exec(record(stem), 1), /record output already exists/);
+    fs.unlinkSync(`/artifacts/${stem}.png`);
+  }
   await exec(record('quick', '1'));
   const work = fs.mkdtempSync('/home/jail/film-smoke.');
   const cues = `${work}/cues.json`;
@@ -165,11 +252,21 @@ BROWSE`]);
     assert.ok(captionPixels(clip.out, at) > 200, `missing subtitle at ${at}`);
     assert.equal(captionPixels(clip.out, at + 3), 0);
   }
-  assert.match(await exec(film, 1), /already exists/);
+  assert.match(await exec(film, 1), /^film: output already exists/);
   console.log(`two minutes across tabs with over a minute still, 5x subtitles: ${line}`);
   for (const file of [cues, clip.out, movie, '/artifacts/session.png']) fs.unlinkSync(file);
+  await loadingTab(['open', '--tab']);
+  await loadingTab(['--tab', 'loading', 'open']);
+  await closedPopup();
+  await fullScratch();
   await recordingEdges();
+  await exec(record('start', 'interrupted'));
   await exec(['browse', 'reset']);
+  await new Promise(resolve => setTimeout(resolve, 2000));
+  assert.match(await exec(record('stop', 'interrupted')), /screencast stopped early/);
+  colorAt('/artifacts/interrupted.mp4', 0, [0, 170, 0]);
+  for (const ext of ['mp4', 'png']) fs.unlinkSync(`/artifacts/interrupted.${ext}`);
+  console.log('loading pages, closed popup, full scratch disk and browser loss passed');
 }
 
 (async () => {

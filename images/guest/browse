@@ -42,6 +42,7 @@ spaces), and run in order in one call. Output is capped at ${MAX_OUT} characters
 Page loads are bounded so single commands finish well inside a 25 s exec; a load that times
 out still reports the page as it stands. Long batches may outlive the exec: poll the job.
 One recorder uses scratch disk until stop, the time limit or low space. Encoding may take minutes.
+Note cue times from when start returns. Stop before reset, which closes all pages.
 If stop or film returns a job, poll GET /v1/jobs/{jobId} until complete before attaching files.
   browse record start checkout
   browse wait 2000
@@ -190,8 +191,9 @@ async function follow(page) {
 }
 
 async function record(page, args) {
-  const start = args[0] === 'start' && args[1] !== '--seconds';
-  const stop = args[0] === 'stop' && args[1] !== '--seconds';
+  const session = args.length > 1 && args[1] !== '--seconds';
+  const start = session && args[0] === 'start';
+  const stop = session && args[0] === 'stop';
   const name = args[start || stop ? 1 : 0];
   let options;
   if (stop) {
@@ -254,11 +256,11 @@ async function run(state, argv) {
       const url = tab ? args[1] : args[0];
       if (!url) throw new Error('usage: open [--tab] URL');
       if (tab) await select(state, await state.context.newPage());
+      await follow(state.page);
       // A slow page is still a page: report where it stands instead of failing the command.
       await state.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 }).catch((error) => {
         if (error.name !== 'TimeoutError') throw error;
       });
-      await follow(state.page);
       await settle(state.page);
       return where(state.page);
     }

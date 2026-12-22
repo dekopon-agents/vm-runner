@@ -1,4 +1,7 @@
-use crate::config::{Config, Conflict};
+use crate::{
+    caller::DropsHungUp,
+    config::{Config, Conflict},
+};
 use futures_util::{Stream, StreamExt, stream};
 use poem::{
     http::uri::Scheme,
@@ -176,11 +179,15 @@ impl Config {
     pub async fn controller_listener(&self) -> Result<BoxListener, Conflict> {
         let listener = TcpListener::bind(self.listen);
         let Some(files) = &self.tls else {
-            return Ok(listener.boxed());
+            return Ok(DropsHungUp(listener).boxed());
         };
         let pair = files.read().await.map_err(Conflict::Tls)?;
         let initial = pair.config().map_err(Conflict::Tls)?;
-        Ok(ready_listener(listener, files.clone().updates(pair, initial)).boxed())
+        Ok(DropsHungUp(ready_listener(
+            listener,
+            files.clone().updates(pair, initial),
+        ))
+        .boxed())
     }
 }
 

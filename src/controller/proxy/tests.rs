@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use super::*;
+mod cancel;
 mod resilience;
 mod wait;
 use base64::{
@@ -96,7 +97,8 @@ impl Fixture {
                 let response = match method.as_str() {
                     "GET" if kube_code.load(Ordering::SeqCst) != 200 => {
                         status = u16::try_from(kube_code.load(Ordering::SeqCst)).unwrap();
-                        json!({"kind":"Status","apiVersion":"v1","code":status,"status":"Failure","reason":"ServiceUnavailable","message":"transient"})
+                        let reason = if status == 404 { "NotFound" } else { "ServiceUnavailable" };
+                        json!({"kind":"Status","apiVersion":"v1","code":status,"status":"Failure","reason":reason,"message":reason})
                     }
                     "POST" if uri.path().ends_with("/pods") => {
                         started.notify_one();
@@ -160,9 +162,9 @@ impl Fixture {
         let stalling = Arc::clone(&stall_job_body);
         if let Some((endpoint, _, _)) = jail {
             tasks.spawn(async move {
-                poem::Server::new_with_acceptor(
+                poem::Server::new_with_acceptor(crate::caller::DropsHungUp(
                     poem::listener::TcpAcceptor::from_tokio(listener).unwrap(),
-                )
+                ))
                 .run(endpoint)
                 .await
                 .unwrap();
@@ -232,6 +234,7 @@ impl Fixture {
                             "/jobs/remote-id" if jobs.fetch_add(1, Ordering::SeqCst) == 0 => json!({"state":"running"}).to_string(),
                             "/jobs/remote-id" if jobs.load(Ordering::SeqCst) == 2 => { response = response.status(202); json!({"outcome":"unknown","jobId":"remote-id"}).to_string() },
                             "/jobs/remote-id" => json!({"outcome":"executed","exitCode":0,"stdout":"ok","stderr":"","truncated":false}).to_string(),
+                            "/jobs/done-id" => json!({"outcome":"executed","exitCode":0,"stdout":"done","stderr":"","truncated":false}).to_string(),
                             "/artifacts" => listing.lock().unwrap().clone(),
                             "/artifacts/nested%2Fa%20file%25.bin" => {
                                 response = response.header("sha256", "a".repeat(64));
@@ -318,6 +321,12 @@ impl Fixture {
             panic!("new session")
         };
         session.session_id
+    }
+}
+impl Controller {
+    async fn exec(&self, subject: &str, id: &str, exec: &Exec) -> Result<ExecResponse, Error> {
+        let (_connected, caller) = Caller::connect();
+        self.submit(subject, id, exec, None, &caller).await
     }
 }
 fn exec() -> Exec {
@@ -550,10 +559,65 @@ async fn per_session_job_cap_still_admits_another_session() {
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     f.controller.reap(u64::MAX).await;
     assert!(!f.controller.sessions.lock().unwrap().is_empty());
-    f.controller.reap(u64::MAX).await;
     assert!(f.controller.jobs.lock().unwrap().is_empty());
+    f.controller.reap(u64::MAX).await;
     f.tasks.shutdown().await;
 }
+#[tokio::test]
+async fn a_terminal_job_read_releases_its_handle_so_finished_jobs_never_fill_the_session() {
+    let mut f = Fixture::new().await;
+    let id = f.session();
+    assert!(matches!(
+        f.controller.exec(SUBJECT, &id, &exec()).await.unwrap(),
+        ExecResponse::Pending(_)
+    ));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    f.controller.jobs.lock().unwrap().extend((0..63).map(|n| {
+        (
+            n.to_string(),
+            Job {
+                session: id.clone(),
+                jail_id: if n == 0 {
+                    "done-id".into()
+                } else {
+                    n.to_string()
+                },
+            },
+        )
+    }));
+    assert!(matches!(
+        f.controller.job(SUBJECT, "0", None).await.unwrap(),
+        JobResponse::Ok(Json(JobStatus::Complete(ExecResult::Executed(_))), _)
+    ));
+    assert!(!f.controller.jobs.lock().unwrap().contains_key("0"));
+    let response = f.controller.exec(SUBJECT, &id, &exec()).await.unwrap();
+    assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+    assert!(!matches!(
+        response,
+        ExecResponse::Complete(Json(ExecResult::NotExecuted(ref refused))) if refused.reason == "job_capacity"
+    ));
+    f.tasks.shutdown().await;
+}
+#[tokio::test]
+async fn job_poll_retires_the_session_and_drops_handles_when_the_pod_is_gone() {
+    let mut f = Fixture::new().await;
+    let session = f.session();
+    let ExecResponse::Pending(Json(pending)) =
+        f.controller.exec(SUBJECT, &session, &exec()).await.unwrap()
+    else {
+        panic!("pending job");
+    };
+    f.kube_status.store(404, Ordering::SeqCst);
+    assert!(matches!(
+        f.controller.job(SUBJECT, &pending.job_id, None).await,
+        Err(Error::NotFound)
+    ));
+    assert!(f.controller.sessions.lock().unwrap()[&session].is_retiring());
+    assert!(f.controller.jobs.lock().unwrap().is_empty());
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    f.tasks.shutdown().await;
+}
+
 #[tokio::test]
 async fn invalid_token_never_dispatches_exec_but_keeps_the_reservation() {
     let mut f = Fixture::new().await;
@@ -652,4 +716,35 @@ async fn without_models_the_pod_and_jail_config_are_unchanged() {
         .unwrap();
     let guest: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(guest["jails"].get("models").is_none());
+}
+#[tokio::test]
+async fn a_refused_login_is_a_400_before_any_vm_boots_or_command_runs() {
+    use crate::egress::push::{
+        HEADER,
+        tests::{bearer, header},
+    };
+    let mut auth = crate::tests::Fixture::new().await;
+    let mut f = Fixture::new().await;
+    let client = poem::test::TestClient::new(f.api_endpoint(&auth).await);
+    let response = client
+        .post(format!("/v1/sessions/{}/exec", f.session()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", auth.token(&auth.claims(), "ec")),
+        )
+        .header(
+            HEADER,
+            header(&bearer("made-up", "api.example", &Value::Null)),
+        )
+        .body_json(&json!({"argv":["echo","ok"],"stdin":"input","deadlineMs":1000}))
+        .send()
+        .await;
+    response.assert_status(poem::http::StatusCode::BAD_REQUEST);
+    response
+        .assert_json(json!({"outcome":"not_executed","reason":"egress push refused: a token names no paths","truncated":false}))
+        .await;
+    assert!(f.captured.lock().unwrap().is_empty());
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    f.tasks.shutdown().await;
+    auth.tasks.shutdown().await;
 }

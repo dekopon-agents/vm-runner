@@ -1,5 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::disallowed_methods))]
 mod auth;
+mod caller;
 pub mod config;
 mod controller;
 pub mod egress;
@@ -18,6 +19,7 @@ use opentelemetry::{propagation::TextMapPropagator, trace::TraceContextExt};
 use poem::{Endpoint, EndpointExt, IntoResponse, Request};
 use poem_openapi::{
     ApiResponse, Object, OpenApi, OpenApiService,
+    param::Path,
     payload::{Json, PlainText},
 };
 use request_rollups::{Origin, RequestRollups};
@@ -40,6 +42,41 @@ enum Whoami {
     Ok(Json<Identity>),
     #[oai(status = 401)]
     Unauthorized(Json<Refusal>),
+}
+#[derive(ApiResponse)]
+enum ListSessions {
+    #[oai(status = 200)]
+    Ok(Json<Vec<controller::ListedSession>>),
+    #[oai(status = 401)]
+    Unauthorized(Json<Refusal>),
+    #[oai(status = 503)]
+    Unavailable(PlainText<&'static str>),
+}
+#[derive(Object)]
+struct CloseRefusal {
+    error: CloseCode,
+}
+#[derive(poem_openapi::Enum)]
+#[oai(rename_all = "snake_case")]
+enum CloseCode {
+    UnknownSession,
+    SessionDeleteFailed,
+    SessionDeleteTimeout,
+}
+#[derive(ApiResponse)]
+enum DeleteSession {
+    #[oai(status = 204)]
+    Gone,
+    #[oai(status = 401)]
+    Unauthorized(Json<Refusal>),
+    #[oai(status = 404)]
+    Unknown(Json<CloseRefusal>),
+    #[oai(status = 502)]
+    Upstream(Json<CloseRefusal>),
+    #[oai(status = 503)]
+    Unavailable(PlainText<&'static str>),
+    #[oai(status = 504)]
+    Timeout(Json<CloseRefusal>),
 }
 struct Api;
 #[derive(Clone)]
@@ -70,6 +107,48 @@ impl Api {
         tracing::info_span!(target: crate::config::Category::VmLifecycle.target(), "vm_runner.session.create",
             telemetry.detail = telemetry::detail!(crate::config::Category::VmLifecycle))
         .in_scope(|| controller.create(&subject, body.0))
+    }
+    #[oai(path = "/v1/sessions", method = "get")]
+    async fn list_sessions(
+        &self,
+        request: &Request,
+        state: poem::web::Data<&std::sync::Arc<State>>,
+    ) -> ListSessions {
+        let subject = match state.authenticate(request).await {
+            Ok(subject) => subject,
+            Err(refusal) => return ListSessions::Unauthorized(Json(refusal)),
+        };
+        match &state.controller {
+            Some(controller) => ListSessions::Ok(Json(controller.list(&subject))),
+            None => ListSessions::Unavailable(PlainText("jails are not configured")),
+        }
+    }
+    #[oai(path = "/v1/sessions/:id", method = "delete")]
+    async fn delete_session(
+        &self,
+        request: &Request,
+        state: poem::web::Data<&std::sync::Arc<State>>,
+        id: Path<String>,
+    ) -> DeleteSession {
+        let subject = match state.authenticate(request).await {
+            Ok(subject) => subject,
+            Err(refusal) => return DeleteSession::Unauthorized(Json(refusal)),
+        };
+        let Some(controller) = &state.controller else {
+            return DeleteSession::Unavailable(PlainText("jails are not configured"));
+        };
+        match controller.close(&subject, &id.0).await {
+            Ok(()) => DeleteSession::Gone,
+            Err(controller::CloseError::Unknown) => DeleteSession::Unknown(Json(CloseRefusal {
+                error: CloseCode::UnknownSession,
+            })),
+            Err(controller::CloseError::Upstream) => DeleteSession::Upstream(Json(CloseRefusal {
+                error: CloseCode::SessionDeleteFailed,
+            })),
+            Err(controller::CloseError::Timeout) => DeleteSession::Timeout(Json(CloseRefusal {
+                error: CloseCode::SessionDeleteTimeout,
+            })),
+        }
     }
     #[oai(path = "/v1/whoami", method = "get")]
     async fn whoami(
@@ -254,14 +333,14 @@ pub async fn app(
 ) -> Result<(impl Endpoint, Requests), Box<dyn std::error::Error + Send + Sync>> {
     let config = std::sync::Arc::new(config);
     let controller = if config.jails.is_some() {
-        let client = kube::Client::try_from(kube_timeouts(kube::Config::incluster()?))?;
+        let incluster = kube::Config::incluster()?;
         let config = std::sync::Arc::clone(&config);
         let runtime = tokio::runtime::Handle::current();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         Some(std::sync::Arc::new(
             tokio::task::spawn_blocking(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
-                    runtime.block_on(controller::Controller::new(config, client))
+                    runtime.block_on(controller::Controller::new(config, incluster))
                 })
             })
             .await??,
@@ -311,16 +390,23 @@ fn endpoint(
                         if req.uri().path().starts_with("/v1/sessions/")
                             || req.uri().path().starts_with("/v1/jobs/") =>
                     {
-                        std::sync::Arc::clone(if req.method() == poem::http::Method::GET {
-                            &controller.reads
-                        } else {
-                            &controller.execution
-                        })
+                        // A job cancel must not queue behind another exec or a cold boot.
+                        std::sync::Arc::clone(
+                            if req.method() == poem::http::Method::GET
+                                || req.uri().path().starts_with("/v1/jobs/")
+                            {
+                                &controller.reads
+                            } else {
+                                &controller.execution
+                            },
+                        )
                     }
                     _ => admission,
                 };
                 // Admit before creating the span so cancellation cannot queue an unbounded export.
                 let permit = job_wait::JobWait::admit(wait, admission).await?;
+                let (_connected, caller) = caller::Caller::connect();
+                req.extensions_mut().insert(caller);
                 let runtime = tokio::runtime::Handle::current();
                 let dispatch = tracing::dispatcher::get_default(Clone::clone);
                 // The worker owns the entire request so cancellation cannot export on Tokio.
@@ -399,7 +485,7 @@ impl TracedRequests {
     }
     pub async fn drain(self) -> Result<(), tokio::sync::AcquireError> {
         let _exec_idle = self.admission[0].acquire_many(self.capacity).await?;
-        let _get_idle = self.admission[1].acquire_many(self.capacity).await?;
+        let _read_idle = self.admission[1].acquire_many(self.capacity).await?;
         if let Ok(mut rollups) = self.rollups.lock() {
             let batch = rollups.flush();
             drop(rollups);
@@ -424,12 +510,15 @@ pub(crate) fn traced(
     };
     let endpoint = endpoint.map_to_response().around(move |ep, mut req| {
         let rollups = std::sync::Arc::clone(&rollups);
-        let admission =
-            std::sync::Arc::clone(&admission[usize::from(req.method() == poem::http::Method::GET)]);
+        let admission = std::sync::Arc::clone(
+            &admission[usize::from(req.method() != poem::http::Method::POST)],
+        );
         async move {
             let wait = job_wait::JobWait::prepare(&mut req, Origin::Jail)?;
             // Admit before creating the span so cancellation cannot queue an unbounded export.
             let permit = job_wait::JobWait::admit(wait, admission).await?;
+            let (_connected, caller) = caller::Caller::connect();
+            req.extensions_mut().insert(caller);
             let runtime = tokio::runtime::Handle::current();
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
             // The worker owns the entire request so cancellation cannot export on Tokio.
@@ -548,6 +637,13 @@ fn record_route(result: &poem::Result<poem::Response>) -> String {
     );
     tracing::Span::current().record("http.route", &route);
     route
+}
+pub fn server<L: poem::listener::Listener>(listener: L) -> poem::Server<L, std::convert::Infallible>
+where
+    L::Acceptor: 'static,
+{
+    // Poem's 16 KiB default for all headers together refuses a full-size egress push over HTTP/2.
+    poem::Server::new(listener).http2_max_header_list_size(32 * 1024)
 }
 /// Stop admission on either terminal interruption or pod termination.
 /// Callers drain their requests before shutting down (and flushing) telemetry.

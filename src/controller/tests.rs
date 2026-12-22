@@ -71,6 +71,44 @@ fn create(profile: &str, name: Option<&str>) -> Create {
 const SUBJECT_VALUE: &str = "system:serviceaccount:dekopon:default";
 const POD_PATH: &str = "/api/v1/namespaces/jails/pods/jail-rebuilt";
 
+async fn session_client(
+    config: Config,
+    controller: Arc<Controller>,
+) -> poem::test::TestClient<impl poem::Endpoint> {
+    let state = crate::State {
+        auth: crate::Authenticator::new(config.auth.clone())
+            .await
+            .unwrap(),
+        config: Arc::new(config),
+        controller: Some(controller),
+    };
+    poem::test::TestClient::new(crate::endpoint(
+        Arc::new(state),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        Arc::new(Mutex::new(crate::RequestRollups::new(
+            crate::Origin::Controller,
+        ))),
+    ))
+}
+
+async fn reply_close_delete(mock: &mut Mock, status: u16, body: &Value) {
+    let (request, send) = mock.next_request().await.unwrap();
+    assert_eq!(request.method(), "DELETE");
+    assert_eq!(request.uri().to_string(), format!("{POD_PATH}?"));
+    assert!(request.headers().get("x-dekopon-vm-subject").is_none());
+    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["gracePeriodSeconds"],
+        1
+    );
+    send.send_response(
+        hyper::Response::builder()
+            .status(status)
+            .body(kube::client::Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap(),
+    );
+}
+
 #[tokio::test]
 async fn controller_telemetry_round_trips_into_strict_jail_config() {
     use base64::Engine;
@@ -308,7 +346,349 @@ async fn failed_first_read_never_uses_post_delete_retry_status() {
     provider.shutdown().unwrap();
 }
 
-async fn cold_setup() -> (Controller, Mock, tempfile::TempDir) {
+async fn until_boot_returns<T>(
+    boot: impl std::future::Future<Output = T>,
+    responder: impl std::future::Future<Output = ()>,
+) -> T {
+    let mut boot = std::pin::pin!(boot);
+    tokio::select! {
+        result = &mut boot => result,
+        () = responder => boot.await,
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_pod_create_ends_the_session_as_a_boot_failure_and_frees_its_name() {
+    let (controller, mut mock, _files) = cold_setup().await;
+    let Created::New(Json(body), _) = controller
+        .create(SUBJECT_VALUE, create("travel", None))
+        .unwrap()
+    else {
+        panic!("new session")
+    };
+    let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
+    let pod_path = format!(
+        "/api/v1/namespaces/jails/pods/vm-runner-{}",
+        body.session_id
+    );
+    let result = until_boot_returns(controller.boot(&key, &session), async {
+        let (request, send) = mock.next_request().await.unwrap();
+        assert_eq!(request.method(), "POST");
+        assert_eq!(request.uri().path(), "/api/v1/namespaces/jails/pods");
+        send.send_response(hyper::Response::builder().status(403)
+            .body(kube::client::Body::from(json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"create refused","code":403}).to_string().into_bytes())).unwrap());
+        gone(&mut mock, "GET", &pod_path).await;
+        gone(&mut mock, "DELETE", &pod_path).await;
+    })
+    .await;
+    assert!(matches!(result, Err(super::proxy::Error::Boot(_))));
+    assert!(controller.sessions.lock().unwrap().is_empty());
+    let Created::New(Json(again), _) = controller
+        .create(SUBJECT_VALUE, create("travel", None))
+        .unwrap()
+    else {
+        panic!("new session")
+    };
+    assert_ne!(again.session_id, body.session_id);
+}
+
+fn status_response(status: u16, body: &Value) -> hyper::Response<kube::client::Body> {
+    hyper::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(kube::client::Body::from(body.to_string().into_bytes()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create_cannot_commit_and_deletes_the_late_pod()
+ {
+    const LIMITED: &str = "system:serviceaccount:dekopon:limited";
+    let status = |code: u16, reason: &str| {
+        Some((
+            code,
+            json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":reason,"message":"unconfirmed","code":code}),
+        ))
+    };
+    for answer in [
+        None,
+        status(504, "Timeout"),
+        status(429, "TooManyRequests"),
+        status(409, "AlreadyExists"),
+        Some((502, json!({"message":"upstream request timeout"}))),
+    ] {
+        let (controller, mut mock, _files) = cold_setup().await;
+        let Created::New(Json(body), _) =
+            controller.create(LIMITED, create("travel", None)).unwrap()
+        else {
+            panic!("new session")
+        };
+        let (key, session) = controller.session(LIMITED, &body.session_id).unwrap();
+        let pod_path = format!(
+            "/api/v1/namespaces/jails/pods/vm-runner-{}",
+            body.session_id
+        );
+        tokio::time::pause();
+        let before = tokio::time::Instant::now();
+        let result = until_boot_returns(controller.boot(&key, &session), async {
+            let (request, send) = mock.next_request().await.unwrap();
+            assert_eq!(request.method(), "POST");
+            assert_eq!(request.uri().path(), "/api/v1/namespaces/jails/pods");
+            match &answer {
+                None => send.send_error(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "read timeout",
+                )),
+                Some((code, body)) => send.send_response(status_response(*code, body)),
+            }
+            gone(&mut mock, "GET", &pod_path).await;
+            gone(&mut mock, "DELETE", &pod_path).await;
+        })
+        .await;
+        assert!(
+            matches!(result, Err(super::proxy::Error::Boot("pod create failed"))),
+            "{answer:?}"
+        );
+        let held_until = {
+            let sessions = controller.sessions.lock().unwrap();
+            let held = &sessions[&key];
+            assert!(matches!(held.retiring, Some(EndReason::BootFailure)));
+            assert!(!held.starting);
+            held.held_until.unwrap()
+        };
+        assert!(
+            held_until.duration_since(before) > Duration::from_secs(60),
+            "{answer:?}"
+        );
+        assert!(matches!(
+            controller.create(LIMITED, create("travel", None)).unwrap(),
+            Created::Refused(Json(NotExecuted {
+                reason: Failure::Quota,
+                sessions_in_use: Some(1),
+                ..
+            }))
+        ));
+        tokio::join!(
+            controller.reap(now() + 3600),
+            gone(&mut mock, "GET", &pod_path)
+        );
+        assert!(
+            controller.sessions.lock().unwrap().contains_key(&key),
+            "a wall-clock jump must not end the hold"
+        );
+        let mut late = pod();
+        late["metadata"]["name"] = json!(format!("vm-runner-{}", body.session_id));
+        let deleted = std::cell::Cell::new(false);
+        until_boot_returns(controller.reap(now()), async {
+            reply(&mut mock, "GET", &pod_path, late.clone()).await;
+            reply(&mut mock, "DELETE", &pod_path, late.clone()).await;
+            deleted.set(true);
+        })
+        .await;
+        assert!(deleted.get(), "the late pod must be deleted");
+        assert!(controller.sessions.lock().unwrap().contains_key(&key));
+        tokio::time::advance(held_until - tokio::time::Instant::now() - Duration::from_secs(1))
+            .await;
+        tokio::join!(controller.reap(now()), async {
+            let (request, send) = mock.next_request().await.unwrap();
+            assert_eq!(request.method(), "GET");
+            assert_eq!(request.uri().path(), pod_path);
+            tokio::time::advance(Duration::from_secs(2)).await;
+            send.send_response(status_response(404, &json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","message":"gone","code":404})));
+        });
+        assert!(
+            controller.sessions.lock().unwrap().contains_key(&key),
+            "a 404 requested before the deadline must not end the hold"
+        );
+        tokio::join!(controller.reap(now()), gone(&mut mock, "GET", &pod_path));
+        assert!(controller.sessions.lock().unwrap().is_empty());
+        assert!(mock.poll_request().is_pending());
+        let Created::New(Json(again), _) =
+            controller.create(LIMITED, create("travel", None)).unwrap()
+        else {
+            panic!("new session")
+        };
+        assert_ne!(again.session_id, body.session_id);
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn a_pod_create_answered_with_a_gateway_timeout_is_not_resent_and_holds_the_entry() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "client closed mid-request");
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse().unwrap());
+            while request.len() < header_end + length {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "client closed mid-body");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let line = head.split(['?', ' ']).take(2).collect::<Vec<_>>().join(" ");
+            let (status, reason) = {
+                let mut seen = seen.lock().unwrap();
+                seen.push(line.clone());
+                let posts = seen.iter().filter(|r| r.starts_with("post ")).count();
+                match line.as_str() {
+                    "get /api/v1/namespaces/jails/pods" => (200, "OK"),
+                    "post /api/v1/namespaces/jails/pods" if posts == 1 => (504, "Timeout"),
+                    "post /api/v1/namespaces/jails/pods" => (403, "Forbidden"),
+                    _ => (404, "NotFound"),
+                }
+            };
+            let body = if status == 200 {
+                json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]})
+            } else {
+                json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":reason,"message":line,"code":status})
+            }
+            .to_string();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let (config, _files) = cold_config().await;
+    let controller = Controller::new(config, kube::Config::new(url.parse().unwrap()))
+        .await
+        .unwrap();
+    let Created::New(Json(body), _) = controller
+        .create(SUBJECT_VALUE, create("travel", None))
+        .unwrap()
+    else {
+        panic!("new session")
+    };
+    let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
+    let result = controller.boot(&key, &session).await;
+    server.abort();
+    assert!(matches!(
+        result,
+        Err(super::proxy::Error::Boot("pod create failed"))
+    ));
+    let pod_path = format!(
+        "/api/v1/namespaces/jails/pods/vm-runner-{}",
+        body.session_id
+    );
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            "get /api/v1/namespaces/jails/pods".to_owned(),
+            "post /api/v1/namespaces/jails/pods".to_owned(),
+            format!("get {pod_path}"),
+            format!("delete {pod_path}"),
+        ]
+    );
+    let sessions = controller.sessions.lock().unwrap();
+    assert!(sessions[&key].held_until.is_some());
+    assert!(matches!(
+        sessions[&key].retiring,
+        Some(EndReason::BootFailure)
+    ));
+}
+
+#[tokio::test]
+async fn a_recorded_pod_kubernetes_no_longer_has_ends_the_session_as_a_boot_failure() {
+    let (controller, mut mock) = setup(vec![pod()]).await;
+    let session = controller.sessions.lock().unwrap()["jail-rebuilt"].clone();
+    let result = until_boot_returns(controller.boot("jail-rebuilt", &session), async {
+        gone(&mut mock, "GET", POD_PATH).await;
+        gone(&mut mock, "GET", POD_PATH).await;
+        gone(&mut mock, "DELETE", POD_PATH).await;
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(super::proxy::Error::Boot("pod missing"))
+    ));
+    assert!(controller.sessions.lock().unwrap().is_empty());
+}
+
+async fn fail(mock: &mut Mock, method: &str, path: &str) {
+    let (request, send) = mock.next_request().await.unwrap();
+    assert_eq!(request.method(), method);
+    assert_eq!(request.uri().path(), path);
+    send.send_response(hyper::Response::builder().status(500).body(kube::client::Body::from(
+        json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"InternalError","message":"failure","code":500}).to_string().into_bytes()
+    )).unwrap());
+}
+
+#[tokio::test]
+async fn a_failed_cleanup_delete_keeps_the_boot_failure_and_leaves_the_reservation_to_the_reaper() {
+    let (controller, mut mock, _files) = cold_setup().await;
+    let Created::New(Json(body), _) = controller
+        .create(SUBJECT_VALUE, create("travel", None))
+        .unwrap()
+    else {
+        panic!("new session")
+    };
+    let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
+    let pod_path = format!(
+        "/api/v1/namespaces/jails/pods/vm-runner-{}",
+        body.session_id
+    );
+    let result = until_boot_returns(controller.boot(&key, &session), async {
+        let (request, send) = mock.next_request().await.unwrap();
+        assert_eq!(request.method(), "POST");
+        send.send_response(status_response(403, &json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"create refused","code":403})));
+        gone(&mut mock, "GET", &pod_path).await;
+        fail(&mut mock, "DELETE", &pod_path).await;
+    })
+    .await;
+    assert!(matches!(result, Err(super::proxy::Error::Boot(_))));
+    assert!(controller.sessions.lock().unwrap()[&key].is_retiring());
+}
+
+#[tokio::test]
+async fn a_recorded_pod_that_disappears_while_booting_ends_the_session_as_a_boot_failure() {
+    let (controller, mut mock) = setup(vec![pod()]).await;
+    let session = controller.sessions.lock().unwrap()["jail-rebuilt"].clone();
+    let mut starting = pod();
+    starting["metadata"]["creationTimestamp"] = json!(
+        k8s_openapi::jiff::Timestamp::from_second(i64::try_from(now()).unwrap())
+            .unwrap()
+            .to_string()
+    );
+    let result = until_boot_returns(controller.boot("jail-rebuilt", &session), async {
+        reply(&mut mock, "GET", POD_PATH, starting).await;
+        gone(&mut mock, "GET", POD_PATH).await;
+        gone(&mut mock, "GET", POD_PATH).await;
+        gone(&mut mock, "DELETE", POD_PATH).await;
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(super::proxy::Error::Boot("pod missing"))
+    ));
+    assert!(controller.sessions.lock().unwrap().is_empty());
+}
+
+async fn cold_config() -> (Arc<Config>, tempfile::TempDir) {
     use base64::Engine;
     let directory = tempfile::tempdir().unwrap();
     let token_file = directory.path().join("token");
@@ -326,6 +706,10 @@ async fn cold_setup() -> (Controller, Mock, tempfile::TempDir) {
         .as_mut()
         .unwrap()
         .token_file = token_file;
+    (config, directory)
+}
+async fn cold_setup() -> (Controller, Mock, tempfile::TempDir) {
+    let (config, directory) = cold_config().await;
     let (service, mut mock) = tower_test::mock::pair();
     let (controller, ()) = tokio::join!(
         Controller::new(config, Client::new(service, "jails")),
@@ -366,8 +750,10 @@ async fn cold_boot_records_created_uid_even_if_secret_fails_and_on_success() {
         );
         let name = format!("vm-runner-{}", body.session_id);
         let path = "/api/v1/namespaces/jails/pods";
-        let (result, (), ()) = tokio::join!(
+        let result = until_boot_returns(
             controller.boot(&key, &session).with_subscriber(dispatch),
+            async {
+                tokio::join!(
             async {
                 let (request, send) = mock.next_request().await.unwrap();
                 assert_eq!(request.method(), "POST");
@@ -395,6 +781,9 @@ async fn cold_boot_records_created_uid_even_if_secret_fails_and_on_success() {
                 if secret_fails {
                     send.send_response(hyper::Response::builder().status(500)
                         .body(kube::client::Body::from(json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"InternalError","message":"secret failure","code":500}).to_string().into_bytes())).unwrap());
+                    let pod_path = format!("{path}/{name}");
+                    reply(&mut mock, "GET", &pod_path, pod.clone()).await;
+                    reply(&mut mock, "DELETE", &pod_path, pod).await;
                 } else {
                     send.send_response(hyper::Response::new(kube::client::Body::from(
                         secret.to_string().into_bytes(),
@@ -417,9 +806,13 @@ async fn cold_boot_records_created_uid_even_if_secret_fails_and_on_success() {
                         .unwrap();
                 }
             }
-        );
+                );
+            },
+        )
+        .await;
         if secret_fails {
-            assert!(matches!(result, Err(super::proxy::Error::Kubernetes(500))));
+            assert!(matches!(result, Err(super::proxy::Error::Boot(_))));
+            assert!(controller.sessions.lock().unwrap()[&key].is_retiring());
         } else {
             assert!(result.is_ok());
         }
@@ -724,6 +1117,228 @@ async fn quota_and_bad_profile_refusals_preserve_the_registry() {
     ));
     assert_eq!(controller.sessions.lock().unwrap().len(), 1);
 }
+#[tokio::test]
+async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_waits_for_pod_absence()
+{
+    use crate::tests::Fixture;
+    use poem::http::StatusCode;
+
+    let mut fixture = Fixture::new().await;
+    let subject = "system:serviceaccount:other:default";
+    fixture.config.auth.subjects.push(subject.into());
+    let mut other_claims = fixture.claims();
+    other_claims["sub"] = json!(subject);
+    let caller = format!("Bearer {}", fixture.token(&fixture.claims(), "ec"));
+    let other = format!("Bearer {}", fixture.token(&other_claims, "ec"));
+    let existing = pod();
+    let id = existing["metadata"]["labels"]["vm-runner/session"]
+        .as_str()
+        .unwrap();
+    let path = format!("/v1/sessions/{id}");
+    let (controller, mut mock) = setup(vec![existing.clone()]).await;
+    let client = session_client(fixture.config, Arc::new(controller)).await;
+    let reserve = |authorization: &str, name: &str| {
+        client
+            .post("/v1/sessions")
+            .header("Authorization", authorization)
+            .body_json(&json!({"profile":"travel","name":name}))
+    };
+    let owned = reserve(&caller, "second").send().await;
+    owned.assert_status(StatusCode::CREATED);
+    let owned_id = owned
+        .0
+        .headers()
+        .get(SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    reserve(&other, "foreign")
+        .send()
+        .await
+        .assert_status(StatusCode::CREATED);
+
+    let listed = client
+        .get("/v1/sessions")
+        .header("Authorization", &caller)
+        .header("x-dekopon-vm-subject", subject)
+        .send()
+        .await;
+    listed.assert_status_is_ok();
+    listed
+        .assert_json(json!([
+            {"sessionId":id,"name":"default","profile":"travel","state":"pending"},
+            {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending"}
+        ]))
+        .await;
+
+    for candidate in [path.as_str(), "/v1/sessions/missing"] {
+        let response = client
+            .delete(candidate)
+            .header("Authorization", &other)
+            .header("x-dekopon-vm-subject", SUBJECT_VALUE)
+            .send()
+            .await;
+        response.assert_status(StatusCode::NOT_FOUND);
+        response
+            .assert_json(json!({"error":"unknown_session"}))
+            .await;
+    }
+
+    let close = client.delete(&path).header("Authorization", &caller).send();
+    tokio::pin!(close);
+    let kubernetes = async {
+        reply(&mut mock, "GET", POD_PATH, existing.clone()).await;
+        reply_close_delete(&mut mock, 200, &existing).await;
+        let mut terminating = existing.clone();
+        terminating["metadata"]["deletionTimestamp"] = json!("2026-09-25T00:00:01Z");
+        reply(&mut mock, "GET", POD_PATH, terminating).await;
+
+        let quota = reserve(&caller, "next").send().await;
+        quota.assert_status(StatusCode::BAD_REQUEST);
+        quota.assert_json(json!({"outcome":"not_executed","reason":"quota","sessionsInUse":2,"maxSessions":2})).await;
+        let listed = client
+            .get("/v1/sessions")
+            .header("Authorization", &caller)
+            .send()
+            .await;
+        listed.assert_status_is_ok();
+        listed.assert_json(json!([
+            {"sessionId":id,"name":"default","profile":"travel","state":"down","reason":"closed"},
+            {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending"}
+        ])).await;
+
+        gone(&mut mock, "GET", POD_PATH).await;
+    };
+    tokio::select! {
+        biased;
+        response = &mut close => panic!("DELETE answered before the pod's 404: {:?}", response.0.status()),
+        () = kubernetes => {}
+    }
+    close.await.assert_status(StatusCode::NO_CONTENT);
+    reserve(&caller, "next")
+        .send()
+        .await
+        .assert_status(StatusCode::CREATED);
+
+    client
+        .delete(format!("/v1/sessions/{owned_id}"))
+        .header("Authorization", &caller)
+        .send()
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    assert!(
+        mock.poll_request().is_pending(),
+        "unexpected Kubernetes request"
+    );
+    fixture.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_returns_502_with_session_delete_failed_when_kubernetes_rejects_the_delete() {
+    use crate::tests::Fixture;
+    use poem::http::StatusCode;
+
+    let mut fixture = Fixture::new().await;
+    let token = fixture.token(&fixture.claims(), "ec");
+    let existing = pod();
+    let id = existing["metadata"]["labels"]["vm-runner/session"]
+        .as_str()
+        .unwrap();
+    let (controller, mut mock) = setup(vec![existing.clone()]).await;
+    let client = session_client(fixture.config, Arc::new(controller)).await;
+    let (response, ()) = tokio::join!(
+        client
+            .delete(format!("/v1/sessions/{id}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send(),
+        async {
+            reply(&mut mock, "GET", POD_PATH, existing.clone()).await;
+            reply_close_delete(
+                &mut mock,
+                503,
+                &json!({
+                    "kind":"Status", "apiVersion":"v1", "status":"Failure",
+                    "reason":"ServiceUnavailable", "message":"delete unavailable", "code":503
+                }),
+            )
+            .await;
+        }
+    );
+    response.assert_status(StatusCode::BAD_GATEWAY);
+    response
+        .assert_json(json!({"error":"session_delete_failed"}))
+        .await;
+    assert!(mock.poll_request().is_pending());
+    fixture.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_returns_504_with_session_delete_timeout_and_reserves_the_session_for_the_reaper() {
+    use crate::tests::Fixture;
+    use poem::http::StatusCode;
+
+    let mut fixture = Fixture::new().await;
+    let token = fixture.token(&fixture.claims(), "ec");
+    let existing = pod();
+    let id = existing["metadata"]["labels"]["vm-runner/session"]
+        .as_str()
+        .unwrap();
+    let (controller, mut mock) = setup(vec![existing.clone()]).await;
+    let controller = Arc::new(controller);
+    let client = session_client(fixture.config, Arc::clone(&controller)).await;
+    let close = client
+        .delete(format!("/v1/sessions/{id}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send();
+    tokio::pin!(close);
+    let requests = async {
+        reply(&mut mock, "GET", POD_PATH, existing.clone()).await;
+        reply_close_delete(&mut mock, 200, &existing).await;
+        mock.next_request().await.unwrap()
+    };
+    let (poll, response) = tokio::select! {
+        _ = &mut close => panic!("close finished before polling Kubernetes"),
+        exchange = requests => exchange,
+    };
+    assert_eq!(poll.method(), "GET");
+    assert_eq!(poll.uri().to_string(), POD_PATH);
+    tokio::time::pause();
+    tokio::time::advance(CLOSE_TIMEOUT).await;
+    tokio::time::resume();
+    let refusal = tokio::time::timeout(Duration::from_secs(2), close)
+        .await
+        .unwrap();
+    refusal.assert_status(StatusCode::GATEWAY_TIMEOUT);
+    refusal
+        .assert_json(json!({"error":"session_delete_timeout"}))
+        .await;
+    drop(response);
+    assert_eq!(controller.sessions.lock().unwrap().len(), 1);
+    tokio::join!(controller.reap(now()), gone(&mut mock, "GET", POD_PATH));
+    assert!(controller.sessions.lock().unwrap().is_empty());
+    fixture.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_requests_one_second_grace_for_an_already_terminating_pod() {
+    let mut terminating = pod();
+    terminating["metadata"]["deletionTimestamp"] = json!("2026-09-25T00:01:00Z");
+    terminating["metadata"]["deletionGracePeriodSeconds"] = json!(60);
+    let id = terminating["metadata"]["labels"]["vm-runner/session"]
+        .as_str()
+        .unwrap();
+    let (controller, mut mock) = setup(vec![terminating.clone()]).await;
+    let (result, ()) = tokio::join!(controller.close(SUBJECT_VALUE, id), async {
+        reply(&mut mock, "GET", POD_PATH, terminating.clone()).await;
+        reply_close_delete(&mut mock, 200, &terminating).await;
+        gone(&mut mock, "GET", POD_PATH).await;
+    });
+    assert!(result.is_ok());
+    assert!(controller.sessions.lock().unwrap().is_empty());
+    assert!(mock.poll_request().is_pending());
+}
+
 #[tokio::test]
 async fn rebuild_recovers_named_sessions_and_reaper_deletes_expired_pods() {
     let (controller, mut mock) = setup(vec![pod()]).await;

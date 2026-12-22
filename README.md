@@ -64,7 +64,16 @@ Both lifetimes must be at least 60 seconds. Terminating pods still consume quota
 Kubernetes confirms they are gone, but never satisfy create-or-get. Kubernetes cleanup
 errors are logged and retried without blocking API admission; connect/read timeouts are
 5/15 seconds.
-No DELETE route is exposed. Without `jails`, session requests return 503.
+`GET /v1/sessions` lists the authenticated subject's reservations as
+`{sessionId, name, profile, state}`, with a `reason` for a `down` session.
+A quota refusal includes `sessionsInUse` and `maxSessions`.
+`DELETE /v1/sessions/{id}` closes an owned session with a one-second pod grace
+period and returns 204 once Kubernetes confirms the pod is gone. A reserved
+session without a pod closes immediately. Missing or foreign IDs return 404
+`unknown_session`. Kubernetes request failures return 502 `session_delete_failed`.
+If cleanup exceeds 20 seconds, the API returns 504 `session_delete_timeout`.
+The reaper retries cleanup after either error. Without `jails`, session requests
+return 503.
 
 Configure `jails` for both controller and jail roles; `controllerSubject` is required and
 names the controller's service account, not a C4 caller from `auth.subjects`:
@@ -92,10 +101,61 @@ controller job ID (202) for `GET /v1/jobs/{jobId}`. Sessions and jobs are subjec
 stdout/stderr are capped at 64 KiB each. The job map is capped at 64 per session and 1024
 globally; a full map refuses exec before dispatch. `deadlineMs` must be 1000–25000.
 `GET /v1/jobs/{jobId}` accepts `Prefer: wait=N` for 1–25 integer seconds and reports honoured waits with `Preference-Applied: wait=N`; omit the wait preference for an immediate read.
-A jail's terminal unknown job returns 200 `not_executed` with reason `unknown` and removes
-the controller handle. Polling never refreshes session activity. Terminal boot failure retires
-the reservation; transport/health errors return 502 `not_executed` without destroying it.
+A jail's terminal unknown job returns 200 `not_executed` with reason `unknown`. Every
+terminal job read, executed, `not_executed` or `unknown`, removes the controller handle, and a
+later read of it is 404. `DELETE /v1/jobs/{jobId}` kills one command's process group and
+keeps the session, its files and its detached browser; the next exec then runs. It returns 200
+`{"state":"cancelled"}` and removes the controller handle, so a later read or cancel is 404; a
+reader already waiting on the job gets `not_executed` with reason `cancelled`. A job that had
+already ended, or whose reply arrives with the cancel, returns 200 `{"state":"finished"}` and keeps
+its result, which may be `unknown`, for `GET`. Ending a running
+command needs a guest agent with the 1,200-second exec deadline (the published `guest-v0.9.0` is
+older) and a jail image with this route; otherwise the cancel is a 502 and the command runs on.
+A caller that disconnects or half-closes before `exec` answers also ends its command, or keeps it
+from being dispatched after a boot. Disconnecting from a job read cancels nothing. If the connection
+breaks while the 202 is on its way or later, the job can run to its deadline or the session's end.
+Retirement drops all jobs for the session. Polling never refreshes session activity. Terminal boot failure retires
+the reservation and returns 200 `not_executed` with reason `boot_failure`; a failed pod,
+owner reference or config Secret create after the pod name is recorded, and a recorded pod
+Kubernetes reports not found, are boot failures. Other transport, health and Kubernetes errors
+return 502 `not_executed` without destroying it.
+The pod create is sent once, without the Kubernetes client's automatic retry, so its status is
+that one attempt's answer. A pod create that fails with anything but a 400, 401, 403, 404 or
+422 (a timeout, a 5xx, a 429 or a 409) may still commit, so the session's registry entry, with
+its pod name and one quota slot, stays held for 90 s whatever the immediate cleanup sees. The API server cancels a create
+after at most 34 s, but etcd can still apply it after that. The reaper deletes a pod that lands
+late and frees the entry only after the hold. The session name is not held: a subject with spare
+quota can start a same-name session at once, and with `maxSessions: 1` it cannot start any during
+the hold. `DELETE /v1/sessions/{id}` during the hold returns 204 but releases no quota, and the
+session stays `down` with reason `boot_failure` until the reaper frees it. The hold lives in
+controller memory: a restart during it lets rebuild adopt a late pod in place of a live
+same-name session.
 Terminating pods retain quota until confirmed gone. Jail and profile images require SHA-256 pins.
+
+### Logins the guest never sees
+
+`POST /v1/sessions/{id}/exec` accepts an `x-dekopon-egress-push` header: `v1.` then unpadded
+base64url JSON, at most 16,384 bytes. Each bearer token in it names a host and exact paths:
+
+```json
+{"profile":"drn:…","cookies":[],"tokens":[{"token":"…","on":[{"form":"bearer","host":"api.anthropic.com","paths":["/v1/messages"]}]}]}
+```
+
+The controller forwards the header to the jail, which hands the tokens to the session's egress
+gateway before the command starts. They stay in the jail's memory until the VM ends; a newer token
+for a host replaces that host's older ones, and an exec without the header changes nothing. The
+profile's `egress.allow` decides first: a token for a host it does not list is not kept.
+
+On a host with a kept token, a request to a named path, whatever its query string, whose
+`Authorization` is `Bearer dekopon-placeholder.<host>` leaves over HTTPS with the real token. Every
+other request to that host is a 403, `refused:credential` in telemetry: another path, plain HTTP, no
+placeholder, another token, or the placeholder beside a cookie or an `*api-key` header, which could
+carry the VM's files to another account. In the guest, `claude` sends that placeholder for
+`api.anthropic.com` when the command set no login or base URL.
+
+A header that cannot be honoured whole is a 400 `not_executed` whose reason lists every problem, and
+no VM boots: a token that names no paths, a token in a form other than `bearer`, cookies, a grant,
+an unknown field, or two tokens for one host and path. There is no `x-dekopon-egress-return` answer.
 
 `GET /v1/sessions/{id}/artifacts` lists `{path, bytes, sha256}` for an already-booted,
 owned session. `GET /v1/sessions/{id}/artifacts/{path}` streams a file with `sha256`,
@@ -116,7 +176,7 @@ fsGroup 1000. An owned Secret contains selected profile/shape/telemetry configur
 the controller token itself is never copied into the pod. Project `jails.tokenFile` with
 `controllerAudience`; it is reread on every C7 request. Jail readiness uses TCP plus an
 authenticated health check. The 60-second boot window starts at successful init completion,
-not pod creation. GETs and exec/boot use separate workers, leaving reads and
+not pod creation. GETs and job cancels use a separate worker from exec/boot, leaving them and
 health/whoami/session admission responsive. Credential volumes declare mode 0400.
 The jail root filesystem is read-only; runtime files use emptyDir, with a separate 16 MiB
 console volume. Pods have a 60-second termination grace period and request
@@ -140,7 +200,16 @@ rotates the CA; its private key stays in memory. Upstream TLS uses WebPKI roots.
 
 HTTP/1.1 and TLS-in-CONNECT are inspected; unsupported protocols fail closed. Each inner Host
 must agree with CONNECT and TLS SNI, and every forwarded request loses W3C trace headers.
-There is no credential injection, HTTP/2 or WebSocket tunneling.
+The only credential the proxy adds is a [pushed login](#logins-the-guest-never-sees), and there is
+no HTTP/2. An HTTP/1.1 `GET` carrying `Upgrade: websocket` and a
+`Connection: upgrade` token keeps its `Upgrade`, `Connection` and `Sec-WebSocket-*` headers on
+the request and on the upstream's 101, under the same destination and allow-list checks; the
+model route never upgrades, and any other 101 is a 502. After a 101 the proxy splices the two
+sockets byte for byte. The accepted cost: bytes to an allow-listed origin after a 101 are
+uninspected, in every profile, with no config key to turn this off. The socket is one
+`egress.request` exchange whose outcome is `upgraded`, with the bytes each way in its body-size
+fields. Its URL query values and its request and 101 header values are recorded as `[redacted]`
+(`user_agent.original` and the content types stay as sent).
 After DNS resolution, every returned address must be global unicast before the proxy connects
 using those exact addresses. Profile `egress.allowPrivate` CIDRs are the only exceptions (empty
 by default); the origin allow-list still applies. Each entry must be `http://host[:port]` or
@@ -156,8 +225,9 @@ Successful client reads or writes reset the idle timeout, not the maximum lifeti
 Excess connections close immediately. One background worker coalesces their `refused:connections`
 `egress.refused` logs to at most one per second, with `egress.refused.count` giving the sockets
 refused since the previous log; export never blocks the accept loop. Egress exchanges finish when
-the response body ends; destination, DNS, connection and header/query noise totals are logged every
-60 seconds and at shutdown. The jail also reports named nftables drop-counter deltas. Shutdown stops
+the response body ends, or when an upgraded socket closes, idles out or reaches its maximum
+lifetime; destination, DNS, connection and header/query noise totals are logged every 60 seconds
+and at shutdown. The jail also reports named nftables drop-counter deltas. Shutdown stops
 accepting and drains the bounded workers and final counts before shutting down telemetry.
 
 ## Guest agent
@@ -167,7 +237,9 @@ per vsock connection on port 1024. Separate connections are served concurrently,
 in flight; accepting waits at that bound. Execs run one at a time, alongside listings, reads and
 pings. Exec runs as uid/gid 1000
 with HOME and default cwd `/home/jail`; deadlines kill the process group, and stdout/stderr are
-capped at 64 KiB each while excess output is drained. `/artifacts` must be owned by uid 1000.
+capped at 64 KiB each while excess output is drained. Closing the connection, half-closing its
+write side, or sending any byte after the request frame cancels a queued or running exec and
+suppresses its reply. `/artifacts` must be owned by uid 1000.
 Artifact listing hashes regular files recursively without following symlinks; reads canonicalize
 paths beneath `/artifacts` and open relative to a directory handle, so symlink replacements cannot
 escape between the check and open. Large reads may return fewer bytes than requested to keep base64 and
@@ -269,8 +341,7 @@ tokens (including retries/tool output), task correctness against the same predef
 answer rubric, end-to-end wall time, failures, and peak CPU/RSS/scratch usage from
 available resource measurements (mark unavailable values, do not infer them from
 image size). Include model, image digest, Chromium version, shape and repetitions.
-Do not reuse either session for another arm/task: close tools and let these isolated
-jails expire under their configured lifetime (there is no session DELETE API).
+Close each isolated session with `DELETE /v1/sessions/{id}` after its arm or task.
 No evaluation campaign, deployment or release is performed by this change.
 
 ## Release builds
@@ -386,14 +457,17 @@ SIGTERM kills and reaps the VM before flushing telemetry; the pod owns netns/emp
 
 The same process serves gateway DNS, HTTP and HTTPS using the CA supplied to the guest.
 The jail serves `:8080` before boot: authenticated `GET /healthz` returns 503 until the
-guest answers `ping`, then 200. It also serves `POST /exec {argv, stdin?, deadlineMs}` and
+guest answers `ping` and the jail checks its exec deadline with a no-op, then 200.
+It also serves `POST /exec {argv, stdin?, deadlineMs}` and
 `GET /jobs/{id}`. Tokens must have audience `vm-runner-jail` and exactly the subject from
 `jails.controllerSubject`; C4's `auth.subjects` grants no jail access. GET admission is
 independent of long-poll exec admission. Guest stdout, stderr and refusal reasons are capped
 at 64 KiB each on a UTF-8 boundary, setting `truncated: true` when cut. A response deadline (0–25000 ms) returns
-202 with a job ID; execution continues up to the guest's 600 s limit. Transport loss leaves
-an unknown outcome, never a false success or automatic retry. The table retains at most 64
-jobs, evicting non-running records first; when all slots are active, exec returns
+202 with a job ID. The guest runs each command for up to 1200 s, or 600 s if the guest
+image only supports the older limit. Jail shutdown ends running work. The jail sends
+each admitted exec once. Transport loss leaves an unknown outcome, never a false success or
+automatic retry. The table retains at most 64 jobs, evicting non-running records first; when all
+slots are active, exec returns
 `{outcome: not_executed, reason: quota}` without sending anything to the guest.
 
 Authenticated `GET /artifacts` lists guest files; `GET /artifacts/{path}` streams bytes with

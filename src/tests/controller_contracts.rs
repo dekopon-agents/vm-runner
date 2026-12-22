@@ -43,7 +43,7 @@ async fn empty_argv_is_400_oversize_is_413_and_deadlines_require_1000ms() {
 }
 
 #[tokio::test]
-async fn get_admission_remains_available_during_exec_boot() {
+async fn job_read_and_cancel_admission_remains_available_during_exec_boot() {
     let mut f = Fixture::new().await;
     let token = f.token(&f.claims(), "ec");
     let (controller, _mock) = controller::tests::setup(vec![]).await;
@@ -62,15 +62,19 @@ async fn get_admission_remains_available_during_exec_boot() {
         ))),
     ));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        client
-            .get("/v1/jobs/absent")
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
+        for request in [
+            client.get("/v1/jobs/absent"),
+            client.delete("/v1/jobs/absent"),
+        ] {
+            request
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+                .assert_status(StatusCode::NOT_FOUND);
+        }
     })
     .await
-    .expect("GET must not wait for exec admission");
+    .expect("a job read or cancel must not wait for exec admission");
     drop(busy);
     f.tasks.shutdown().await;
 }

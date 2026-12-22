@@ -30,6 +30,11 @@ exits, losing the browser, scratch and any running exec. That session's next exe
 The `jail` user's default Node module and browser-cache paths point at the baked
 Playwright installation; no browser download is needed at exec time.
 
+Use `browse --tab research open URL` and `browse --tab research snapshot` to work in
+a named page. Calls with another name have their own page in the same browser
+context and share logins. `browse tabs` shows each named page with its name.
+`browse open --tab URL` and `browse tab N` still set the selection for unqualified calls.
+
 `browse` (`browse --help`) keeps one headless Chromium for the life of the jail. The first
 call starts it in its own session, outside the exec's process group, with DevTools on
 127.0.0.1:9222 and a profile under `~/.browse-profile`; every call reattaches over CDP, so
@@ -113,9 +118,27 @@ through the scratch-backed overlay, so a normal `uv venv ~/venv` works without
 pip or interpreter downloads. Package installation/network access still requires
 the existing egress policy; no additional hosts are allowed by this image.
 
+The guest ships Codex CLI 0.171.0 at `/usr/local/bin/codex` from the official
+Linux musl release archives, with SHA-256 pins for amd64 and arm64. The jail
+starts with an empty `~/.codex` directory. Network access follows the existing
+egress policy.
+
+The guest ships Claude Code 2.1.330 from Anthropic's official Linux glibc npm
+archives, with SHA-256 pins for amd64 and arm64. `/usr/local/bin/claude` sets
+`DISABLE_AUTOUPDATER=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
+when launching the binary, including when the guest agent clears the exec
+environment. When the command sets no login or base URL of its own
+(`CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `ANTHROPIC_AUTH_TOKEN`,
+`ANTHROPIC_API_KEY` or `ANTHROPIC_BASE_URL`), the wrapper sets `CLAUDE_CODE_OAUTH_TOKEN` to the
+placeholder `dekopon-placeholder.api.anthropic.com`, which the egress gateway replaces outside the
+VM. The image contains no Claude login state or credentials.
+[Claude Code environment variables](https://code.claude.com/docs/en/env-vars)
+
 An offline build-time smoke runs as uid 1000 with cleared environment and no
-network. It executes Python, creates/writes a uv venv using the baked interpreter
-without pip, installs/imports a tiny local wheel via `uv --offline pip install`
+network. It checks `codex --version`, `claude --version`, both Claude environment
+switches and that `claude` gets the placeholder login only when none was set,
+runs Python, creates a writable uv venv without pip using the baked
+interpreter, installs/imports a tiny local wheel via `uv --offline pip install`
 into the discovered `.venv`, checks jq/rg and a zip/unzip roundtrip, and extracts
 text/metadata from a tiny generated PDF. Fixtures, the venv and its cache are removed.
 `verify.sh` checks these shipped executables in ext4, including Python's symlink

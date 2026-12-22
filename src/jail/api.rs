@@ -1,5 +1,12 @@
 use super::client::Guest;
-use crate::{auth::Authenticator, config::Auth, guest};
+use crate::{
+    auth::Authenticator,
+    caller::Caller,
+    config::Auth,
+    controller::proxy::{Cancellation, CancellationState},
+    egress::push::{Logins, Push},
+    guest,
+};
 use poem::{Endpoint, EndpointExt, IntoResponse, Request, http::StatusCode};
 use poem_openapi::{
     ApiResponse, Object, OpenApi, OpenApiService, Union,
@@ -12,7 +19,10 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::{sync::watch, task::JoinSet};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinSet,
+};
 use tracing::Instrument;
 
 mod artifacts;
@@ -104,6 +114,12 @@ enum Terminal {
     NotExecuted(NotExecuted),
 }
 impl Terminal {
+    fn cancelled() -> Self {
+        Self::NotExecuted(NotExecuted {
+            reason: "cancelled".into(),
+            truncated: false,
+        })
+    }
     fn capped(mut self) -> Self {
         match &mut self {
             Self::Executed(result) => {
@@ -168,11 +184,27 @@ enum JobResponse {
 enum Progress {
     Running,
     Done(Arc<Terminal>),
+    Cancelled,
     Unknown,
 }
+#[derive(Clone)]
 struct Job {
     id: uuid::Uuid,
     progress: watch::Receiver<Progress>,
+    cancel: Arc<Notify>,
+}
+impl Job {
+    async fn settled(mut self) -> Progress {
+        loop {
+            let value = self.progress.borrow_and_update().clone();
+            if !matches!(value, Progress::Running) {
+                return value;
+            }
+            if self.progress.changed().await.is_err() {
+                return Progress::Unknown;
+            }
+        }
+    }
 }
 #[derive(Default)]
 struct Jobs {
@@ -181,8 +213,10 @@ struct Jobs {
 }
 pub(super) struct State {
     guest: Arc<Guest>,
+    logins: Logins,
     ready: Arc<AtomicBool>,
     jobs: Mutex<Jobs>,
+    stopping: watch::Sender<bool>,
     transfers: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     progress_read_hook: Mutex<Option<tests::ProgressReadHook>>,
@@ -191,10 +225,11 @@ impl State {
     pub(super) fn mark_ready(&self) {
         self.ready.store(true, std::sync::atomic::Ordering::Release);
     }
-    fn submit(&self, input: ExecInput) -> poem::Result<Option<Job>> {
+    fn submit(&self, input: ExecInput, push: Option<Push>) -> poem::Result<Option<Job>> {
         let mut jobs = self.jobs.lock().map_err(|error| {
             poem::error::InternalServerError(std::io::Error::other(error.to_string()))
         })?;
+        self.require_running()?;
         while let Some(result) = jobs.workers.try_join_next() {
             result.map_err(poem::error::InternalServerError)?;
         }
@@ -213,11 +248,18 @@ impl State {
         }
         let id = uuid::Uuid::now_v7();
         let (send, progress) = watch::channel(Progress::Running);
-        jobs.entries.push_back(Job {
+        let job = Job {
             id,
-            progress: progress.clone(),
-        });
+            progress,
+            cancel: Arc::new(Notify::new()),
+        };
+        jobs.entries.push_back(job.clone());
+        if let Some(push) = push {
+            self.logins.keep(push);
+        }
+        let cancel = Arc::clone(&job.cancel);
         let guest = Arc::clone(&self.guest);
+        let stopping = self.stopping.subscribe();
         let runtime = tokio::runtime::Handle::current();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let queued = std::time::Instant::now();
@@ -236,18 +278,29 @@ impl State {
             tracing::dispatcher::with_default(&dispatch, || {
                 runtime.block_on(
                     async {
+                        let deadline_ms = guest.exec_deadline_ms();
                         let request = guest::Request::Exec {
                             argv: input.argv,
                             stdin: input.stdin,
-                            deadline_ms: 600_000,
+                            deadline_ms,
                             env: None,
                             cwd: None,
                         };
                         tracing::Span::current().record("vm_runner.exec.queue_wait_ms", queued.elapsed().as_millis().min(i64::MAX as u128) as i64);
-                        let result = match guest
-                            .call::<GuestTerminal>(&request, Duration::from_secs(610))
-                            .await
-                        {
+                        let timeout = Duration::from_millis(u64::from(deadline_ms)) + Duration::from_secs(10);
+                        let reply = tokio::select! {
+                            biased;
+                            () = super::stopped(stopping) => return,
+                            // Ahead of the cancel: a command that has already replied finished, and this is its only result.
+                            reply = guest.call::<GuestTerminal>(&request, timeout) => reply,
+                            // Dropping the exchange closes the guest connection, which kills the process group.
+                            () = cancel.notified() => {
+                                tracing::Span::current().record("vm_runner.exec.outcome", "cancelled");
+                                send.send_replace(Progress::Cancelled);
+                                return;
+                            }
+                        };
+                        let result = match reply {
                             Ok(GuestTerminal::Executed(value)) => {
                                 Progress::Done(Arc::new(value.into_response()))
                             }
@@ -274,7 +327,38 @@ impl State {
                 )
             })
         });
-        Ok(Some(Job { id, progress }))
+        Ok(Some(job))
+    }
+    fn job(&self, id: &str) -> poem::Result<Job> {
+        let id = uuid::Uuid::parse_str(id).map_err(poem::error::BadRequest)?;
+        let jobs = self.jobs.lock().map_err(|error| {
+            poem::error::InternalServerError(std::io::Error::other(error.to_string()))
+        })?;
+        jobs.entries
+            .iter()
+            .find(|job| job.id == id)
+            .cloned()
+            .ok_or_else(|| {
+                tracing::Span::current().record("vm_runner.job.state", "not_found");
+                poem::Error::from_status(StatusCode::NOT_FOUND)
+            })
+    }
+    fn require_running(&self) -> poem::Result<()> {
+        if *self.stopping.borrow() {
+            return Err(poem::Error::from_status(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        Ok(())
+    }
+    pub(super) fn stop(&self) -> super::Result<()> {
+        let mut jobs = self
+            .jobs
+            .lock()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.stopping.send_replace(true);
+        self.ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        jobs.entries.clear();
+        Ok(())
     }
     pub(super) async fn drain(&self) -> super::Result<()> {
         let mut workers = std::mem::take(
@@ -312,15 +396,19 @@ impl Api {
     #[oai(path = "/exec", method = "post")]
     async fn exec(
         &self,
+        request: &Request,
         state: poem::web::Data<&Arc<State>>,
+        caller: poem::web::Data<&Caller>,
+        #[oai(name = "x-dekopon-egress-push")] _push: Header<Option<String>>,
         Json(input): Json<ExecInput>,
     ) -> poem::Result<ExecResponse> {
         if input.argv.first().is_none_or(String::is_empty) {
             return Err(poem::Error::from_status(StatusCode::BAD_REQUEST));
         }
+        let push = Push::decode(request.headers()).map_err(poem::error::BadRequest)?;
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(input.deadline_ms.into());
-        let Some(Job { id, mut progress }) = state.submit(input)? else {
+        let Some(job) = state.submit(input, push)? else {
             return Ok(ExecResponse::Done(Json(Terminal::NotExecuted(
                 NotExecuted {
                     reason: "quota".into(),
@@ -328,22 +416,59 @@ impl Api {
                 },
             ))));
         };
-        let result = tokio::time::timeout_at(deadline, async {
-            loop {
-                let value = progress.borrow_and_update().clone();
-                if !matches!(value, Progress::Running) {
-                    return value;
-                }
-                if progress.changed().await.is_err() {
-                    return Progress::Unknown;
-                }
-            }
-        })
-        .await;
+        let id = job.id;
+        let cancel = Arc::clone(&job.cancel);
+        let result = tokio::select! {
+            result = tokio::time::timeout_at(deadline, job.settled()) => result.unwrap_or(Progress::Running),
+            () = caller.disconnected() => Progress::Running,
+        };
+        // Nobody else can learn this job's ID, so nobody else could end it.
+        if caller.hung_up() {
+            cancel.notify_one();
+        }
+        if state.require_running().is_err() {
+            return Ok(ExecResponse::Unknown(unknown(id)));
+        }
         Ok(match result {
-            Ok(Progress::Done(result)) => ExecResponse::Done(Json((*result).clone())),
-            _ => ExecResponse::Unknown(unknown(id)),
+            Progress::Done(result) => ExecResponse::Done(Json((*result).clone())),
+            Progress::Cancelled => ExecResponse::Done(Json(Terminal::cancelled())),
+            Progress::Running | Progress::Unknown => ExecResponse::Unknown(unknown(id)),
         })
+    }
+    #[oai(path = "/jobs/:id", method = "delete")]
+    async fn cancel_job(
+        &self,
+        state: poem::web::Data<&Arc<State>>,
+        id: Path<String>,
+    ) -> poem::Result<Json<Cancellation>> {
+        async {
+            let job = state.job(&id)?;
+            let running = matches!(*job.progress.borrow(), Progress::Running);
+            if running && !state.guest.ends_closed_execs() {
+                return Err(poem::Error::from_string(
+                    "the guest image is too old to end a running command",
+                    StatusCode::NOT_IMPLEMENTED,
+                ));
+            }
+            job.cancel.notify_one();
+            let progress = job.settled().await;
+            if *state.stopping.borrow() {
+                tracing::Span::current().record("vm_runner.job.state", "not_found");
+                return Err(poem::Error::from_status(StatusCode::NOT_FOUND));
+            }
+            let (state, label) = match progress {
+                Progress::Cancelled => (CancellationState::Cancelled, "cancelled"),
+                Progress::Running | Progress::Done(_) | Progress::Unknown => {
+                    (CancellationState::Finished, "completed")
+                }
+            };
+            tracing::Span::current().record("vm_runner.job.state", label);
+            Ok(Json(Cancellation { state }))
+        }
+        .instrument(tracing::info_span!(target: crate::config::Category::VmExec.target(), "vm_runner.job.cancel",
+            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
+            vm_runner.job.state = "failed"))
+        .await
     }
     #[oai(path = "/jobs/:id", method = "get")]
     async fn job(
@@ -358,17 +483,7 @@ impl Api {
             .get::<crate::job_wait::JobWait>()
             .copied();
         async {
-            let id = uuid::Uuid::parse_str(&id).map_err(poem::error::BadRequest)?;
-            let mut progress = {
-                let jobs = state.jobs.lock().map_err(|error| {
-                    poem::error::InternalServerError(std::io::Error::other(error.to_string()))
-                })?;
-                jobs.entries.iter().find(|j| j.id == id).map(|job| job.progress.clone())
-                    .ok_or_else(|| {
-                        tracing::Span::current().record("vm_runner.job.state", "not_found");
-                        poem::Error::from_status(StatusCode::NOT_FOUND)
-                    })?
-            };
+            let Job { id, mut progress, .. } = state.job(&id)?;
             #[cfg(test)]
             let hook = state.progress_read_hook.lock().unwrap().take().map(|hook| {
                 hook.waiting.send(()).unwrap();
@@ -381,7 +496,7 @@ impl Api {
                     loop {
                         match progress.borrow_and_update().clone() {
                             Progress::Running => (),
-                            Progress::Done(_) | Progress::Unknown => return,
+                            Progress::Done(_) | Progress::Cancelled | Progress::Unknown => return,
                         }
                         if progress.changed().await.is_err() { return; }
                     }
@@ -392,6 +507,10 @@ impl Api {
             if let Some((observed, resume)) = hook {
                 observed.send(()).unwrap();
                 resume.await.unwrap();
+            }
+            if *state.stopping.borrow() {
+                tracing::Span::current().record("vm_runner.job.state", "not_found");
+                return Err(poem::Error::from_status(StatusCode::NOT_FOUND));
             }
             let value = progress.borrow().clone();
             Ok(match value {
@@ -406,6 +525,10 @@ impl Api {
                 Progress::Done(result) => {
                     tracing::Span::current().record("vm_runner.job.state", "completed");
                     JobResponse::View(Json(View::Terminal((*result).clone())), applied)
+                }
+                Progress::Cancelled => {
+                    tracing::Span::current().record("vm_runner.job.state", "cancelled");
+                    JobResponse::View(Json(View::Terminal(Terminal::cancelled())), applied)
                 }
                 Progress::Unknown => {
                     tracing::Span::current().record("vm_runner.job.state", "unknown");
@@ -424,6 +547,7 @@ pub(super) async fn endpoint(
     mut auth: Auth,
     controller_subject: String,
     guest: Arc<Guest>,
+    logins: Logins,
 ) -> super::Result<(
     impl Endpoint<Output = poem::Response>,
     crate::TracedRequests,
@@ -434,8 +558,10 @@ pub(super) async fn endpoint(
     let auth = Authenticator::new(auth).await?;
     let state = Arc::new(State {
         guest,
+        logins,
         ready: Arc::new(AtomicBool::new(false)),
         jobs: Mutex::new(Jobs::default()),
+        stopping: watch::channel(false).0,
         transfers: Arc::new(tokio::sync::Semaphore::new(4)),
         #[cfg(test)]
         progress_read_hook: Mutex::new(None),

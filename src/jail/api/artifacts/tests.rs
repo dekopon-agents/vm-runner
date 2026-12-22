@@ -57,6 +57,7 @@ impl Fixture {
             auth.config.auth,
             claims["sub"].as_str().unwrap().into(),
             Arc::new(Guest::new(path)),
+            crate::egress::push::Logins::new(Vec::new()),
         )
         .await
         .unwrap();

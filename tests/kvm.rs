@@ -208,6 +208,7 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         assert!(dropped().await > before, "negative packets must reach tap0's actual nft drop rule");
         assert!(tokio::fs::read_to_string("/run/vm-runner/console/serial.log").await.unwrap().contains("Run /sbin/vm-init as init process"));
         if pr_guest {
+        ended_commands_leave_the_vm_and_its_files(&api, &token).await;
         exec(&api, &token, "browse open 'data:text/html,<title>CDP proof</title><body style=\"background:#174b72;color:white\"><p>CDP proof without heading</p></body>'").await;
         assert_eq!(exec(&api, &token, "browse eval \"document.querySelector('h1') === null\"").await["stdout"], "true\n", "proof tab must have no heading");
         // A failed encoder must leave the artifact namespace untouched.
@@ -515,6 +516,42 @@ async fn exec_job(
     })
     .await
     .expect("job did not finish within 120 s of its 202")
+}
+async fn ended_commands_leave_the_vm_and_its_files(api: &reqwest::Client, token: &str) {
+    let long = "echo kept > kept; sleep 600 & echo $$ $! > pids; wait";
+    let check = "for _ in $(seq 50); do alive=; for pid in $(cat pids); do if kill -0 $pid 2>/dev/null; then alive=$pid; fi; done; if [ -z \"$alive\" ]; then break; fi; sleep 0.1; done; cat kept; echo alive=$alive; rm kept pids";
+    let response = submit(api, token, long, 1000).await;
+    assert_eq!(response.status(), 202);
+    let pending: Value = response.json().await.unwrap();
+    let job = format!(
+        "http://127.0.0.1:8080/jobs/{}",
+        pending["jobId"].as_str().unwrap()
+    );
+    let response = api.delete(&job).bearer_auth(token).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"state":"cancelled"})
+    );
+    let next = tokio::time::timeout(Duration::from_secs(10), exec(api, token, check)).await;
+    assert_eq!(
+        next.expect("cancel must free the VM")["stdout"],
+        "kept\nalive=\n"
+    );
+
+    let dropped = api
+        .post("http://127.0.0.1:8080/exec")
+        .bearer_auth(token)
+        .json(&json!({"argv":["/bin/sh","-c",long],"deadlineMs":25000}))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+    assert!(dropped.unwrap_err().is_timeout());
+    let next = tokio::time::timeout(Duration::from_secs(10), exec(api, token, check)).await;
+    assert_eq!(
+        next.expect("a hang-up must free the VM")["stdout"],
+        "kept\nalive=\n"
+    );
 }
 async fn stderr_probe_on_failure(api: &reqwest::Client, token: &str, url: &str) {
     let script = format!(

@@ -294,6 +294,15 @@ async fn launch(
     .await
 }
 
+fn log_jail_ready(guest: &client::Guest, pid: Option<u32>) {
+    let depth = telemetry::detail!(crate::config::Category::VmLifecycle);
+    tracing::info!(name: "vm_runner.boot.ready", target: crate::config::Category::VmLifecycle.target(), {
+        telemetry.detail = depth,
+        process.pid = pid.map(i64::from),
+        vm_runner.guest.exec_deadline_ms = i64::from(guest.exec_deadline_ms()),
+    }, "jail ready");
+}
+
 pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Err(Error::LinuxOnly.into());
@@ -341,6 +350,8 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     // One joined lifecycle worker owns the VMM and synchronous span exports through shutdown.
     let lifecycle = async move {
+        let logins = crate::egress::push::Logins::new(selected.egress.allow.clone());
+        let login_reader = logins.reader();
         let (image, work, guest, endpoint, requests, state, acceptor) =
             phase("initialize", async {
                 let image = image::directory(Path::new("/images"), &selected.image)?;
@@ -351,10 +362,12 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                 tokio::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o2770)).await?;
                 let guest = Arc::new(client::Guest::new(work.join("guest.sock")));
                 let (endpoint, requests, state) =
-                    api::endpoint(config.auth, controller_subject, Arc::clone(&guest)).await?;
-                let acceptor = poem::listener::TcpListener::bind("0.0.0.0:8080")
-                    .into_acceptor()
-                    .await?;
+                    api::endpoint(config.auth, controller_subject, Arc::clone(&guest), logins)
+                        .await?;
+                let acceptor =
+                    crate::caller::DropsHungUp(poem::listener::TcpListener::bind("0.0.0.0:8080"))
+                        .into_acceptor()
+                        .await?;
                 Ok((image, work, guest, endpoint, requests, state, acceptor))
             })
             .await?;
@@ -390,7 +403,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
             );
             let gateway = phase(
                 "gateway",
-                crate::egress::Gateway::bind(selected.egress, ca, omit, models),
+                crate::egress::Gateway::bind(selected.egress, ca, omit, models, login_reader),
             )
             .await?;
             let handle = tokio::runtime::Handle::current();
@@ -430,11 +443,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                 return Ok(());
             }
             state.mark_ready();
-            let depth = telemetry::detail!(crate::config::Category::VmLifecycle);
-            tracing::info!(name: "vm_runner.boot.ready", target: crate::config::Category::VmLifecycle.target(), {
-                telemetry.detail = depth,
-                process.pid = pid.map(i64::from),
-            }, "jail ready");
+            log_jail_ready(&guest, pid);
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
@@ -448,6 +457,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
             }
         }
         .await;
+        let stopped_jobs = state.stop();
         let stopped_vm = match vm.as_mut() {
             Some(child) => stop_vm(child).await,
             None => Ok(()),
@@ -465,7 +475,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
         if let Some(firewall) = firewall.as_mut() {
             firewall.sample(firewall::Interval::End).await;
         }
-        result.and(stopped_vm).and(drained)
+        result.and(stopped_jobs).and(stopped_vm).and(drained)
     };
     let result = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || runtime.block_on(lifecycle))

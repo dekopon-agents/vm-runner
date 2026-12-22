@@ -24,17 +24,17 @@ impl Fixture {
             auth.config.auth.clone(),
             CONTROLLER.into(),
             Arc::new(Guest::new("/absent.sock".into())),
+            Logins::new(Vec::new()),
         )
         .await
         .unwrap();
         let id = uuid::Uuid::now_v7();
         let (sender, progress) = watch::channel(Progress::Running);
-        state
-            .jobs
-            .lock()
-            .unwrap()
-            .entries
-            .push_back(Job { id, progress });
+        state.jobs.lock().unwrap().entries.push_back(Job {
+            id,
+            progress,
+            cancel: Arc::new(Notify::new()),
+        });
         Self {
             client: Arc::new(
                 TestClient::new(endpoint.boxed())
@@ -284,10 +284,19 @@ async fn a_controller_and_jail_prefer_wait_read_returns_the_fake_guests_terminal
     let token = auth.token(&claims, "ec");
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::UnixListener::bind(dir.path().join("guest.sock")).unwrap();
+    let guest = Arc::new(Guest::new(dir.path().join("guest.sock")));
+    ready_guest(
+        &guest,
+        &listener,
+        json!({"outcome":"executed","exitCode":0}),
+    )
+    .await
+    .unwrap();
     let (endpoint, requests, state) = endpoint(
         auth.config.auth.clone(),
         controller_subject.into(),
-        Arc::new(Guest::new(dir.path().join("guest.sock"))),
+        guest,
+        Logins::new(Vec::new()),
     )
     .await
     .unwrap();
@@ -318,7 +327,7 @@ async fn a_controller_and_jail_prefer_wait_read_returns_the_fake_guests_terminal
     let peer = tokio::spawn(async move {
         let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
         assert_eq!(frame["argv"], json!(["echo", "ok"]));
-        assert_eq!(frame["deadlineMs"], 600000);
+        assert_eq!(frame["deadlineMs"], 1_200_000);
         tokio::time::sleep(Duration::from_secs(2)).await;
         guest::write_frame(&mut stream, &json!({"outcome":"executed","exitCode":7,"stdout":"smoke result","stderr":"","truncated":false})).await.unwrap();
     });
@@ -385,7 +394,7 @@ async fn the_first_wait_preference_is_used_across_prefer_header_lines() {
 }
 
 #[tokio::test]
-async fn completion_between_progress_reads_returns_the_result_and_keeps_the_controller_handle() {
+async fn completion_between_progress_reads_returns_the_result_and_releases_the_controller_handle() {
     let mut auth = crate::tests::Fixture::new().await;
     let controller_subject = "system:serviceaccount:runner:controller";
     let mut claims = auth.claims();
@@ -398,6 +407,7 @@ async fn completion_between_progress_reads_returns_the_result_and_keeps_the_cont
         auth.config.auth.clone(),
         controller_subject.into(),
         Arc::new(Guest::new(dir.path().join("guest.sock"))),
+        Logins::new(Vec::new()),
     )
     .await
     .unwrap();
@@ -464,9 +474,11 @@ async fn completion_between_progress_reads_returns_the_result_and_keeps_the_cont
     response.assert_status_is_ok();
     let result: serde_json::Value = response.0.into_body().into_json().await.unwrap();
     tokio::time::resume();
-    let retained = client.get(&path).send().await;
-    assert_eq!((&result, retained.0.status()), (&terminal, StatusCode::OK));
-    retained.assert_json(terminal).await;
+    let released = client.get(&path).send().await;
+    assert_eq!(
+        (&result, released.0.status()),
+        (&terminal, StatusCode::NOT_FOUND)
+    );
     requests.drain().await.unwrap();
     f.tasks.shutdown().await;
     auth.tasks.shutdown().await;

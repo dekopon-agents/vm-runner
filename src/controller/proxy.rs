@@ -1,5 +1,6 @@
 use super::*;
-use crate::job_wait::JobWait;
+use crate::{caller::Caller, egress::push, job_wait::JobWait};
+use poem::http::HeaderValue;
 use poem_openapi::{
     OpenApi, Union,
     param::{Header, Path},
@@ -85,10 +86,6 @@ enum ResponseError {
 }
 impl From<Error> for ResponseError {
     fn from(error: Error) -> Self {
-        tracing::warn!(name: "vm_runner.request.failed", target: crate::config::Category::VmExec.target(), {
-            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
-            cause = %error,
-        }, "controller operation failed");
         let body = PlainText(error.to_string());
         match error {
             Error::NotFound => Self::NotFound(body),
@@ -214,6 +211,24 @@ enum JobResponse {
     #[oai(status = 401)]
     Unauthorized(Json<crate::Refusal>),
 }
+#[derive(Object, Deserialize)]
+pub(crate) struct Cancellation {
+    pub(crate) state: CancellationState,
+}
+#[derive(poem_openapi::Enum, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[oai(rename_all = "snake_case")]
+pub(crate) enum CancellationState {
+    Cancelled,
+    Finished,
+}
+#[derive(ApiResponse)]
+enum CancelResponse {
+    #[oai(status = 200)]
+    Ok(Json<Cancellation>),
+    #[oai(status = 401)]
+    Unauthorized(Json<crate::Refusal>),
+}
 fn bad_job_request(_: poem::Error) -> JobResponse {
     JobResponse::Invalid(PlainText("invalid Prefer wait".into()))
 }
@@ -251,6 +266,13 @@ fn checked(response: reqwest::Response, status: u16) -> Result<reqwest::Response
     }
     Ok(response)
 }
+fn job_url(mut jail: url::Url, id: &str) -> Result<url::Url, Error> {
+    jail.path_segments_mut()
+        .map_err(|()| Error::Protocol)?
+        .pop_if_empty()
+        .extend(["jobs", id]);
+    Ok(jail)
+}
 impl Controller {
     async fn request(
         &self,
@@ -284,15 +306,25 @@ impl Controller {
         &self,
         method: reqwest::Method,
         url: url::Url,
-        exec: Option<&Exec>,
+        exec: Option<(&Exec, Option<&HeaderValue>)>,
     ) -> Result<reqwest::Response, Error> {
         let mut request = self.request(method, url).await?;
-        if let Some(exec) = exec {
+        if let Some((exec, push)) = exec {
             request = request.json(exec);
+            if let Some(push) = push {
+                request = request.header(push::HEADER, push);
+            }
         }
         Ok(request.send().await?)
     }
-    async fn exec(&self, subject: &str, id: &str, exec: &Exec) -> Result<ExecResponse, Error> {
+    async fn submit(
+        &self,
+        subject: &str,
+        id: &str,
+        exec: &Exec,
+        push: Option<&HeaderValue>,
+        caller: &Caller,
+    ) -> Result<ExecResponse, Error> {
         let (key, session) = self.session(subject, id)?;
         if let Some(stored) = self
             .sessions
@@ -302,7 +334,7 @@ impl Controller {
         {
             stored.active = now();
         }
-        // Exec admission serializes this check and dispatch; GETs can only remove entries.
+        // Exec admission serializes this check and dispatch; job reads and cancels can only remove entries.
         let full = {
             let jobs = self.jobs.lock().expect("job registry poisoned");
             jobs.len() >= 1024 || jobs.values().filter(|job| job.session == id).count() >= 64
@@ -349,13 +381,26 @@ impl Controller {
         }
         let (key, session) = self.session(subject, id)?;
         let address = self.target(&key, &session).await?;
-        let response = self
-            .send(reqwest::Method::POST, address.join("exec")?, Some(exec))
-            .await?;
+        let abandoned = || {
+            tracing::Span::current().record("vm_runner.exec.outcome", "cancelled");
+            Ok(ExecResponse::Complete(Json(refused("cancelled"))))
+        };
+        let response = tokio::select! {
+            biased;
+            // Ahead of the hang-up: a 202 that has arrived names a job that only a DELETE can end.
+            response = self.send(reqwest::Method::POST, address.join("exec")?, Some((exec, push))) => response?,
+            // Closing the connection makes the jail end a command whose job ID it has not returned.
+            () = caller.disconnected() => return abandoned(),
+        };
         if response.status().as_u16() == 202 {
             let pending: Pending = json(response).await?;
             if pending.job_id.is_empty() || pending.job_id.len() > 128 {
                 return Err(Error::Protocol);
+            }
+            if caller.hung_up() {
+                let url = job_url(address, &pending.job_id)?;
+                checked(self.send(reqwest::Method::DELETE, url, None).await?, 200)?;
+                return abandoned();
             }
             let job_id = uuid::Uuid::now_v7().to_string();
             let sessions = self.sessions.lock().expect("session registry poisoned");
@@ -377,17 +422,13 @@ impl Controller {
             })))
         } else {
             let mut result = json(checked(response, 200)?).await?;
+            self.session(subject, id)?;
             cap(&mut result);
             record_exec_result(&result);
             Ok(ExecResponse::Complete(Json(result)))
         }
     }
-    async fn job(
-        &self,
-        subject: &str,
-        id: &str,
-        wait: Option<JobWait>,
-    ) -> Result<JobResponse, Error> {
+    async fn owned_job(&self, subject: &str, id: &str) -> Result<(Job, url::Url), Error> {
         let job = self
             .jobs
             .lock()
@@ -395,15 +436,53 @@ impl Controller {
             .get(id)
             .cloned()
             .ok_or(Error::NotFound)?;
-        let (_, session) = self.session(subject, &job.session)?;
+        let (key, session) = self.session(subject, &job.session)?;
         let pod = self
             .pods
-            .get(session.pod.as_ref().ok_or(Error::NotFound)?)
+            .get_opt(session.pod.as_ref().ok_or(Error::NotFound)?)
             .await?;
-        let mut url = self.address(&pod)?.ok_or(Error::Boot("jail not ready"))?;
-        url.path_segments_mut()
-            .map_err(|()| Error::Protocol)?
-            .extend(["jobs", &job.jail_id]);
+        let pod = match pod {
+            Some(pod) if !terminal_pod(&pod) => pod,
+            terminal => {
+                let mut sessions = self.sessions.lock().expect("session registry poisoned");
+                if let Some(stored) = sessions.get_mut(&key).filter(|s| !s.is_retiring()) {
+                    stored.retiring = Some(EndReason::Terminal);
+                    stored.pod_end = terminal.as_ref().map(PodEnd::from_pod).unwrap_or_default();
+                    stored.pod_read = true;
+                }
+                self.drop_retired_jobs(&sessions);
+                return Err(Error::NotFound);
+            }
+        };
+        let address = self.address(&pod)?.ok_or(Error::Boot("jail not ready"))?;
+        let url = job_url(address, &job.jail_id)?;
+        Ok((job, url))
+    }
+    async fn cancel(&self, subject: &str, id: &str) -> Result<CancelResponse, Error> {
+        let (_, url) = self.owned_job(subject, id).await?;
+        let response = self.send(reqwest::Method::DELETE, url, None).await?;
+        if response.status().as_u16() == 404 {
+            self.jobs.lock().expect("job registry poisoned").remove(id);
+            return Err(Error::NotFound);
+        }
+        let cancellation: Cancellation = json(checked(response, 200)?).await?;
+        let state = match cancellation.state {
+            CancellationState::Cancelled => {
+                self.jobs.lock().expect("job registry poisoned").remove(id);
+                "cancelled"
+            }
+            CancellationState::Finished => "completed",
+        };
+        tracing::Span::current().record("vm_runner.job.state", state);
+        Ok(CancelResponse::Ok(Json(cancellation)))
+    }
+    async fn job(
+        &self,
+        subject: &str,
+        id: &str,
+        wait: Option<JobWait>,
+    ) -> Result<JobResponse, Error> {
+        let (job, url) = self.owned_job(subject, id).await?;
         let mut request = self.request(reqwest::Method::GET, url).await?;
         let mut expected_preference = None;
         if let Some(wait) = wait {
@@ -437,6 +516,7 @@ impl Controller {
         }
         if response.status().as_u16() == 202 {
             let _: Pending = json(response).await?;
+            self.session(subject, &job.session)?;
             tracing::Span::current().record("vm_runner.job.state", "unknown");
             self.jobs.lock().expect("job registry poisoned").remove(id);
             return Ok(JobResponse::Ok(
@@ -445,8 +525,10 @@ impl Controller {
             ));
         }
         let mut status = json(checked(response, 200)?).await?;
+        self.session(subject, &job.session)?;
         match &mut status {
             JobStatus::Complete(result) => {
+                self.jobs.lock().expect("job registry poisoned").remove(id);
                 cap(result);
                 tracing::Span::current().record("vm_runner.job.state", "completed");
             }
@@ -471,7 +553,9 @@ impl Api {
         &self,
         request: &poem::Request,
         state: poem::web::Data<&Arc<crate::State>>,
+        caller: poem::web::Data<&Caller>,
         id: Path<String>,
+        #[oai(name = "x-dekopon-egress-push")] _push: Header<Option<String>>,
         body: Json<Exec>,
     ) -> Result<ExecResponse, ResponseError> {
         let subject = match state.authenticate(request).await {
@@ -481,20 +565,26 @@ impl Api {
         if body.argv.first().is_none_or(String::is_empty) {
             return Ok(ExecResponse::Invalid(Json(refused("invalid exec request"))));
         }
+        if let Err(error) = push::Push::decode(request.headers()) {
+            return Ok(ExecResponse::Invalid(Json(refused(&error.to_string()))));
+        }
+        let push = request.headers().get(push::HEADER);
         let span = tracing::info_span!(
             target: crate::config::Category::VmExec.target(), "vm_runner.exec",
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
             vm_runner.session_id = crate::egress::cut(&id.0),
             vm_runner.exec.boot_wait_ms = tracing::field::Empty,
             vm_runner.exec.outcome = tracing::field::Empty,
-            vm_runner.exec.truncated = tracing::field::Empty
+            vm_runner.exec.truncated = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         let result = controller(&state)?
-            .exec(&subject, &id, &body)
+            .submit(&subject, &id, &body, push, &caller)
             .instrument(span.clone())
             .await;
-        if result.is_err() {
+        if let Err(e) = &result {
             span.record("vm_runner.exec.outcome", "failed");
+            span.record("error", tracing::field::display(e));
         }
         Ok(result?)
     }
@@ -521,6 +611,36 @@ impl Api {
             .await;
         if let Err(Error::NotFound) = &result {
             span.record("vm_runner.job.state", "not_found");
+        }
+        Ok(result?)
+    }
+    #[oai(path = "/v1/jobs/:jobId", method = "delete")]
+    async fn cancel_job(
+        &self,
+        request: &poem::Request,
+        state: poem::web::Data<&Arc<crate::State>>,
+        #[oai(name = "jobId")] job_id: Path<String>,
+    ) -> Result<CancelResponse, ResponseError> {
+        let subject = match state.authenticate(request).await {
+            Ok(s) => s,
+            Err(r) => return Ok(CancelResponse::Unauthorized(Json(r))),
+        };
+        let span = tracing::info_span!(target: crate::config::Category::VmExec.target(), "vm_runner.job.cancel",
+            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
+            vm_runner.job.state = "failed",
+            error = tracing::field::Empty);
+        let result = controller(&state)?
+            .cancel(&subject, &job_id)
+            .instrument(span.clone())
+            .await;
+        match &result {
+            Ok(_) => {}
+            Err(Error::NotFound) => {
+                span.record("vm_runner.job.state", "not_found");
+            }
+            Err(error) => {
+                span.record("error", tracing::field::display(error));
+            }
         }
         Ok(result?)
     }

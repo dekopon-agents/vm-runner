@@ -109,8 +109,8 @@ keeps the session, its files and its detached browser; the next exec then runs. 
 reader already waiting on the job gets `not_executed` with reason `cancelled`. A job that had
 already ended, or whose reply arrives with the cancel, returns 200 `{"state":"finished"}` and keeps
 its result, which may be `unknown`, for `GET`. Ending a running
-command needs a guest agent with the 1,200-second exec deadline (the published `guest-v0.9.0` is
-older) and a jail image with this route; otherwise the cancel is a 502 and the command runs on.
+command needs `guest-v0.10.0` or later, whose agent has the 1,200-second exec deadline, and a jail
+image with this route; otherwise the cancel is a 502 and the command runs on.
 A caller that disconnects or half-closes before `exec` answers also ends its command, or keeps it
 from being dispatched after a boot. Disconnecting from a job read cancels nothing. If the connection
 breaks while the 202 is on its way or later, the job can run to its deadline or the session's end.

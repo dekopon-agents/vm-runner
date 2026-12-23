@@ -107,9 +107,11 @@ impl Api {
                 "jails are not configured",
             )));
         };
-        tracing::info_span!(target: crate::config::Category::VmLifecycle.target(), "vm_runner.session.create",
-            telemetry.detail = telemetry::detail!(crate::config::Category::VmLifecycle))
-        .in_scope(|| controller.create(&subject, body.0))
+        controller
+            .admit(&subject, body.0)
+            .instrument(tracing::info_span!(target: crate::config::Category::VmLifecycle.target(), "vm_runner.session.create",
+                telemetry.detail = telemetry::detail!(crate::config::Category::VmLifecycle)))
+            .await
     }
     #[oai(path = "/v1/sessions", method = "get")]
     async fn list_sessions(
@@ -311,7 +313,7 @@ impl Requests {
                         let mut worker = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             tracing::dispatcher::with_default(&dispatch, || {
-                                runtime.block_on(controller.reap(controller::now()))
+                                runtime.block_on(controller.sweep())
                             })
                         });
                         loop {
@@ -332,6 +334,9 @@ impl Requests {
             controller.flights.drain().await?;
         }
         let _reaped = self.reaper_drain.acquire().await?;
+        if let Some(controller) = &self.controller {
+            controller.record_activity().await;
+        }
         if let Ok(mut rollups) = self.rollups.lock() {
             let batch = rollups.flush();
             drop(rollups);

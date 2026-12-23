@@ -141,6 +141,9 @@ fn a_vm_fits_at_the_bound_and_is_refused_one_mebibyte_or_one_vm_over_it() {
     let over = refusal(&machine, 1152, &[vm(OTHER, "a", 1153, 0)]).unwrap();
     assert!(over.sessions_in_use.is_none() && over.max_sessions.is_none());
     assert!(refusal(&machine, u64::MAX, &[vm(OTHER, "a", u64::MAX, 0)]).is_some());
+    let largest = budget(u64::MAX, 3);
+    assert!(refusal(&largest, u64::MAX, &[]).is_none());
+    assert!(refusal(&largest, 1, &[vm(OTHER, "a", u64::MAX, 0)]).is_some());
 
     let person = budget(23040, 2);
     let one = vm(SUBJECT_VALUE, "a", 1152, 0);
@@ -204,6 +207,26 @@ fn a_refusal_only_suggests_closing_vms_that_would_make_room() {
     assert!(
         single.contains(" Close big, or expect room in about 25 min"),
         "{single}"
+    );
+    let mut working = vm(SUBJECT_VALUE, "working", 1152, 0);
+    working.unfinished.insert("job".into());
+    let spared = message(
+        &machine,
+        1152,
+        &[small("one", 600), small("two", 300), working.clone()],
+    );
+    assert!(
+        spared.contains("working, running a command. Close one and two, or expect"),
+        "{spared}"
+    );
+    let mut theirs_too = theirs(1152);
+    theirs_too.in_flight = 1;
+    let costly = message(&machine, 1152, &[working, theirs_too]);
+    assert!(
+        costly.ends_with(
+            "Close working, which ends a running command, or expect room in 30 min at the earliest."
+        ),
+        "{costly}"
     );
     let pair = message(
         &machine,
@@ -330,6 +353,152 @@ async fn a_failed_delete_at_start_leaves_the_older_pod_counted_and_the_reaper_de
     assert_eq!(controller.sessions.lock().unwrap().len(), 1);
     tokio::join!(controller.reap(now()), gone(&mut mock, "GET", POD_PATH));
     assert!(controller.sessions.lock().unwrap().is_empty());
+}
+
+fn pods_listed(items: &[&Value]) -> Value {
+    json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":items})
+}
+const PODS_PATH: &str = "/api/v1/namespaces/jails/pods";
+async fn listing<T>(start: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), start)
+        .await
+        .expect("a start must list the pods first")
+}
+
+#[tokio::test]
+async fn a_pod_create_that_lands_after_a_restart_counts_before_the_next_start_and_is_closed() {
+    let mut known = pod();
+    let fresh = json!(now().to_string());
+    known["metadata"]["annotations"][CREATED] = fresh.clone();
+    known["metadata"]["annotations"][ACTIVE] = fresh;
+    let mut late = known.clone();
+    late["metadata"]["name"] = json!("vm-runner-late");
+    late["metadata"]["labels"][SESSION] = json!("019591f2-439b-7000-8000-000000000002");
+    late["metadata"]["annotations"][NAME] = json!("late");
+    let late_path = format!("{PODS_PATH}/vm-runner-late");
+    let (controller, mut mock) = setup(vec![known.clone()]).await;
+    let controller = Controller {
+        settled_at: tokio::time::Instant::now() + CREATE_HOLD,
+        ..controller
+    };
+    let start = || controller.admit(OTHER, create("travel", None));
+
+    let (refused, ()) = listing(async {
+        tokio::join!(
+            start(),
+            reply(&mut mock, "GET", PODS_PATH, pods_listed(&[&known, &late]))
+        )
+    })
+    .await;
+    let Created::Refused(Json(refused)) = refused.unwrap() else {
+        panic!("the late pod must count")
+    };
+    assert!(refused.message.unwrap().contains("2304 are in use"));
+    // A pod already counted is not counted again, and the live one is left alone.
+    tokio::join!(controller.sweep(), async {
+        reply(&mut mock, "GET", PODS_PATH, pods_listed(&[&known, &late])).await;
+        reply(&mut mock, "GET", &late_path, late.clone()).await;
+        reply(&mut mock, "DELETE", &late_path, late.clone()).await;
+        reply(&mut mock, "PATCH", POD_PATH, known.clone()).await;
+    });
+    assert_eq!(controller.budget_use(OTHER).memory_in_use(), 2304);
+    tokio::join!(controller.sweep(), async {
+        reply(&mut mock, "GET", PODS_PATH, pods_listed(&[&known])).await;
+        gone(&mut mock, "GET", &late_path).await;
+    });
+    assert_eq!(controller.budget_use(OTHER).memory_in_use(), 1152);
+    let (started, ()) = tokio::join!(
+        start(),
+        reply(&mut mock, "GET", PODS_PATH, pods_listed(&[&known]))
+    );
+    assert!(matches!(started.unwrap(), Created::New(..)));
+}
+
+#[tokio::test]
+async fn a_runner_that_just_started_refuses_a_start_it_cannot_count_and_later_starts_need_no_list()
+{
+    let (controller, mut mock) = setup(vec![]).await;
+    let mut controller = Controller {
+        settled_at: tokio::time::Instant::now() + CREATE_HOLD,
+        ..controller
+    };
+    let (refused, ()) = listing(async {
+        tokio::join!(
+            controller.admit(OTHER, create("travel", None)),
+            fail(&mut mock, "GET", PODS_PATH)
+        )
+    })
+    .await;
+    assert!(matches!(refused.unwrap(), Created::Unavailable(_)));
+    assert!(controller.sessions.lock().unwrap().is_empty());
+    controller.settled_at = tokio::time::Instant::now();
+    let started = controller.admit(OTHER, create("travel", None)).await;
+    assert!(matches!(started.unwrap(), Created::New(..)));
+    assert!(mock.poll_request().is_pending());
+}
+
+#[tokio::test]
+async fn a_slow_write_of_an_older_time_neither_rolls_back_a_later_use_nor_lands_after_it() {
+    let (controller, mut mock) = setup(vec![pod()]).await;
+    let (key, session) = controller
+        .session(SUBJECT_VALUE, "019591f2-439b-7000-8000-000000000001")
+        .unwrap();
+    let written = |request: hyper::Request<kube::client::Body>| async {
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        let patch: Value = serde_json::from_slice(&body).unwrap();
+        let time = patch["metadata"]["annotations"][ACTIVE].as_str().unwrap();
+        time.parse::<u64>().unwrap()
+    };
+    let answer = || hyper::Response::new(kube::client::Body::from(pod().to_string().into_bytes()));
+    let first = controller.target(&key, &session);
+    let second = async {
+        let (request, send) = mock.next_request().await.unwrap();
+        let older = written(request).await;
+        let later = older - 5;
+        controller
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .active = later;
+        controller.record_activity().await;
+        assert!(mock.poll_request().is_pending(), "one write at a time");
+        send.send_response(answer());
+        later
+    };
+    let (_, later) = tokio::join!(first, second);
+    let active = || controller.sessions.lock().unwrap()[&key].active;
+    assert_eq!(
+        active(),
+        later,
+        "the answer to a write must not move the time"
+    );
+    controller
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&key)
+        .unwrap()
+        .active = now();
+    *session.line.recorded.lock().await -= 5;
+    let latest = active();
+    tokio::join!(controller.record_activity(), async {
+        let (request, send) = mock.next_request().await.unwrap();
+        assert_eq!(written(request).await, latest);
+        send.send_response(answer());
+    });
+}
+
+#[tokio::test]
+async fn an_adopted_vm_ends_by_the_deadline_its_pod_was_created_with() {
+    for (deadline, ends) in [(600, 600), (7200, 1800)] {
+        let mut older = pod();
+        older["spec"]["activeDeadlineSeconds"] = json!(deadline);
+        let (controller, _mock) = setup(vec![older]).await;
+        let sessions = controller.sessions.lock().unwrap();
+        assert_eq!(sessions["jail-rebuilt"].times_out_at(), 100 + ends);
+    }
 }
 
 #[tokio::test]

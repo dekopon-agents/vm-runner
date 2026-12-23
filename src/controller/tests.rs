@@ -61,7 +61,13 @@ pub(crate) async fn setup(items: Vec<Value>) -> (Controller, Mock) {
             json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":items})
         )
     );
-    (controller.unwrap(), mock)
+    (settled(controller.unwrap()), mock)
+}
+pub(crate) fn settled(controller: Controller) -> Controller {
+    Controller {
+        settled_at: tokio::time::Instant::now(),
+        ..controller
+    }
 }
 fn create(profile: &str, name: Option<&str>) -> Create {
     Create {

@@ -54,8 +54,12 @@ label (first 16 hex characters), the subject allowlist, configured profile and j
 Duplicate subject/name pods keep the oldest `creationTimestamp`, and the rest are deleted. Any other
 pod with the `vm-runner/session` label that fails a check, such as one an earlier version left, is
 closed at start and counts against the budget until it is gone; its `vm_runner.session.ended` log
-says which check failed. A pod without that label is left alone. Pods are listed once, at start, so
-stop the old runner before starting the new one (`strategy: Recreate`).
+says which check failed. A pod without that label is left alone. Pods are listed again every ten
+seconds, and before each new session in a runner's first 90 seconds. One that this runner neither
+found at start nor created, such as a create the previous runner sent just before it stopped, counts
+from then and is closed. Its creator never made its config Secret, so it cannot start a VM. While
+that list cannot be read, `POST /v1/sessions` returns 503 instead of guessing. Stop the old runner
+before starting the new one (`strategy: Recreate`): two at once close each other's VMs.
 Authenticated `POST /v1/sessions {"profile":"travel","name":"default"}` reserves a lazy
 session (201), or returns the same subject/name session (200); both name its `sessionId` in an
 `x-dekopon-vm-session` response header too. Names are lowercase
@@ -64,11 +68,16 @@ alphanumeric with internal/trailing hyphens, at most 63 characters; omitted name
 A new session must fit the [budget](#budget). Every ten seconds the
 reaper deletes pods and reservations exceeding the profile's idle or maximum lifetime.
 Both lifetimes must be at least 60 seconds. Idle time counts from the end of the last command: a
-session with an `exec` request in flight is not idle. A command that became a job counts from its
-202, then again from the read or cancel that reports its end, so a job nobody reads can outlast the
-idle time and be ended with its session. Create-or-get, artifact listings and downloads count as use too.
-After a restart, idle time counts from the last dispatch recorded on the pod. Each pod also carries
-`activeDeadlineSeconds`, the profile's `maxSeconds`, so Kubernetes ends it if no runner does.
+session with an `exec` request in flight, or a job that has not ended, is not idle. Every ten seconds
+the runner asks the jail whether a session's oldest unfinished job still runs, so a job that nobody
+reads neither loses its session nor holds it once over. A jail that cannot be asked leaves the
+session idle since its last answer. Create-or-get, a read of an ended job, artifact listings and
+downloads count as use too. The time of last use is written to the pod at each dispatch, every ten
+seconds while it moves, and at shutdown, so a restart keeps it, at most ten seconds and that write
+behind after a crash. A restart forgets job IDs: a command it interrupts runs on, but counts as use
+only up to the restart. Each pod also carries `activeDeadlineSeconds`, the profile's `maxSeconds`, so
+Kubernetes ends it if no runner does. An adopted pod keeps the deadline it was created with if that
+is the shorter.
 Terminating pods still count against the budget until
 Kubernetes confirms they are gone, but never satisfy create-or-get. Kubernetes cleanup
 errors are logged and retried without blocking API admission; connect/read timeouts are
@@ -105,7 +114,9 @@ conflict. `budget` replaces `quotas`, and a file that still has `quotas` is refu
 A session that does not fit is refused at once, never queued: 400 with `outcome: not_executed`,
 `reason: quota` and a `message`. `sessionsInUse` and `maxSessions` come with it when the caller's own
 limit is reached. The message gives the limit and its use, the caller's own VMs, which of them to
-close if that would make room, and when room is expected otherwise. Other callers appear only in totals.
+close if that would make room, idle ones first, and when room is expected otherwise. Closing a VM
+that runs a command ends the command, and the message says so. Room that waits for a running command
+is given as "at the earliest". Other callers appear only in totals.
 
 ```json
 {"outcome":"not_executed","reason":"quota","message":"This machine's VMs may use 2304 MiB and 2304 are in use; this one needs 1152. Yours: buyer, idle 12 min. Close buyer, or expect room in about 18 min if idle VMs stay idle."}
@@ -167,7 +178,7 @@ image with this route; otherwise the cancel is a 502 and the command runs on.
 A caller that disconnects or half-closes before `exec` answers also ends its command, or keeps it
 from being dispatched after a start, which itself goes on. Disconnecting from a job read cancels nothing. If the connection
 breaks while the 202 is on its way or later, the job can run to its deadline or the session's end.
-Retirement drops all jobs for the session. Reading a job that is still running does not count as use. Terminal boot failure retires
+Retirement drops all jobs for the session. Terminal boot failure retires
 the reservation and returns 200 `not_executed` with reason `boot_failure`; a failed pod,
 owner reference or config Secret create after the pod name is recorded, and a recorded pod
 Kubernetes reports not found, are boot failures. Other transport, health and Kubernetes errors
@@ -181,8 +192,8 @@ late and frees the entry only after the hold. The session name is not held: a su
 budget can start a same-name session at once, and with `running: 1` it cannot start any during
 the hold. `DELETE /v1/sessions/{id}` during the hold returns 204 but frees no budget, and the
 session stays `down` with reason `boot_failure` until the reaper frees it. The hold lives in
-controller memory: a restart during it lets rebuild adopt a late pod in place of a live
-same-name session.
+controller memory. After a restart, a pod that lands late is counted and closed as described above;
+one that landed before the restart is adopted.
 Terminating pods count against the budget until confirmed gone. Jail and profile images require SHA-256 pins.
 
 ### Boot preconditions

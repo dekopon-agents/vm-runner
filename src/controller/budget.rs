@@ -29,11 +29,17 @@ impl BudgetUse {
             max_sessions: budget.per_caller.running.get(),
         }
     }
+    #[cfg(test)]
+    pub(super) fn memory_in_use(&self) -> u64 {
+        self.memory_in_use
+    }
     fn caller_is_full(&self) -> bool {
         self.sessions_in_use >= u64::from(self.max_sessions)
     }
     fn machine_is_full_for(&self, memory: u64) -> bool {
-        self.memory_in_use.saturating_add(memory) > self.memory
+        self.memory_in_use
+            .checked_add(memory)
+            .is_none_or(|total| total > self.memory)
     }
 }
 impl Controller {
@@ -103,6 +109,31 @@ impl Claim<'_> {
             format!("Yours: {}.", each.join("; "))
         };
         let live = &own[..own.iter().filter(|vm| !vm.is_retiring()).count()];
+        let idle = &live[..live.iter().filter(|vm| !vm.is_busy()).count()];
+        let closing = self
+            .making_room(vms, idle)
+            .or_else(|| self.making_room(vms, live));
+        let wait = self.wait(vms, now);
+        match closing {
+            Some(vms) => {
+                let names: Vec<_> = vms.iter().map(|vm| vm.body.name.as_str()).collect();
+                let cost = if vms.iter().any(|vm| vm.is_busy()) {
+                    ", which ends a running command"
+                } else {
+                    ""
+                };
+                format!("{yours} Close {}{cost}, or e{wait}", names.join(" and "))
+            }
+            None if live.is_empty() => format!("{yours} E{wait}"),
+            None => format!("{yours} Closing them would not make room. E{wait}"),
+        }
+    }
+
+    fn making_room<'v, 's>(
+        &self,
+        vms: &[&Session],
+        own: &'v [&'s Session],
+    ) -> Option<&'v [&'s Session]> {
         let enough = |closed: &&[&Session]| {
             self.fits(
                 vms.iter()
@@ -110,32 +141,28 @@ impl Claim<'_> {
                     .filter(|vm| !closed.iter().any(|gone| std::ptr::eq(*gone, *vm))),
             )
         };
-        let closing = live
-            .chunks(1)
+        own.chunks(1)
             .find(enough)
-            .or_else(|| (2..=live.len()).map(|n| &live[..n]).find(enough));
-        let minutes = self.room_in(vms, now).div_ceil(60).max(1);
-        let wait = format!("xpect room in about {minutes} min if idle VMs stay idle.");
-        match closing {
-            Some(vms) => {
-                let names: Vec<_> = vms.iter().map(|vm| vm.body.name.as_str()).collect();
-                format!("{yours} Close {}, or e{wait}", names.join(" and "))
-            }
-            None if live.is_empty() => format!("{yours} E{wait}"),
-            None => format!("{yours} Closing them would not make room. E{wait}"),
-        }
+            .or_else(|| (2..=own.len()).map(|n| &own[..n]).find(enough))
     }
 
-    fn room_in(&self, vms: &[&Session], now: u64) -> u64 {
+    fn wait(&self, vms: &[&Session], now: u64) -> String {
         let mut left = vms.to_vec();
         left.sort_by_key(|vm| std::cmp::Reverse(vm.ends_at(now)));
         let mut room_at = now;
+        let mut after_a_command = false;
         while !self.fits(left.iter().copied())
             && let Some(ended) = left.pop()
         {
             room_at = ended.ends_at(now);
+            after_a_command |= !ended.is_retiring() && ended.is_busy();
         }
-        room_at.saturating_sub(now)
+        let minutes = room_at.saturating_sub(now).div_ceil(60).max(1);
+        if after_a_command {
+            format!("xpect room in {minutes} min at the earliest.")
+        } else {
+            format!("xpect room in about {minutes} min if idle VMs stay idle.")
+        }
     }
 }
 
@@ -148,7 +175,7 @@ fn describe(vm: &Session, now: u64) -> String {
     if vm.is_retiring() {
         return format!("{name}, closing");
     }
-    if vm.in_flight > 0 {
+    if vm.is_busy() {
         return format!("{name}, running a command");
     }
     match vm.idle(now) {

@@ -16,6 +16,7 @@ pub(super) const SUBJECT: &str = "system:serviceaccount:dekopon:default";
 type Captures = Arc<Mutex<Vec<Value>>>;
 pub(crate) struct Fixture {
     pub(super) controller: Arc<Controller>,
+    kube: Client,
     pub(crate) tasks: tokio::task::JoinSet<()>,
     pub(super) artifact_list: Arc<Mutex<String>>,
     _files: tempfile::TempDir,
@@ -155,7 +156,10 @@ impl Fixture {
                             }
                             secret
                         }
-                        "GET" if name == "pods" => json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]}),
+                        "GET" if name == "pods" => {
+                            let items: Vec<_> = cluster.lock().unwrap().values().cloned().collect();
+                            json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":items})
+                        }
                         _ => {
                             if method == "GET" {
                                 let delay = read_delay.load(Ordering::SeqCst);
@@ -311,12 +315,14 @@ impl Fixture {
             }
         });
         }
-        let mut controller = Controller::new(Arc::new(config), Client::new(service, "jails"))
+        let kube = Client::new(service, "jails");
+        let mut controller = Controller::new(Arc::new(config), kube.clone())
             .await
             .unwrap();
         controller.jail_port = port;
         Self {
             controller: Arc::new(controller),
+            kube,
             tasks,
             _files: files,
             captured,
@@ -338,6 +344,13 @@ impl Fixture {
             wait_for_jobs,
             stall_job_body,
         }
+    }
+    async fn restart(&mut self) {
+        let mut restarted = Controller::new(Arc::clone(&self.controller.config), self.kube.clone())
+            .await
+            .unwrap();
+        restarted.jail_port = self.controller.jail_port;
+        self.controller = Arc::new(restarted);
     }
     pub(crate) async fn api_endpoint(
         &self,

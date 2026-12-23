@@ -263,7 +263,7 @@ async fn terminal_pod_while_waiting_for_health_stops_without_exec() {
 }
 
 #[tokio::test]
-async fn reading_a_running_job_is_not_activity_and_its_terminal_answer_restarts_the_idle_clock() {
+async fn a_running_answer_and_a_terminal_one_each_restart_the_idle_clock() {
     let mut f = Fixture::new().await;
     let id = f.session();
     let ExecResponse::Pending(Json(pending)) =
@@ -287,7 +287,15 @@ async fn reading_a_running_job_is_not_activity_and_its_terminal_answer_restarts_
             .unwrap(),
         JobResponse::Ok(Json(JobStatus::Running(_)), _)
     ));
-    assert_eq!(f.controller.sessions.lock().unwrap()[&id].active, active);
+    let restarted = |f: &Fixture| f.controller.sessions.lock().unwrap()[&id].active >= active + 301;
+    assert!(restarted(&f));
+    f.controller
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .active = active;
     let JobResponse::Ok(Json(JobStatus::Complete(ExecResult::NotExecuted(unknown))), _) = f
         .controller
         .job(SUBJECT, &pending.job_id, None)
@@ -297,6 +305,7 @@ async fn reading_a_running_job_is_not_activity_and_its_terminal_answer_restarts_
         panic!("terminal unknown")
     };
     assert_eq!(unknown.reason, "unknown");
+    assert!(restarted(&f));
     assert!(
         !f.controller
             .jobs

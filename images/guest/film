@@ -16,7 +16,9 @@ Bare movie names use /artifacts. Cue paths are relative to the working directory
 Cue times are seconds in the recording. Each caption lasts up to three clip seconds.
 Print one JSON line with out, bytes, seconds and timepoints in the finished clip.
 Encoding retries at lower quality then smaller sizes and can take several minutes.
-If the exec returns a job, poll GET /v1/jobs/{jobId} until complete.
+It ends with your command, whose time limit is at most 240 seconds. For a longer
+encode start it under setsid, then read film.log until its JSON line or an error is there:
+  setsid -f film checkout.mp4 --cues cues.json --speed 5 --out checkout-5x.mp4 > film.log 2>&1
 
   browse record start checkout
   browse wait 2000

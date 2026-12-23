@@ -31,62 +31,6 @@ paths:
               schema:
                 type: string
   /v1/sessions:
-    post:
-      requestBody:
-        content:
-          application/json; charset=utf-8:
-            schema:
-              $ref: '#/components/schemas/Create'
-        required: true
-      responses:
-        '201':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/SessionBody'
-          headers:
-            X-DEKOPON-VM-SESSION:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-        '200':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/SessionBody'
-          headers:
-            X-DEKOPON-VM-SESSION:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-        '409':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/Conflict'
-        '400':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/NotExecuted'
-        '401':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/Refusal'
-        '503':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
     get:
       responses:
         '200':
@@ -94,9 +38,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/ListedSession'
+                $ref: '#/components/schemas/Listed'
         '401':
           description: ''
           content:
@@ -109,10 +51,10 @@ paths:
             text/plain; charset=utf-8:
               schema:
                 type: string
-  /v1/sessions/{id}:
+  /v1/sessions/{vm}:
     delete:
       parameters:
-      - name: id
+      - name: vm
         schema:
           type: string
         in: path
@@ -167,10 +109,10 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/Refusal'
-  /v1/sessions/{id}/exec:
+  /v1/sessions/{vm}/exec:
     post:
       parameters:
-      - name: id
+      - name: vm
         schema:
           type: string
         in: path
@@ -204,218 +146,82 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ExecResult'
-        '202':
+        '400':
           description: ''
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/Pending'
+                $ref: '#/components/schemas/VmRefusal'
         '401':
           description: ''
           content:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/Refusal'
-        '400':
+        '403':
           description: ''
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ExecResult'
+                $ref: '#/components/schemas/VmRefusal'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '411':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
         '413':
           description: ''
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ExecResult'
-        '403':
+                $ref: '#/components/schemas/VmRefusal'
+        '501':
           description: ''
           content:
-            text/plain; charset=utf-8:
+            application/json; charset=utf-8:
               schema:
-                type: string
-        '404':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '503':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
+                $ref: '#/components/schemas/VmRefusal'
         '502':
           description: ''
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ExecResult'
-  /v1/jobs/{jobId}:
+                $ref: '#/components/schemas/VmRefusal'
+        '503':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '504':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '507':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+  /v1/sessions/{vm}/files/{path}:
     get:
       parameters:
-      - name: jobId
-        schema:
-          type: string
-        in: path
-        required: true
-        deprecated: false
-        explode: true
-      - name: Prefer
-        schema:
-          type: string
-        in: header
-        required: false
-        deprecated: false
-        explode: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/JobStatus'
-          headers:
-            PREFERENCE-APPLIED:
-              deprecated: false
-              schema:
-                type: string
-        '400':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '401':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/Refusal'
-        '403':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '404':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '503':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '502':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ExecResult'
-    delete:
-      parameters:
-      - name: jobId
-        schema:
-          type: string
-        in: path
-        required: true
-        deprecated: false
-        explode: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/Cancellation'
-        '401':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/Refusal'
-        '403':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '404':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '503':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '502':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ExecResult'
-  /v1/sessions/{id}/artifacts:
-    get:
-      parameters:
-      - name: id
-        schema:
-          type: string
-        in: path
-        required: true
-        deprecated: false
-        explode: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/ControllerArtifact'
-        '401':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/Refusal'
-        '403':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '404':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '503':
-          description: ''
-          content:
-            text/plain; charset=utf-8:
-              schema:
-                type: string
-        '502':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ExecResult'
-  /v1/sessions/{id}/artifacts/{path}:
-    get:
-      parameters:
-      - name: id
+      - name: vm
         schema:
           type: string
         in: path
@@ -426,14 +232,10 @@ paths:
         schema:
           type: string
         in: path
+        description: |-
+          The whole path, percent-encoded as one segment. One that starts with a slash is absolute and
+          any other is relative to /home/jail: `cart.csv`, `%2Fartifacts%2Fcheckout.mp4`.
         required: true
-        deprecated: false
-        explode: true
-      - name: Range
-        schema:
-          type: string
-        in: header
-        required: false
         deprecated: false
         explode: true
       responses:
@@ -444,60 +246,25 @@ paths:
               schema:
                 type: string
                 format: binary
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Directory'
           headers:
             SHA256:
-              required: true
               deprecated: false
               schema:
                 type: string
             CONTENT-LENGTH:
-              required: true
               deprecated: false
               schema:
                 type: integer
                 format: uint64
-            ACCEPT-RANGES:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-        '206':
+        '400':
           description: ''
           content:
-            application/octet-stream:
+            application/json; charset=utf-8:
               schema:
-                type: string
-                format: binary
-          headers:
-            SHA256:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-            CONTENT-LENGTH:
-              required: true
-              deprecated: false
-              schema:
-                type: integer
-                format: uint64
-            CONTENT-RANGE:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-            ACCEPT-RANGES:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-        '416':
-          description: ''
-          headers:
-            CONTENT-RANGE:
-              required: true
-              deprecated: false
-              schema:
-                type: string
+                $ref: '#/components/schemas/VmRefusal'
         '401':
           description: ''
           content:
@@ -507,27 +274,164 @@ paths:
         '403':
           description: ''
           content:
-            text/plain; charset=utf-8:
+            application/json; charset=utf-8:
               schema:
-                type: string
+                $ref: '#/components/schemas/VmRefusal'
         '404':
           description: ''
           content:
-            text/plain; charset=utf-8:
+            application/json; charset=utf-8:
               schema:
-                type: string
-        '503':
+                $ref: '#/components/schemas/VmRefusal'
+        '409':
           description: ''
           content:
-            text/plain; charset=utf-8:
+            application/json; charset=utf-8:
               schema:
-                type: string
+                $ref: '#/components/schemas/VmRefusal'
+        '411':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '501':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
         '502':
           description: ''
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ExecResult'
+                $ref: '#/components/schemas/VmRefusal'
+        '503':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '504':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '507':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+    put:
+      parameters:
+      - name: vm
+        schema:
+          type: string
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: path
+        schema:
+          type: string
+        in: path
+        description: |-
+          The whole path, percent-encoded as one segment. One that starts with a slash is absolute and
+          any other is relative to /home/jail: `cart.csv`, `%2Fartifacts%2Fcheckout.mp4`.
+        required: true
+        deprecated: false
+        explode: true
+      requestBody:
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        required: true
+      responses:
+        '204':
+          description: ''
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Refusal'
+        '403':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '411':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '501':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '502':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '503':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '504':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
+        '507':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/VmRefusal'
   /preconditions:
     post:
       parameters:
@@ -556,96 +460,6 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/PreconditionFailure'
-  /artifacts:
-    get:
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Artifact'
-  /artifacts/{path}:
-    get:
-      parameters:
-      - name: path
-        schema:
-          type: string
-        in: path
-        required: true
-        deprecated: false
-        explode: true
-      - name: Range
-        schema:
-          type: string
-        in: header
-        required: false
-        deprecated: false
-        explode: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
-          headers:
-            SHA256:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-            CONTENT-LENGTH:
-              required: true
-              deprecated: false
-              schema:
-                type: integer
-                format: uint64
-            ACCEPT-RANGES:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-        '206':
-          description: ''
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
-          headers:
-            SHA256:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-            CONTENT-LENGTH:
-              required: true
-              deprecated: false
-              schema:
-                type: integer
-                format: uint64
-            CONTENT-RANGE:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-            ACCEPT-RANGES:
-              required: true
-              deprecated: false
-              schema:
-                type: string
-        '416':
-          description: ''
-          headers:
-            CONTENT-RANGE:
-              required: true
-              deprecated: false
-              schema:
-                type: string
   /exec:
     post:
       parameters:
@@ -669,85 +483,74 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/Terminal'
-        '202':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/Unknown'
-  /jobs/{id}:
-    delete:
-      parameters:
-      - name: id
-        schema:
-          type: string
-        in: path
-        required: true
-        deprecated: false
-        explode: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/Cancellation'
+  /files:
     get:
       parameters:
-      - name: id
+      - name: path
         schema:
           type: string
-        in: path
+        in: query
         required: true
         deprecated: false
         explode: true
-      - name: Prefer
+      - name: maxBytes
         schema:
-          type: string
-        in: header
-        required: false
+          type: integer
+          format: uint64
+        in: query
+        required: true
         deprecated: false
         explode: true
       responses:
         '200':
           description: ''
           content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/View'
+                $ref: '#/components/schemas/Directory'
           headers:
-            PREFERENCE-APPLIED:
+            SHA256:
               deprecated: false
               schema:
                 type: string
-        '202':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/Unknown'
-          headers:
-            PREFERENCE-APPLIED:
+            CONTENT-LENGTH:
               deprecated: false
               schema:
-                type: string
-components:
-  schemas:
-    Artifact:
-      type: object
-      title: Artifact
-      required:
-      - path
-      - bytes
-      - sha256
-      properties:
-        path:
+                type: integer
+                format: uint64
+    put:
+      parameters:
+      - name: path
+        schema:
           type: string
-        bytes:
+        in: query
+        required: true
+        deprecated: false
+        explode: true
+      - name: Content-Length
+        schema:
           type: integer
           format: uint64
-        sha256:
-          type: string
+        in: header
+        required: true
+        deprecated: false
+        explode: true
+      requestBody:
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        required: true
+      responses:
+        '204':
+          description: ''
+components:
+  schemas:
     BudgetUse:
       type: object
       title: BudgetUse
@@ -769,19 +572,6 @@ components:
         maxSessions:
           type: integer
           format: uint32
-    Cancellation:
-      type: object
-      title: Cancellation
-      required:
-      - state
-      properties:
-        state:
-          $ref: '#/components/schemas/CancellationState'
-    CancellationState:
-      type: string
-      enum:
-      - cancelled
-      - finished
     CloseCode:
       type: string
       enum:
@@ -796,33 +586,6 @@ components:
       properties:
         error:
           $ref: '#/components/schemas/CloseCode'
-    Conflict:
-      type: object
-      title: Conflict
-      required:
-      - error
-      properties:
-        error:
-          $ref: '#/components/schemas/ConflictCode'
-    ConflictCode:
-      type: string
-      enum:
-      - session_profile_conflict
-    ControllerArtifact:
-      type: object
-      title: ControllerArtifact
-      required:
-      - path
-      - bytes
-      - sha256
-      properties:
-        path:
-          type: string
-        bytes:
-          type: integer
-          format: uint64
-        sha256:
-          type: string
     ControllerExecuted:
       type: object
       title: ControllerExecuted
@@ -831,6 +594,7 @@ components:
       - stdout
       - stderr
       - truncated
+      - timedOut
       properties:
         exitCode:
           type: integer
@@ -841,28 +605,18 @@ components:
           type: string
         truncated:
           type: boolean
-    ControllerRunning:
+        timedOut:
+          type: boolean
+    Directory:
       type: object
-      title: ControllerRunning
+      title: Directory
       required:
-      - state
+      - entries
       properties:
-        state:
-          $ref: '#/components/schemas/RunningState'
-    ControllerUnknown:
-      type: string
-      enum:
-      - unknown
-    Create:
-      type: object
-      title: Create
-      required:
-      - profile
-      properties:
-        profile:
-          type: string
-        name:
-          type: string
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Entry'
     EndReason:
       type: string
       enum:
@@ -872,6 +626,21 @@ components:
       - duplicate
       - terminal
       - closed
+    Entry:
+      type: object
+      title: Entry
+      required:
+      - name
+      - type
+      - bytes
+      properties:
+        name:
+          type: string
+        type:
+          $ref: '#/components/schemas/Kind'
+        bytes:
+          type: integer
+          format: uint64
     Exec:
       type: object
       title: Exec
@@ -888,7 +657,7 @@ components:
         deadlineMs:
           type: integer
           format: uint32
-          maximum: 25000.0
+          maximum: 240000.0
           minimum: 1000.0
     ExecInput:
       type: object
@@ -906,32 +675,17 @@ components:
         deadlineMs:
           type: integer
           format: uint32
-          maximum: 25000.0
-    ExecRefused:
-      type: object
-      title: ExecRefused
-      required:
-      - reason
-      - truncated
-      properties:
-        reason:
-          type: string
-        preconditions:
-          type: array
-          items:
-            $ref: '#/components/schemas/PreconditionFailure'
-        truncated:
-          type: boolean
+          maximum: 240000.0
     ExecResult:
       type: object
       anyOf:
       - $ref: '#/components/schemas/ExecResult_ControllerExecuted'
-      - $ref: '#/components/schemas/ExecResult_ExecRefused'
+      - $ref: '#/components/schemas/ExecResult_NotExecuted'
       discriminator:
         propertyName: outcome
         mapping:
           executed: '#/components/schemas/ExecResult_ControllerExecuted'
-          not_executed: '#/components/schemas/ExecResult_ExecRefused'
+          not_executed: '#/components/schemas/ExecResult_NotExecuted'
     ExecResult_ControllerExecuted:
       allOf:
       - type: object
@@ -944,7 +698,7 @@ components:
             - executed
             example: executed
       - $ref: '#/components/schemas/ControllerExecuted'
-    ExecResult_ExecRefused:
+    ExecResult_NotExecuted:
       allOf:
       - type: object
         required:
@@ -955,7 +709,7 @@ components:
             enum:
             - not_executed
             example: not_executed
-      - $ref: '#/components/schemas/ExecRefused'
+      - $ref: '#/components/schemas/NotExecuted'
     Executed:
       type: object
       title: Executed
@@ -964,6 +718,7 @@ components:
       - stdout
       - stderr
       - truncated
+      - timedOut
       properties:
         exitCode:
           type: integer
@@ -974,12 +729,8 @@ components:
           type: string
         truncated:
           type: boolean
-    Failure:
-      type: string
-      enum:
-      - quota
-      - bad_profile
-      - bad_name
+        timedOut:
+          type: boolean
     Identity:
       type: object
       title: Identity
@@ -1002,11 +753,26 @@ components:
           type: string
         truncated:
           type: boolean
-    JobStatus:
+    Kind:
+      type: string
+      enum:
+      - file
+      - directory
+      - link
+      - other
+    Listed:
       type: object
-      anyOf:
-      - $ref: '#/components/schemas/ControllerRunning'
-      - $ref: '#/components/schemas/ExecResult'
+      title: Listed
+      required:
+      - sessions
+      - budget
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ListedSession'
+        budget:
+          $ref: '#/components/schemas/BudgetUse'
     ListedSession:
       type: object
       title: ListedSession
@@ -1052,36 +818,31 @@ components:
       type: object
       title: NotExecuted
       required:
-      - outcome
       - reason
       properties:
-        outcome:
-          $ref: '#/components/schemas/NotExecutedOutcome'
         reason:
-          $ref: '#/components/schemas/Failure'
+          type: string
+        message:
+          type: string
+        preconditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PreconditionFailure'
+        truncated:
+          type: boolean
+          default: false
         sessionsInUse:
           type: integer
           format: uint64
         maxSessions:
           type: integer
           format: uint32
-        message:
-          type: string
-    NotExecutedOutcome:
-      type: string
-      enum:
-      - not_executed
-    Pending:
-      type: object
-      title: Pending
-      required:
-      - outcome
-      - jobId
-      properties:
-        outcome:
-          $ref: '#/components/schemas/ControllerUnknown'
-        jobId:
-          type: string
+        bytes:
+          type: integer
+          format: uint64
+        maxBytes:
+          type: integer
+          format: uint64
     PreconditionCode:
       type: string
       enum:
@@ -1139,43 +900,6 @@ components:
           type: string
         reason:
           $ref: '#/components/schemas/Reason'
-    Running:
-      type: object
-      title: Running
-      required:
-      - state
-      properties:
-        state:
-          type: string
-    RunningState:
-      type: string
-      enum:
-      - running
-    SessionBody:
-      type: object
-      title: SessionBody
-      required:
-      - sessionId
-      - name
-      - profile
-      - shape
-      - state
-      properties:
-        sessionId:
-          type: string
-        name:
-          type: string
-        profile:
-          type: string
-        shape:
-          type: string
-        state:
-          $ref: '#/components/schemas/SessionState'
-    SessionState:
-      type: string
-      enum:
-      - pending
-      - ready
     Terminal:
       type: object
       anyOf:
@@ -1214,15 +938,41 @@ components:
       type: object
       title: Unknown
       required:
-      - outcome
-      - jobId
+      - message
       properties:
-        outcome:
+        message:
           type: string
-        jobId:
-          type: string
-    View:
+    VmRefusal:
       type: object
       anyOf:
-      - $ref: '#/components/schemas/Running'
-      - $ref: '#/components/schemas/Terminal'
+      - $ref: '#/components/schemas/VmRefusal_NotExecuted'
+      - $ref: '#/components/schemas/VmRefusal_Unknown'
+      discriminator:
+        propertyName: outcome
+        mapping:
+          not_executed: '#/components/schemas/VmRefusal_NotExecuted'
+          unknown: '#/components/schemas/VmRefusal_Unknown'
+    VmRefusal_NotExecuted:
+      allOf:
+      - type: object
+        required:
+        - outcome
+        properties:
+          outcome:
+            type: string
+            enum:
+            - not_executed
+            example: not_executed
+      - $ref: '#/components/schemas/NotExecuted'
+    VmRefusal_Unknown:
+      allOf:
+      - type: object
+        required:
+        - outcome
+        properties:
+          outcome:
+            type: string
+            enum:
+            - unknown
+            example: unknown
+      - $ref: '#/components/schemas/Unknown'

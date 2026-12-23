@@ -4,11 +4,11 @@ mod caller;
 pub mod config;
 mod controller;
 pub mod egress;
+mod files;
 #[cfg(unix)]
 pub mod guest;
 #[cfg(unix)]
 pub mod jail;
-mod job_wait;
 mod preconditions;
 mod request_rollups;
 pub mod telemetry;
@@ -23,7 +23,7 @@ use poem_openapi::{
     param::Path,
     payload::{Json, PlainText},
 };
-use request_rollups::{Origin, RequestRollups};
+use request_rollups::RequestRollups;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -47,7 +47,7 @@ enum Whoami {
 #[derive(ApiResponse)]
 enum ListSessions {
     #[oai(status = 200)]
-    Ok(Json<Vec<controller::ListedSession>>),
+    Ok(Json<controller::Listed>),
     #[oai(status = 401)]
     Unauthorized(Json<Refusal>),
     #[oai(status = 503)]
@@ -82,8 +82,12 @@ enum DeleteSession {
 struct Api;
 #[derive(Clone)]
 struct Subject(String);
-#[derive(Clone, Copy)]
-pub(crate) struct AdmissionWait(pub(crate) std::time::Duration);
+// The permit is shared with a VM start that outlives its request, so shutdown waits for both.
+#[derive(Clone)]
+pub(crate) struct Admitted {
+    pub(crate) arrived: tokio::time::Instant,
+    pub(crate) permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+}
 struct State {
     auth: Authenticator,
     config: std::sync::Arc<Config>,
@@ -91,26 +95,6 @@ struct State {
 }
 #[OpenApi]
 impl Api {
-    #[oai(path = "/v1/sessions", method = "post")]
-    async fn create_session(
-        &self,
-        request: &Request,
-        state: poem::web::Data<&std::sync::Arc<State>>,
-        body: Json<controller::Create>,
-    ) -> poem::Result<controller::Created> {
-        let subject = match state.authenticate(request).await {
-            Ok(subject) => subject,
-            Err(refusal) => return Ok(controller::Created::Unauthorized(Json(refusal))),
-        };
-        let Some(controller) = state.controller.as_ref() else {
-            return Ok(controller::Created::Unavailable(PlainText(
-                "jails are not configured",
-            )));
-        };
-        tracing::info_span!(target: crate::config::Category::VmLifecycle.target(), "vm_runner.session.create",
-            telemetry.detail = telemetry::detail!(crate::config::Category::VmLifecycle))
-        .in_scope(|| controller.create(&subject, body.0))
-    }
     #[oai(path = "/v1/sessions", method = "get")]
     async fn list_sessions(
         &self,
@@ -126,12 +110,12 @@ impl Api {
             None => ListSessions::Unavailable(PlainText("jails are not configured")),
         }
     }
-    #[oai(path = "/v1/sessions/:id", method = "delete")]
+    #[oai(path = "/v1/sessions/:vm", method = "delete")]
     async fn delete_session(
         &self,
         request: &Request,
         state: poem::web::Data<&std::sync::Arc<State>>,
-        id: Path<String>,
+        vm: Path<String>,
     ) -> DeleteSession {
         let subject = match state.authenticate(request).await {
             Ok(subject) => subject,
@@ -140,7 +124,7 @@ impl Api {
         let Some(controller) = &state.controller else {
             return DeleteSession::Unavailable(PlainText("jails are not configured"));
         };
-        match controller.close(&subject, &id.0).await {
+        match controller.close(&subject, &vm.0).await {
             Ok(()) => DeleteSession::Gone,
             Err(controller::CloseError::Unknown) => DeleteSession::Unknown(Json(CloseRefusal {
                 error: CloseCode::UnknownSession,
@@ -236,7 +220,7 @@ fn service() -> OpenApiService<
         Health,
         Api,
         controller::proxy::Api,
-        controller::proxy::artifacts::Api,
+        controller::proxy::copies::Api,
     ),
     (),
 > {
@@ -245,7 +229,7 @@ fn service() -> OpenApiService<
             Health(None),
             Api,
             controller::proxy::Api,
-            controller::proxy::artifacts::Api,
+            controller::proxy::copies::Api,
         ),
         "vm-runner",
         env!("CARGO_PKG_VERSION"),
@@ -259,8 +243,9 @@ pub fn openapi() -> String {
                 Health(None),
                 Api,
                 controller::proxy::Api,
-                controller::proxy::artifacts::Api,
+                controller::proxy::copies::Api,
                 jail::api::Api,
+                jail::api::Files,
             ),
             "vm-runner",
             env!("CARGO_PKG_VERSION"),
@@ -371,9 +356,7 @@ pub async fn app(
         controller: controller.as_ref().map(std::sync::Arc::clone),
     };
     let admission = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-    let rollups = std::sync::Arc::new(std::sync::Mutex::new(RequestRollups::new(
-        Origin::Controller,
-    )));
+    let rollups = std::sync::Arc::new(std::sync::Mutex::new(RequestRollups::new()));
     let requests = Requests {
         admission: std::sync::Arc::clone(&admission),
         reaper_drain: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
@@ -397,24 +380,26 @@ fn endpoint(
             let rollups = std::sync::Arc::clone(&rollups);
             let admission = std::sync::Arc::clone(&admission);
             async move {
-                let wait = job_wait::JobWait::prepare(&mut req, Origin::Controller)?;
                 // Slow C4 operations never own API admission. This bounds them all together; each
                 // VM's own line, joined once the caller is verified, orders them.
                 // Poem matches literal path segments before percent-decoding captured parameters.
                 let admission = match &state.controller {
-                    Some(controller)
-                        if req.uri().path().starts_with("/v1/sessions/")
-                            || req.uri().path().starts_with("/v1/jobs/") =>
-                    {
+                    Some(controller) if req.uri().path().starts_with("/v1/sessions/") => {
                         controller.flights.admission(req.method())
                     }
                     _ => admission,
                 };
                 // Admit before creating the span so cancellation cannot queue an unbounded export.
-                let arrived = std::time::Instant::now();
-                let permit = job_wait::JobWait::admit(wait, admission).await?;
-                req.extensions_mut()
-                    .insert(AdmissionWait(arrived.elapsed()));
+                let arrived = tokio::time::Instant::now();
+                let permit = admission
+                    .acquire_owned()
+                    .await
+                    .map_err(poem::error::InternalServerError)?;
+                let permit = std::sync::Arc::new(permit);
+                req.extensions_mut().insert(Admitted {
+                    arrived,
+                    permit: std::sync::Arc::clone(&permit),
+                });
                 let (_connected, caller) = caller::Caller::connect();
                 req.extensions_mut().insert(caller);
                 let runtime = tokio::runtime::Handle::current();
@@ -428,7 +413,7 @@ fn endpoint(
                         let health = path == "/healthz" && req.method() == poem::http::Method::GET;
                         runtime.block_on(
                             async move {
-                                let result = job_wait::JobWait::complete(wait, async {
+                                let result = async {
                                     if req.uri().path() != "/healthz"
                                         || req.method() != poem::http::Method::GET
                                     {
@@ -461,11 +446,21 @@ fn endpoint(
                                             Err(error) => return Err(error.into()),
                                         }
                                     }
+                                    // A copy in is bytes whatever its client calls them, but Poem
+                                    // refuses a body that has no type at all.
+                                    if req.method() == poem::http::Method::PUT {
+                                        req.headers_mut().insert(
+                                            poem::http::header::CONTENT_TYPE,
+                                            poem::http::HeaderValue::from_static(
+                                                "application/octet-stream",
+                                            ),
+                                        );
+                                    }
                                     ep.call(req).await
-                                })
+                                }
                                 .await;
                                 if !health {
-                                    record_request(&rollups, &result, &path);
+                                    record_request(&rollups, &result);
                                 }
                                 result
                             }
@@ -512,7 +507,7 @@ pub(crate) fn traced(
     let admission = std::array::from_fn(|_| {
         std::sync::Arc::new(tokio::sync::Semaphore::new(capacity as usize))
     });
-    let rollups = std::sync::Arc::new(std::sync::Mutex::new(RequestRollups::new(Origin::Jail)));
+    let rollups = std::sync::Arc::new(std::sync::Mutex::new(RequestRollups::new()));
     let requests = TracedRequests {
         admission: admission.each_ref().map(std::sync::Arc::clone),
         capacity,
@@ -524,9 +519,11 @@ pub(crate) fn traced(
             &admission[usize::from(req.method() != poem::http::Method::POST)],
         );
         async move {
-            let wait = job_wait::JobWait::prepare(&mut req, Origin::Jail)?;
             // Admit before creating the span so cancellation cannot queue an unbounded export.
-            let permit = job_wait::JobWait::admit(wait, admission).await?;
+            let permit = admission
+                .acquire_owned()
+                .await
+                .map_err(poem::error::InternalServerError)?;
             let (_connected, caller) = caller::Caller::connect();
             req.extensions_mut().insert(caller);
             let runtime = tokio::runtime::Handle::current();
@@ -540,9 +537,9 @@ pub(crate) fn traced(
                     let health = path == "/healthz" && req.method() == poem::http::Method::GET;
                     runtime.block_on(
                         async move {
-                            let result = job_wait::JobWait::complete(wait, ep.call(req)).await;
+                            let result = ep.call(req).await;
                             if !health {
-                                record_request(&rollups, &result, &path);
+                                record_request(&rollups, &result);
                             }
                             result
                         }
@@ -607,7 +604,6 @@ fn request_span(req: &poem::Request) -> tracing::Span {
 fn record_request(
     rollups: &std::sync::Mutex<RequestRollups>,
     result: &poem::Result<poem::Response>,
-    path: &str,
 ) {
     let route = record_route(result);
     let status = match result {
@@ -622,7 +618,7 @@ fn record_request(
         }, "vm_runner request failed");
     }
     if let Ok(mut rollups) = rollups.lock() {
-        rollups.record(route, path, status);
+        rollups.record(route, status);
     }
 }
 fn record_route(result: &poem::Result<poem::Response>) -> String {

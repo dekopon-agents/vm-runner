@@ -27,7 +27,7 @@ recorded exchanges. At `drip`, session start/end, exchange/request/DNS/connect r
 refusals, failures, firewall drops, and telemetry health remain; per-operation spans
 without a trace parent require `standard`. Guest exec exit code, duration, timeout,
 CPU microseconds and peak memory bytes are **guest-reported** on jail exec spans, not
-controller API fields. CPU and memory are absent for older guests or when the guest cannot create
+controller API fields, except that a command's answer says whether it timed out. CPU and memory are absent for older guests or when the guest cannot create
 a per-command cgroup; if a created group cannot be joined, the exec fails rather than report an undercount.
 
 ## Controller TLS (C3 config / C4 API)
@@ -43,7 +43,17 @@ Existing connections continue; new handshakes use the replacement pair. Without 
 the controller remains HTTP. C1 bearer-token authentication is unchanged. The C7 jail API
 remains plaintext pod-to-pod; deployment NetworkPolicy must restrict it to the controller.
 
-## Named sessions
+## VMs by name
+
+A VM is named `{profile}.{name}` in the path and belongs to the caller who signs the request. The
+same name from another caller, or in another profile, is another VM.
+
+| Route | Does |
+|---|---|
+| `POST /v1/sessions/{profile}.{name}/exec` | starts the VM if needed, runs [one command](#commands), answers when it ends |
+| `GET`, `PUT /v1/sessions/{profile}.{name}/files/{path}` | copies [one file](#files) out or in, or lists a directory |
+| `GET /v1/sessions` | the caller's VMs and the [budget](#budget) |
+| `DELETE /v1/sessions/{profile}.{name}` | closes the VM |
 
 With a `jails` configuration, `serve` uses in-cluster Kubernetes credentials and rebuilds
 its session registry from pod labels and annotations in `jails.namespace`.
@@ -51,7 +61,7 @@ its session registry from pod labels and annotations in `jails.namespace`.
 create/delete there only to the controller service account (apart from trusted cluster
 administrators). Rebuild checks the subject annotation against its SHA-256 subject-hash
 label (first 16 hex characters), the subject allowlist, configured profile and jail image.
-Duplicate subject/name pods keep the oldest `creationTimestamp`, and the rest are deleted. Any other
+Pods with the same subject, profile and name keep the oldest `creationTimestamp`, and the rest are deleted. Any other
 pod with the `vm-runner/session` label that fails a check, such as one an earlier version left, is
 closed at start and counts against the budget until it is gone; its `vm_runner.session.ended` log
 says which check failed. A pod without that label is left alone. Pods are listed once, at start. One
@@ -59,40 +69,36 @@ that lands later, from a create the previous runner sent just before it stopped,
 cannot boot without its config Secret, which nobody made, and Kubernetes ends it at its deadline.
 Stop the old runner before starting the new one (`strategy: Recreate`): neither counts the VMs the
 other starts, and a new one with another jail image closes the old one's.
-Authenticated `POST /v1/sessions {"profile":"travel","name":"default"}` reserves a lazy
-session (201), or returns the same subject/name session (200); both name its `sessionId` in an
-`x-dekopon-vm-session` response header too. Names are lowercase
-alphanumeric with internal/trailing hyphens, at most 63 characters; omitted names are
-`default`. Changing the profile for an existing name returns `409 session_profile_conflict`.
-A new session must fit the [budget](#budget). Every ten seconds the
-reaper deletes pods and reservations exceeding the profile's idle or maximum lifetime.
-Both lifetimes must be at least 60 seconds, and at most the 2147483647 that Kubernetes allows a pod.
-Idle time counts from the last request for that session:
-a command sent or answered, a job read or cancelled, create-or-get, or an artifact listed or
-fetched. A session with an `exec` request still open is not idle. A job that nobody reads does not
-keep its session, so keep `idleSeconds` above the 1200 s a command may run: at less, a session can
-end while its command still runs. After a restart, job IDs are forgotten, and idle time counts from
-the last command sent or artifact asked for, the times written to the pod. Each pod also carries
-`activeDeadlineSeconds`, the profile's `maxSeconds`, so Kubernetes ends it if no runner does. An
-adopted pod keeps the deadline it was created with if that is the shorter.
-Terminating pods still count against the budget until
-Kubernetes confirms they are gone, but never satisfy create-or-get. Kubernetes cleanup
-errors are logged and retried without blocking API admission; connect/read timeouts are
-5/15 seconds.
-`GET /v1/sessions` lists the authenticated subject's reservations as
+A name is lowercase letters, digits and hyphens, at most 63, and does not start with a hyphen. A
+profile's name may not be empty or hold a dot or a slash: `check` and `serve` refuse one. There is
+no request that only reserves a VM. A VM that does not exist yet must fit the [budget](#budget).
+
+Every ten seconds the reaper deletes pods and reservations exceeding the profile's idle or maximum
+lifetime. Both lifetimes must be at least 60 seconds, and at most the 2147483647 that Kubernetes
+allows a pod. A VM is in use while a command or a copy runs or it is starting, and its idle time
+counts from the end of the last one. A start whose caller has left still counts until it is over.
+A restart of the controller starts every VM's idle time again, so none goes early, and leaves its
+age as it was. Each pod also carries `activeDeadlineSeconds`, the profile's `maxSeconds`, so
+Kubernetes ends it if no runner does. An adopted pod keeps the deadline it was created with if that is the
+shorter. Terminating pods still count against the budget until Kubernetes confirms they are gone,
+but no request reaches them. Kubernetes cleanup errors are logged and retried without blocking API
+admission; connect/read timeouts are 5/15 seconds.
+
+`GET /v1/sessions` answers `{sessions, budget}`. `budget` is what `/v1/whoami` gives. Each session is
 `{sessionId, name, profile, state, memoryMiB, ageSeconds, idleSeconds, endsInSeconds}`, with a
-`reason` for a `down` session. `endsInSeconds` is when the session ends if nobody uses it again; the
-reaper acts on it within ten seconds. For a `down` session it is 0, or what is left of the 90-second hold described below.
-`DELETE /v1/sessions/{id}` closes an owned session with a one-second pod grace
-period and returns 204 once Kubernetes confirms the pod is gone. A reserved
-session without a pod closes immediately. Missing or foreign IDs return 404
-`unknown_session`. Kubernetes request failures return 502 `session_delete_failed`.
-If cleanup exceeds 20 seconds, the API returns 504 `session_delete_timeout`.
-The reaper retries cleanup after either error. A close does not queue behind the session's
-commands: it ends the running one and those in line, which answer 404, and a start, whose command
-answers `not_executed` with reason `boot_failure`. The close waits for a command in one case only: a
-pod create still in flight, so that the pod it makes is deleted too. Without `jails`, session requests
-return 503.
+`reason` for a `down` one. `sessionId` is for finding the VM in telemetry; no route takes it.
+`endsInSeconds` is when the VM ends if nobody uses it again; the reaper acts on it within ten
+seconds. For a `down` VM it is 0, or what is left of the 90-second hold described below.
+
+`DELETE` closes a VM with a one-second pod grace period and returns 204 once Kubernetes confirms the
+pod is gone. A name the caller has no VM by returns 404 `unknown_session`. Kubernetes request
+failures return 502 `session_delete_failed`. If cleanup exceeds 20 seconds, the API returns 504
+`session_delete_timeout`.
+The reaper retries cleanup after either error. A close does not queue behind the VM's
+commands. It ends the running one, which answers `unknown`, those in line, which answer
+`not_executed` with reason `vm_ended`, and a start, whose command answers `not_executed` with reason
+`boot_failure`. The close waits in one case only: a pod create still in flight, so that the pod it
+makes is deleted too. Without `jails`, requests for a VM return 503.
 
 ### Budget
 
@@ -103,28 +109,27 @@ budget:
 ```
 
 `memoryMiB` bounds every VM together, whoever started it. Each takes its shape's `memoryMiB` plus
-128, so 2304 holds two of 1024 or three of 512. `perCaller.running` bounds one subject's sessions.
+128, so 2304 holds two of 1024 or three of 512. `perCaller.running` bounds one subject's VMs.
 Reservations, starting VMs and closing ones all count; a pod found at start counts by its own memory
 limit, or as the whole machine if it has none. A profile that could never fit is a configuration
 conflict. `budget` replaces `quotas`, and a file that still has `quotas` is refused at start.
 
-A session that does not fit is refused at once, never queued: 400 with `outcome: not_executed`,
-`reason: quota` and a `message`. `sessionsInUse` and `maxSessions` come with it when the caller's own
-limit is reached. The message gives the limit and its use, the caller's own VMs with their idle times,
-which of them to close if that would make room, and when room is expected otherwise. A VM with an
-`exec` request open is "running a command". One with a job not yet read to its end "may be running a
-command", even if a cancel said it had finished: its result goes with the VM. Either is suggested for
-closing only when the caller's idle VMs would not make room, and the message then says that closing
-may end a running command. Nothing is suggested when VMs already closing will make room. Room that
-waits for a VM with a command is given as "at the earliest". Other callers appear only in totals.
+A command or a copy in whose VM would not fit is refused at once, never queued: 400 with
+`outcome: not_executed`, `reason: quota` and a `message`. `sessionsInUse` and `maxSessions` come with
+it when the caller's own limit is reached. The message gives the limit and its use, the caller's own
+VMs with their idle times, which of them to close if that would make room, and when room is expected
+otherwise. A VM that is in use is "running a command or a copy". It is suggested for closing only
+when the caller's idle VMs would not make room, and the message then says that closing ends what it
+is running. Nothing is suggested when VMs already closing will make room. Room that waits for a VM in
+use is given as "at the earliest". Other callers appear only in totals.
 
 ```json
-{"outcome":"not_executed","reason":"quota","message":"This machine's VMs may use 2304 MiB and 2304 are in use; this one needs 1152. Yours: buyer, idle 12 min. Close buyer, or expect room in about 18 min if idle VMs stay idle."}
+{"outcome":"not_executed","reason":"quota","message":"This machine's VMs may use 2304 MiB and 2304 are in use; this one needs 1152. Yours: travel.buyer, idle 12 min. Close travel.buyer, or expect room in about 18 min if idle VMs stay idle."}
 ```
 
 `GET /v1/whoami` returns
 `{"subject":"…","budget":{"memoryMiB":2304,"memoryInUseMiB":1152,"sessionsInUse":1,"maxSessions":2}}`:
-the machine's memory and the caller's own sessions.
+the machine's memory and the caller's own VMs.
 
 ### Jails
 
@@ -141,6 +146,7 @@ jails:
   tokenFile: /var/run/secrets/vm-runner-jail/token
   fetchTimeoutSeconds: 900 # default; image fetch has a separate 15-minute bound
   cpuRequestMilli: 250 # optional; default CPU request is the shape's full vCPU count
+  maxFileMiB: 64 # default; the largest file one copy may carry, in or out
 ```
 
 `cpuRequestMilli` reserves CPU for both image-fetch init and jail containers without
@@ -148,50 +154,108 @@ changing their limits (the shape's `vcpus`). It must be nonzero and no greater t
 each configured profile shape's `vcpus * 1000`. Memory request and limit remain
 `memoryMiB + 128Mi` for each container (for example, 512 MiB guests use 640 MiB).
 
-`POST /v1/sessions/{id}/exec {"argv":["echo","hello"],"deadlineMs":25000}` boots the
-reserved pod on first use, then proxies C7. It returns a terminal result (200), or an opaque
-controller job ID (202) for `GET /v1/jobs/{jobId}`. Sessions and jobs are subject-scoped;
-stdout/stderr are capped at 64 KiB each. The job map is capped at 64 per session and 1024
-globally; a full map refuses exec before dispatch. Commands dispatched at the same moment on
-different sessions can pass the 1024 by one each. `deadlineMs` must be 1000–25000.
+### Commands
 
-Each session has its own line for commands, so one that is starting or busy delays no other. A
-command waits for the one ahead of it in the same session. Eight can wait; the next is refused at
-once with 200 `not_executed` and reason `lane_full`: send it again when an earlier one has
-answered. A caller that disconnects gives up its place, during a start too. The start goes on, and
-the session's next command waits for it instead of beginning another. The `vm_runner.exec` span
-carries the wait as `vm_runner.exec.lane_wait_ms`, 0 when there was none: time to be admitted, time
-in line, and time spent on a start that an earlier caller left. It does not count a command that
-waits in the guest behind a job still running after its 202.
+```sh
+curl -sS "$CONTROLLER/v1/sessions/travel.default/exec" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"argv":["echo","hello"],"deadlineMs":240000}'
+```
 
-`GET /v1/jobs/{jobId}` accepts `Prefer: wait=N` for 1–25 integer seconds and reports honoured waits with `Preference-Applied: wait=N`; omit the wait preference for an immediate read.
-A jail's terminal unknown job returns 200 `not_executed` with reason `unknown`. Every
-terminal job read, executed, `not_executed` or `unknown`, removes the controller handle, and a
-later read of it is 404. `DELETE /v1/jobs/{jobId}` kills one command's process group and
-keeps the session, its files and its detached browser; the next exec then runs. It returns 200
-`{"state":"cancelled"}` and removes the controller handle, so a later read or cancel is 404; a
-reader already waiting on the job gets `not_executed` with reason `cancelled`. A job that had
-already ended, or whose reply arrives with the cancel, returns 200 `{"state":"finished"}` and keeps
-its result, which may be `unknown`, for `GET`. Ending a running
-command needs `guest-v0.10.0` or later, whose agent has the 1,200-second exec deadline, and a jail
-image with this route; otherwise the cancel is a 502 and the command runs on.
-A caller that disconnects or half-closes before `exec` answers also ends its command, or keeps it
-from being dispatched after a start, which itself goes on. Disconnecting from a job read cancels nothing. If the connection
-breaks while the 202 is on its way or later, the job can run to its deadline or the session's end.
-Retirement drops all jobs for the session. Terminal boot failure retires
-the reservation and returns 200 `not_executed` with reason `boot_failure`; a failed pod,
+```json
+{"outcome":"executed","exitCode":0,"stdout":"hello\n","stderr":"","truncated":false,"timedOut":false}
+```
+
+The request starts the VM if it is not running, runs the command and answers once, when it ends.
+`deadlineMs`, 1000–240000, is the time limit for all of that, waiting and starting included. A
+command that reaches it is ended and answers with `timedOut: true` and the output it had. stdout and
+stderr are capped at 64 KiB each. A larger input than 1 MiB is a [file](#files).
+
+A command ends when its own process does. Whatever else is left in its process group is ended with
+it. Start a program that must outlive its command with `setsid`: `setsid -f server > server.log 2>&1`.
+A caller that disconnects or half-closes ends its command, or keeps it from being sent after a
+start, which itself goes on. The VM and its files stay, and the next command runs.
+
+What did not run says why, and what to do, in `message`, or in `preconditions` for
+`precondition_failed`:
+
+| Status | `reason` | When |
+|---|---|---|
+| 200 | `still_starting` | the start used up the time limit; it goes on, so send the command again |
+| 200 | `still_busy` | an earlier command was still running at the time limit |
+| 200 | `too_many_waiting` | eight commands already wait for this VM |
+| 200 | `vm_ended`, `boot_failure`, `precondition_failed` | the VM was closed, did not start, or refused its login |
+| 400 | `invalid_request`, `bad_name`, `bad_profile`, `quota` | the request is wrong, or there is no room |
+| 413 | `request_too_large` | the body is over 1 MiB less 64 bytes |
+| 502, 503 | `runner_failed`, `unavailable` | the runner, the jail or Kubernetes failed; the VM is kept |
+
+`{"outcome":"unknown","message":…}` with 502 means the answer was lost after the command was sent, by
+a close or a broken connection. It may have run, so look before sending it again. The runner never
+sends a command twice.
+
+Each VM has its own line for commands, so one that is starting or busy delays no other. A command
+waits for the one ahead of it in the same VM. A caller that disconnects gives up its place, during a
+start too. The start goes on, and the VM's next request waits for it instead of beginning another.
+The `vm_runner.exec` span carries the wait as `vm_runner.exec.lane_wait_ms`: time to be admitted,
+time in line, and time spent on a start that an earlier caller left.
+
+### Files
+
+```sh
+curl -sS -T cart.csv "$CONTROLLER/v1/sessions/travel.default/files/cart.csv" -H "Authorization: Bearer $TOKEN"
+curl -sS -o checkout.mp4 "$CONTROLLER/v1/sessions/travel.default/files/%2Fartifacts%2Fcheckout.mp4" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+`{path}` is the whole path, percent-encoded as one URL segment, with each `/` as `%2F`. A path that
+starts with a slash is absolute, and any other is relative to `/home/jail`: `files/cart.csv`,
+`files/%2Fartifacts%2Fcheckout.mp4`. `files/%2Fhome%2Fjail` lists the home directory. The guest user's
+own permissions decide what can be read and written, links included.
+
+`PUT` needs a `Content-Length`, unless it has no body and so writes an empty file, and answers 204.
+It writes beside the target and renames, so a copy that breaks off leaves the old file, and it keeps
+the mode of a file it replaces. The directory must exist. `GET` of a file streams it with `Content-Length` and a `sha256` header. `GET` of a directory
+answers `{"entries":[{"name":"cart.csv","type":"file","bytes":120}]}`, where `type` is `file`,
+`directory`, `link` or `other`.
+
+Copying in starts the VM, as a command does. Copying out does not. A copy cannot carry a
+[login](#boot-preconditions), so it does not start a VM whose profile needs one. Copies run beside a
+command, at most four at once for one VM, and each may take 240 seconds, starting included. A refusal
+has the same shape as a command's:
+
+| Status | `reason` | When |
+|---|---|---|
+| 400 | `not_a_file`, `directory_too_large` | a device or pipe, or `PUT` to a directory; a listing over 1 MiB |
+| 403 | `forbidden` | the guest user may not read or write there |
+| 404 | `not_found`, `not_running` | no such path; or no such VM to copy out of |
+| 409 | `needs_command`, `precondition_failed` | the VM needs a login to start, or did not get it |
+| 411 | `length_required` | a `PUT` with a body and no `Content-Length` |
+| 413 | `file_too_large` | over `jails.maxFileMiB`, with `bytes` and `maxBytes`; refused before any byte moves |
+| 501 | `guest_too_old` | the profile's guest image has no copy support; commands still run |
+| 502 | `copy_failed`, `boot_failure`, `runner_failed` | the copy broke off, the VM did not start, or the runner, the jail or Kubernetes failed |
+| 503 | `too_many_waiting`, `vm_ended`, `unavailable` | four copies already run; the VM was closed; no jails are configured |
+| 504 | `still_starting` | the start took 240 seconds |
+| 507 | `disk_full` | the VM's disk is full |
+
+`bad_name`, `bad_profile` and `quota` answer 400 as for a command. `{"outcome":"unknown","message":…}`
+with 502 means a `PUT` was sent and nothing confirmed it: the file is the old one or the new one, so
+look before sending it again.
+
+### When a VM does not start
+
+A terminal boot failure retires
+the VM and returns 200 `not_executed` with reason `boot_failure`; a failed pod,
 owner reference or config Secret create after the pod name is recorded, and a recorded pod
 Kubernetes reports not found, are boot failures. Other transport, health and Kubernetes errors
 return 502 `not_executed` without destroying it.
 The pod create is sent once, without the Kubernetes client's automatic retry, so its status is
 that one attempt's answer. A pod create that fails with anything but a 400, 401, 403, 404 or
-422 (a timeout, a 5xx, a 429 or a 409) may still commit, so the session's registry entry, with
+422 (a timeout, a 5xx, a 429 or a 409) may still commit, so the VM's registry entry, with
 its pod name and its share of the budget, stays held for 90 s whatever the immediate cleanup sees. The API server cancels a create
 after at most 34 s, but etcd can still apply it after that. The reaper deletes a pod that lands
-late and frees the entry only after the hold. The session name is not held: a subject with room in the
-budget can start a same-name session at once, and with `running: 1` it cannot start any during
-the hold. `DELETE /v1/sessions/{id}` during the hold returns 204 but frees no budget, and the
-session stays `down` with reason `boot_failure` until the reaper frees it. The hold lives in
+late and frees the entry only after the hold. The name is not held: a subject with room in the
+budget can start a VM by the same name at once, and with `running: 1` it cannot start any during
+the hold. A `DELETE` during the hold returns 204 but frees no budget, and the
+VM stays `down` with reason `boot_failure` until the reaper frees it. The hold lives in
 controller memory. After a restart, a pod already there is adopted or closed, and one that lands
 later is not counted and ends at its deadline, as described above.
 Terminating pods count against the budget until confirmed gone. Jail and profile images require SHA-256 pins.
@@ -200,7 +264,7 @@ Terminating pods count against the budget until confirmed gone. Jail and profile
 
 A profile may put a short-lived login in the guest. Every guest process can use or print it.
 Use a login for one site, valid for at most five minutes, and restrict the profile's egress
-to that site. Guest output, job results and artifacts pass through without a search for logins.
+to that site. Guest output and files pass through without a search for logins.
 
 For example, add these keys to a profile that allows `https://site.example` and pins a guest
 image with precondition support.
@@ -227,7 +291,7 @@ records only that it was unused.
 A refusal ends the session. HTTP 200 carries every failure at the failing stage, for example
 
 ```json
-{"outcome":"not_executed","reason":"precondition_failed","preconditions":[{"name":"site","kind":"jwt","stage":"verify","code":"missing","retryable":false}],"truncated":false}
+{"outcome":"not_executed","reason":"precondition_failed","preconditions":[{"name":"site","kind":"jwt","stage":"verify","code":"missing","retryable":false}]}
 ```
 
 Fix `missing`, `wrong_kind`, `oversize`, `malformed`, `duplicate` and `undeclared` in the supplied
@@ -255,7 +319,7 @@ well as `jails.models`. Profiles without preconditions keep the existing default
 
 ### Logins the guest never sees
 
-`POST /v1/sessions/{id}/exec` accepts an `x-dekopon-egress-push` header: `v1.` then unpadded
+`POST /v1/sessions/{profile}.{name}/exec` accepts an `x-dekopon-egress-push` header: `v1.` then unpadded
 base64url JSON, at most 16,384 bytes. Each bearer token in it names a host and exact paths:
 
 ```json
@@ -274,40 +338,30 @@ placeholder, another token, or the placeholder beside a cookie or an `*api-key` 
 carry the VM's files to another account. In the guest, `claude` sends that placeholder for
 `api.anthropic.com` when the command set no login or base URL.
 
-A header that cannot be honoured whole is a 400 `not_executed` whose reason lists every problem, and
+A header that cannot be honoured whole is a 400 `not_executed` whose message lists every problem, and
 no VM boots: a token that names no paths, a token in a form other than `bearer`, cookies, a grant,
 an unknown field, or two tokens for one host and path. There is no `x-dekopon-egress-return` answer.
 
-`GET /v1/sessions/{id}/artifacts` lists `{path, bytes, sha256}` for an already-booted,
-owned session. `GET /v1/sessions/{id}/artifacts/{path}` streams a file with `sha256`,
-`Content-Length` and `Accept-Ranges: bytes` headers. Encode the entire relative path as
-one URL segment (`nested/file.txt` → `nested%2Ffile.txt`). Range is forwarded unchanged;
-C7 supplies 200/206 or 416 with `Content-Range`. Traversal is refused. Listings are capped
-at 1 MiB; one active download per session holds its lease until body completion/drop,
-returning 503 at capacity without blocking listings, other sessions or general API admission. Downloads
-reuse the 30-second C7 HTTP deadline, stream without collecting the file, and refresh
-in-memory activity as chunks pass. Artifact requests do not boot unstarted sessions.
+### Deployment
 
 Deployment also requires a C7-capable `jails.image`, the `vm-runner-jail` service account,
 `smarter-devices/kvm` and `smarter-devices/net_tun` device resources, a writable node image cache, and controller RBAC for pod
-get/list/create/patch/delete and Secret create. Nodes must permit the pod's namespaced
+get/list/create/delete and Secret create. Nodes must permit the pod's namespaced
 IP-forwarding/rp-filter sysctls. Low-port binding uses `ip_unprivileged_port_start=0`, not an
 extra capability. Pods drop ALL capabilities and add only NET_ADMIN/SETUID/SETGID, with
 fsGroup 1000. An owned Secret contains selected profile/shape/telemetry configuration;
 the controller token itself is never copied into the pod. Project `jails.tokenFile` with
 `controllerAudience`; it is reread on every C7 request. Jail readiness uses TCP plus an
 authenticated health check. The 60-second boot window starts at successful init completion,
-not pod creation. Each session also has a line for listings, job reads and downloads up to their
-headers, separate from its commands and with the same eight places, and room for one `Prefer: wait`
-read. A read past either answers 503 and says to send it again. Job cancels and closes join no line.
-The controller holds at most 256 commands and reads and 128 cancels and closes in flight; more wait
-to be admitted, except `Prefer: wait` reads, which answer 503. Health, whoami and session create and
-list are admitted apart from all of these. Credential volumes declare mode 0400.
+not pod creation. The controller holds at most 256 commands and copies and 128 closes in flight; more wait to be
+admitted. A copy out leaves that count when its first byte is sent, and stays one of its VM's four.
+A controller told to stop lets requests finish for 30 seconds, then drops their connections, which
+ends their commands, so replace it when no long command runs.
+Health, whoami and the list of VMs are admitted apart from these. Credential volumes declare mode 0400.
 The jail root filesystem is read-only; runtime files use emptyDir, with a separate 16 MiB
 console volume. Pods have a 60-second termination grace period and request
 `smarter-devices/kvm` and `smarter-devices/net_tun`.
-POST bodies are bounded to 1 MiB minus 64 bytes and 30 seconds; C7 HTTP calls have a
-30-second timeout. Empty argv returns 400 and oversize bodies return 413.
+POST bodies are bounded to 1 MiB minus 64 bytes and 30 seconds.
 
 ## Explicit egress proxy
 
@@ -359,16 +413,16 @@ accepting and drains the bounded workers and final counts before shutting down t
 
 `vm-guest-agent` runs as root inside a Linux guest and serves one length-prefixed JSON request
 per vsock connection on port 1024. Separate connections are served concurrently, with at most 128
-in flight; accepting waits at that bound. Execs run one at a time, alongside listings, reads and
-pings. Exec runs as uid/gid 1000
-with HOME and default cwd `/home/jail`; deadlines kill the process group, and stdout/stderr are
+in flight; accepting waits at that bound. Execs run one at a time, alongside copies and
+pings. Exec runs as uid/gid 1000 with HOME and default cwd `/home/jail`. It ends when its own process
+exits or at its deadline, and the rest of its process group is killed then. stdout/stderr are
 capped at 64 KiB each while excess output is drained. Closing the connection, half-closing its
 write side, or sending any byte after the request frame cancels a queued or running exec and
-suppresses its reply. `/artifacts` must be owned by uid 1000.
-Artifact listing hashes regular files recursively without following symlinks; reads canonicalize
-paths beneath `/artifacts` and open relative to a directory handle, so symlink replacements cannot
-escape between the check and open. Large reads may return fewer bytes than requested to keep base64 and
-its JSON envelope within the 1 MiB frame cap; continue at the returned byte count until `eof`.
+suppresses its reply.
+Each copy is one connection, handed to a child process with uid/gid 1000, so the kernel decides what
+it may open. `{"op":"files.read","path","maxBytes"}` is answered with a `file` frame and then the
+file's bytes, or with a `directory` frame. `{"op":"files.write","path","bytes"}` is answered with
+`ready`, takes that many bytes and answers `written`. A file is hashed only when it is sent.
 A ping returns `{"ok":true}` with a `preconditions` array of installed names when present. Other platforms print `linux only` and exit 2.
 
 ## Guest toolkit
@@ -432,26 +486,21 @@ the amd64 artifact and checks the same identity through the jail's HTTPS proxy.
 ### Paired evaluation (instructions only)
 
 Do not compare inside an existing jail or run this as part of an image build.
-Use two newly named sessions per task/repetition, on an explicitly approved image,
+Use two newly named VMs per task/repetition, on an explicitly approved image,
 with the same profile/shape, model/version, model settings, task text, starting URL,
 egress policy and browser binary. Example setup against an authorized controller
 (`TOKEN`, `CONTROLLER`, `PROFILE`, `TASK_URL` supplied by the operator):
 
 ```sh
 pair=$(date +%s)-$RANDOM
-fresh() {
-  curl --fail-with-body -sS "$CONTROLLER/v1/sessions" \
-    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    -d "$(jq -nc --arg profile "$PROFILE" --arg name "$1" '{profile:$profile,name:$name}')" | jq -er .sessionId
-}
 exec_in() {
-  local session=$1; shift
-  curl --fail-with-body -sS "$CONTROLLER/v1/sessions/$session/exec" \
+  local vm=$1; shift
+  curl --fail-with-body -sS "$CONTROLLER/v1/sessions/$PROFILE.$vm/exec" \
     -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    -d "$(jq -nc --args '{argv:$ARGS.positional,deadlineMs:25000}' -- "$@")"
+    -d "$(jq -nc --args '{argv:$ARGS.positional,deadlineMs:240000}' -- "$@")"
 }
-browse_jail=$(fresh "eval-browse-$pair")
-ab_jail=$(fresh "eval-ab-$pair")
+browse_jail="eval-browse-$pair"
+ab_jail="eval-ab-$pair"
 exec_in "$browse_jail" browse open "$TASK_URL"
 exec_in "$ab_jail" agent-browser open "$TASK_URL"
 exec_in "$ab_jail" agent-browser set viewport 1280 900
@@ -463,13 +512,12 @@ exec_in "$browse_jail" browse reset
 exec_in "$ab_jail" agent-browser close
 ```
 
-Inspect exec responses; if HTTP 202, await the returned controller job via
-`GET /v1/jobs/{jobId}` before continuing. Record each arm's total model input/output
+Inspect each response's `outcome`, `exitCode` and `timedOut` before continuing. Record each arm's total model input/output
 tokens (including retries/tool output), task correctness against the same predefined
 answer rubric, end-to-end wall time, failures, and peak CPU/RSS/scratch usage from
 available resource measurements (mark unavailable values, do not infer them from
 image size). Include model, image digest, Chromium version, shape and repetitions.
-Close each isolated session with `DELETE /v1/sessions/{id}` after its arm or task.
+Close each isolated VM with `DELETE /v1/sessions/$PROFILE.$vm` after its arm or task.
 No evaluation campaign, deployment or release is performed by this change.
 
 ## Release builds
@@ -585,28 +633,16 @@ SIGTERM kills and reaps the VM before flushing telemetry; the pod owns netns/emp
 
 The same process serves gateway DNS, HTTP and HTTPS using the CA supplied to the guest.
 The jail serves `:8080` before boot: authenticated `GET /healthz` returns 503 until the
-guest answers `ping` and the jail checks its exec deadline with a no-op, then 200.
-It also serves `POST /exec {argv, stdin?, deadlineMs}` and
-`GET /jobs/{id}`. Tokens must have audience `vm-runner-jail` and exactly the subject from
-`jails.controllerSubject`; C4's `auth.subjects` grants no jail access. GET admission is
-independent of long-poll exec admission. Guest stdout, stderr and refusal reasons are capped
-at 64 KiB each on a UTF-8 boundary, setting `truncated: true` when cut. A response deadline (0–25000 ms) returns
-202 with a job ID. The guest runs each command for up to 1200 s, or 600 s if the guest
-image only supports the older limit. Jail shutdown ends running work. The jail sends
-each admitted exec once. Transport loss leaves an unknown outcome, never a false success or
-automatic retry. The table retains at most 64 jobs, evicting non-running records first; when all
-slots are active, exec returns
-`{outcome: not_executed, reason: quota}` without sending anything to the guest.
-
-Authenticated `GET /artifacts` lists guest files; `GET /artifacts/{path}` streams bytes with
-a `sha256` header for the whole file. Percent-encode the path parameter, including `/` in
-nested names (for example, `nested%2Fscreenshot.png`). Single byte ranges return 206 with
-`Content-Range`; unsatisfiable byte ranges return 416. Unsupported units and multi-range requests are served in full.
-At most four response bodies stream concurrently, in 64 KiB chunks, with slots released on
-completion or cancellation. Transfers use a one-chunk backpressure channel and share the
-existing 64-worker lifecycle owner with exec. Fetch artifacts after execution finishes: metadata is an
-observation of guest files, not an immutable snapshot. Short or inconsistent chunks fail the
-transfer rather than succeeding with truncation.
+guest answers `ping`, then 200. Tokens must have audience `vm-runner-jail` and exactly the subject
+from `jails.controllerSubject`; C4's `auth.subjects` grants no jail access.
+`POST /exec {argv, stdin?, deadlineMs}` answers when the command ends, or at `deadlineMs` (at most
+240000) with `timedOut: true`. Guest stdout, stderr and refusal reasons are capped
+at 64 KiB each on a UTF-8 boundary, setting `truncated: true` when cut. The jail sends
+each admitted exec once. Transport loss and jail shutdown answer 502, never a false success or
+automatic retry.
+`GET /files?path=…&maxBytes=…` and `PUT /files?path=…` copy one file as [above](#files), over their
+own guest connection, for at most 240 seconds. A refusal is `{"reason":…}` with its status.
+Commands and other requests are admitted apart, 16 of each at once.
 
 The explicit `cargo test --locked --test kvm` target requires the runtime setup above and
 `KVM_GUEST_IMAGE`; ordinary `cargo test` excludes it. On Linux, ordinary `cargo test` needs `tini`

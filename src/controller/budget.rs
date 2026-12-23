@@ -1,4 +1,4 @@
-use super::{Controller, Failure, NotExecuted, NotExecutedOutcome, Session, Work, now};
+use super::{Controller, Session, now};
 use crate::config::Budget;
 use poem_openapi::Object;
 
@@ -13,7 +13,11 @@ pub(crate) struct BudgetUse {
     max_sessions: u32,
 }
 impl BudgetUse {
-    fn of<'a>(budget: &Budget, subject: &str, vms: impl IntoIterator<Item = &'a Session>) -> Self {
+    pub(super) fn of<'a>(
+        budget: &Budget,
+        subject: &str,
+        vms: impl IntoIterator<Item = &'a Session>,
+    ) -> Self {
         let mut used = Self::none(budget);
         for vm in vms {
             used.memory_in_use = used.memory_in_use.saturating_add(vm.memory);
@@ -45,6 +49,12 @@ impl Controller {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct Full {
+    pub(super) message: String,
+    pub(super) sessions_in_use: Option<u64>,
+    pub(super) max_sessions: Option<u32>,
+}
 pub(super) struct Claim<'a> {
     pub(super) budget: &'a Budget,
     pub(super) subject: &'a str,
@@ -56,10 +66,7 @@ impl Claim<'_> {
         !used.caller_is_full() && !used.machine_is_full_for(self.memory)
     }
 
-    pub(super) fn refusal<'a>(
-        &self,
-        vms: impl IntoIterator<Item = &'a Session>,
-    ) -> Option<NotExecuted> {
+    pub(super) fn refusal<'a>(&self, vms: impl IntoIterator<Item = &'a Session>) -> Option<Full> {
         let vms: Vec<_> = vms.into_iter().collect();
         if self.fits(vms.iter().copied()) {
             return None;
@@ -82,12 +89,10 @@ impl Claim<'_> {
         }
         said.push(self.way_on(&vms, now));
         let caller_is_full = used.caller_is_full();
-        Some(NotExecuted {
-            outcome: NotExecutedOutcome::NotExecuted,
-            reason: Failure::Quota,
+        Some(Full {
+            message: said.join(" "),
             sessions_in_use: caller_is_full.then_some(used.sessions_in_use),
             max_sessions: caller_is_full.then_some(used.max_sessions),
-            message: Some(said.join(" ")),
         })
     }
 
@@ -97,7 +102,7 @@ impl Claim<'_> {
             .copied()
             .filter(|vm| vm.is_owned_by(self.subject))
             .collect();
-        own.sort_by_key(|vm| (vm.is_retiring(), vm.work(), vm.last_used(now)));
+        own.sort_by_key(|vm| (vm.is_retiring(), vm.in_use(), vm.last_used(now)));
         let yours = if own.is_empty() {
             "None of them is yours.".to_owned()
         } else {
@@ -108,9 +113,9 @@ impl Claim<'_> {
         let wait = self.wait(vms, now);
         match self.making_room(vms, live) {
             Some(vms) if !vms.is_empty() => {
-                let names: Vec<_> = vms.iter().map(|vm| vm.body.name.as_str()).collect();
-                let cost = if vms.iter().any(|vm| vm.work() != Work::None) {
-                    ", which may end a running command"
+                let names: Vec<_> = vms.iter().map(|vm| full_name(vm)).collect();
+                let cost = if vms.iter().any(|vm| vm.in_use()) {
+                    ", which ends what it is running"
                 } else {
                     ""
                 };
@@ -158,7 +163,7 @@ impl Claim<'_> {
         {
             room_at = ended.ends_at(now);
             let helps = used.machine_is_full_for(self.memory) || ended.is_owned_by(self.subject);
-            after_work |= helps && !ended.is_retiring() && ended.work() != Work::None;
+            after_work |= helps && !ended.is_retiring() && ended.in_use();
         }
         let minutes = room_at.saturating_sub(now).div_ceil(60).max(1);
         if after_work {
@@ -173,18 +178,20 @@ fn vm_count(count: u64) -> String {
     format!("{count} VM{}", if count == 1 { "" } else { "s" })
 }
 
+fn full_name(vm: &Session) -> String {
+    format!("{}.{}", vm.body.profile, vm.body.name)
+}
+
 fn describe(vm: &Session, now: u64) -> String {
-    let name = &vm.body.name;
+    let name = full_name(vm);
     if vm.is_retiring() {
         return format!("{name}, closing");
     }
-    let idle = match vm.idle(now) {
-        seconds @ 0..60 => format!("idle {seconds} s"),
-        seconds => format!("idle {} min", seconds / 60),
-    };
-    match vm.work() {
-        Work::None => format!("{name}, {idle}"),
-        Work::Unread => format!("{name}, {idle}, may be running a command"),
-        Work::Running => format!("{name}, running a command"),
+    if vm.in_use() {
+        return format!("{name}, running a command or a copy");
+    }
+    match vm.idle(now) {
+        seconds @ 0..60 => format!("{name}, idle {seconds} s"),
+        seconds => format!("{name}, idle {} min", seconds / 60),
     }
 }

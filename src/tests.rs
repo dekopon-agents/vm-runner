@@ -1,5 +1,4 @@
 use super::*;
-use crate::controller::SESSION_HEADER;
 mod controller_contracts;
 mod controller_resilience;
 use aws_lc_rs::{
@@ -125,7 +124,7 @@ pub(crate) fn span_attribute<'a>(
     value
 }
 #[tokio::test]
-async fn authenticated_oversized_session_id_is_exported_once_and_capped() {
+async fn a_path_that_names_no_vm_reaches_no_span() {
     use opentelemetry::trace::TracerProvider;
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
@@ -142,9 +141,7 @@ async fn authenticated_oversized_session_id_is_exported_once_and_capped() {
     let client = TestClient::new(endpoint(
         Arc::new(state),
         Arc::new(tokio::sync::Semaphore::new(1)),
-        Arc::new(std::sync::Mutex::new(RequestRollups::new(
-            Origin::Controller,
-        ))),
+        Arc::new(std::sync::Mutex::new(RequestRollups::new())),
     ));
     let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
@@ -154,26 +151,24 @@ async fn authenticated_oversized_session_id_is_exported_once_and_capped() {
         tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("oversized-id"))),
     );
+    let vm = "private-sentinel".repeat(300);
     for request in [
         client
-            .post(format!("/v1/sessions/{}/exec", "a".repeat(5000)))
+            .post(format!("/v1/sessions/{vm}/exec"))
             .body_json(&json!({"argv":["true"],"deadlineMs":1000})),
-        client.get(format!("/v1/sessions/{}/artifacts/file", "a".repeat(5000))),
+        client.get(format!("/v1/sessions/{vm}/files/private-sentinel")),
     ] {
         request
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .with_subscriber(dispatch.clone())
             .await
-            .assert_status(StatusCode::NOT_FOUND);
+            .assert_status(StatusCode::BAD_REQUEST);
     }
     let spans = exporter.get_finished_spans().unwrap();
-    for name in ["vm_runner.exec", "vm_runner.artifact.read"] {
+    for name in ["vm_runner.exec", "vm_runner.copy"] {
         let span = spans.iter().find(|s| s.name == name).unwrap();
-        let value = span_attribute(span, "vm_runner.session_id")
-            .unwrap()
-            .as_str();
-        assert!(value.len() <= 4096 && value.ends_with("…[truncated]"));
+        assert!(!format!("{span:?}").contains("private-sentinel"));
     }
     provider.shutdown().unwrap();
     fixture.tasks.shutdown().await;
@@ -192,9 +187,7 @@ async fn controller_failure_through_error_mapping_emits_request_failed_once_with
         config: Arc::new(fixture.config),
         controller: Some(Arc::new(controller)),
     };
-    let rollups = Arc::new(std::sync::Mutex::new(RequestRollups::new(
-        Origin::Controller,
-    )));
+    let rollups = Arc::new(std::sync::Mutex::new(RequestRollups::new()));
     let client = TestClient::new(endpoint(
         Arc::new(state),
         Arc::new(tokio::sync::Semaphore::new(1)),
@@ -214,7 +207,7 @@ async fn controller_failure_through_error_mapping_emits_request_failed_once_with
             .body_json(&json!({"argv":["true"],"deadlineMs":1000}))
             .send()
             .await
-            .assert_status(StatusCode::NOT_FOUND);
+            .assert_status(StatusCode::BAD_REQUEST);
     }
     .with_subscriber(dispatch)
     .await;
@@ -229,7 +222,7 @@ async fn controller_failure_through_error_mapping_emits_request_failed_once_with
         fields
             .iter()
             .any(|(k, v)| k.as_str() == "http.response.status_code"
-                && *v == opentelemetry::logs::AnyValue::Int(404))
+                && *v == opentelemetry::logs::AnyValue::Int(400))
     );
     assert!(fields.iter().any(|(k, v)| k.as_str() == "http.route"
         && *v == opentelemetry::logs::AnyValue::from("/v1/sessions/{param0}/exec")));
@@ -237,7 +230,7 @@ async fn controller_failure_through_error_mapping_emits_request_failed_once_with
     provider.shutdown().unwrap();
 }
 #[tokio::test]
-async fn session_route_authenticates_and_names_the_session_in_a_header_only_on_create_or_get() {
+async fn a_request_for_a_vm_is_authenticated_and_checked_before_it_reserves_anything() {
     let mut fixture = Fixture::new().await;
     let token = fixture.token(&fixture.claims(), "ec");
     fixture.config.jails = Some(
@@ -268,96 +261,64 @@ async fn session_route_authenticates_and_names_the_session_in_a_header_only_on_c
         config,
         controller: Some(Arc::new(controller.unwrap())),
     };
-    let flights = &state.controller.as_ref().unwrap().flights;
+    let controller = Arc::clone(state.controller.as_ref().unwrap());
+    let flights = &controller.flights;
     let work = flights.admission(&poem::http::Method::POST);
     let every = u32::try_from(work.available_permits()).unwrap();
     let busy = work.acquire_many(every).await.unwrap();
     let client = TestClient::new(endpoint(
         Arc::new(state),
         Arc::new(tokio::sync::Semaphore::new(1)),
-        Arc::new(std::sync::Mutex::new(RequestRollups::new(
-            Origin::Controller,
-        ))),
+        Arc::new(std::sync::Mutex::new(RequestRollups::new())),
     ));
     client.get("/healthz").send().await.assert_status_is_ok();
     drop(busy);
-    client
-        .post("/v1/sessions/absent/exec")
-        .header("Authorization", format!("Bearer {token}"))
-        .body_json(&json!({"argv":["true"],"deadlineMs":25001}))
-        .send()
-        .await
-        .assert_status(StatusCode::BAD_REQUEST);
-    let malformed = client
-        .post("/v1/sessions")
-        .header("Content-Type", "application/json")
-        .body("{")
-        .send()
-        .await;
-    malformed.assert_status(StatusCode::UNAUTHORIZED);
-    assert!(!malformed.0.headers().contains_key(SESSION_HEADER));
-    malformed
-        .assert_json(json!({"error":"unauthorized", "reason":"malformed"}))
-        .await;
-    let response = client
-        .post("/v1/sessions")
-        .body_json(&json!({"profile":"travel"}))
-        .send()
-        .await;
-    response.assert_status(StatusCode::UNAUTHORIZED);
-    assert!(!response.0.headers().contains_key(SESSION_HEADER));
-    let mut named = Vec::new();
-    for status in [StatusCode::CREATED, StatusCode::OK] {
-        let response = client
-            .post("/v1/sessions")
-            .header("Authorization", format!("Bearer {token}"))
-            .body_json(&json!({"profile":"travel"}))
+    let bearer = format!("Bearer {token}");
+    let exec = |vm: &str| client.post(format!("/v1/sessions/{vm}/exec"));
+    let run = json!({"argv":["true"],"deadlineMs":1000});
+    let put = client.put("/v1/sessions/travel.default/files/cart.csv");
+    for request in [exec("travel.default").body_json(&run), put.body("cart")] {
+        let response = request.send().await;
+        response.assert_status(StatusCode::UNAUTHORIZED);
+        response
+            .assert_json(json!({"error":"unauthorized", "reason":"malformed"}))
+            .await;
+    }
+    for (vm, reason, message) in [
+        (
+            "travel",
+            "bad_name",
+            "name a VM {profile}.{name}, such as small.build-1; a name is a-z, 0-9 and -, at most 63 long",
+        ),
+        (
+            "other.default",
+            "bad_profile",
+            "no profile here is named \"other\"; put one the operator configured before the dot",
+        ),
+    ] {
+        let response = exec(vm)
+            .header("Authorization", &bearer)
+            .body_json(&run)
             .send()
             .await;
-        response.assert_status(status);
-        let header: Vec<_> = response
-            .0
-            .headers()
-            .get_all(SESSION_HEADER)
-            .iter()
-            .collect();
-        let [header] = header[..] else {
-            panic!("{header:?}");
-        };
-        let header = header.to_str().unwrap().to_owned();
-        let body = response.json().await;
-        let body = body.value().object();
-        body.get("name").assert_string("default");
-        body.get("sessionId").assert_string(&header);
-        assert_eq!(
-            uuid::Uuid::parse_str(&header).unwrap().get_version(),
-            Some(uuid::Version::SortRand)
-        );
-        named.push(header);
+        response.assert_status(StatusCode::BAD_REQUEST);
+        response
+            .assert_json(json!({"outcome":"not_executed", "reason":reason, "message":message}))
+            .await;
     }
-    assert_eq!(named[0], named[1]);
-    let response = client
-        .post("/v1/sessions")
-        .header("Authorization", format!("Bearer {token}"))
-        .body_json(&json!({"profile":"other"}))
+    let listed = client
+        .get("/v1/sessions")
+        .header("Authorization", &bearer)
         .send()
         .await;
-    response.assert_status(StatusCode::CONFLICT);
-    assert!(!response.0.headers().contains_key(SESSION_HEADER));
-    response
-        .assert_json(json!({"error":"session_profile_conflict"}))
-        .await;
-    let response = client
-        .post("/v1/sessions")
-        .header("Authorization", format!("Bearer {token}"))
-        .body_json(&json!({"profile":"travel", "name":"Bad Name"}))
-        .send()
-        .await;
-    response.assert_status(StatusCode::BAD_REQUEST);
-    assert!(!response.0.headers().contains_key(SESSION_HEADER));
-    response
-        .assert_json(json!({"outcome":"not_executed", "reason":"bad_name"}))
-        .await;
+    listed.assert_status_is_ok();
+    let listed = listed.json().await;
+    listed
+        .value()
+        .object()
+        .get("sessions")
+        .array()
+        .assert_is_empty();
     fixture.tasks.shutdown().await;
 }
 #[test]
@@ -804,7 +765,7 @@ async fn jail_request_records_only_the_matched_route_template() {
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("jail-route")))
         .with(opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&logger));
     let route = poem::Route::new().at(
-        "/v1/sessions/:id/exec",
+        "/v1/sessions/:vm/exec",
         poem::get(poem::endpoint::make(|_| async {
             Ok::<_, poem::Error>("ok")
         })),
@@ -828,7 +789,7 @@ async fn jail_request_records_only_the_matched_route_template() {
     assert_eq!(spans.len(), 1);
     assert_eq!(
         span_attribute(&spans[0], "http.route"),
-        Some(&"/v1/sessions/{id}/exec".into())
+        Some(&"/v1/sessions/{vm}/exec".into())
     );
     assert!(
         spans[0]
@@ -846,7 +807,7 @@ async fn jail_request_records_only_the_matched_route_template() {
             .record
             .attributes_iter()
             .any(|(key, value)| key.as_str() == "http.route"
-                && value == &opentelemetry::logs::AnyValue::from("/v1/sessions/{id}/exec"))
+                && value == &opentelemetry::logs::AnyValue::from("/v1/sessions/{vm}/exec"))
     );
     assert!(
         rollup
@@ -877,7 +838,7 @@ async fn jail_parentless_failure_survives_info_filter_without_path_or_credential
         .with(opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&provider))
         .with(tracing_subscriber::EnvFilter::new("info,vm.exec=info"));
     let route = poem::Route::new().at(
-        "/v1/sessions/:id/exec",
+        "/v1/sessions/:vm/exec",
         poem::get(poem::endpoint::make(|_| async {
             Ok::<_, poem::Error>(
                 poem::Response::builder()
@@ -912,7 +873,7 @@ async fn jail_parentless_failure_survives_info_filter_without_path_or_credential
                 && *v == opentelemetry::logs::AnyValue::Int(401))
     );
     assert!(fields.iter().any(|(k, v)| k.as_str() == "http.route"
-        && *v == opentelemetry::logs::AnyValue::from("/v1/sessions/{id}/exec")));
+        && *v == opentelemetry::logs::AnyValue::from("/v1/sessions/{vm}/exec")));
     assert!(fields.iter().any(|(k, v)| k.as_str() == "telemetry.detail"
         && *v == opentelemetry::logs::AnyValue::from("drip")));
     assert!(!format!("{failures:?}").contains("sentinel"));

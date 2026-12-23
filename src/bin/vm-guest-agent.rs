@@ -1,7 +1,14 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::disallowed_methods))]
 #[cfg(target_os = "linux")]
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some(vm_runner::guest::COPY) {
+        return Ok(vm_runner::guest::copy()?);
+    }
+    tokio::runtime::Runtime::new()?.block_on(serve())
+}
+
+#[cfg(target_os = "linux")]
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let listener =
         tokio_vsock::VsockListener::bind(vsock::VsockAddr::new(vsock::VMADDR_CID_ANY, 1024))?;
     serve_connections(|| async { listener.accept().await.map(|(stream, _)| stream) }).await?;

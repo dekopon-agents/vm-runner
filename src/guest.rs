@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
-    io::{self, Read, Seek},
-    path::{Component, Path, PathBuf},
+    io,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         OnceLock,
@@ -10,9 +10,7 @@ use std::{
     time::Duration,
 };
 
-use aws_lc_rs::digest::{Context, SHA256};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use cap_std::fs::{Dir, File, OpenOptions, OpenOptionsExt};
+use futures_util::{FutureExt, future::FusedFuture};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -25,11 +23,14 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+pub(crate) mod files;
+
 pub(crate) const FRAME_CAP: usize = 1024 * 1024;
-pub(crate) const EXEC_DEADLINE_MS: u32 = 1_200_000;
+const EXEC_DEADLINE_MS: u32 = 1_200_000;
 const OUTPUT_CAP: usize = 64 * 1024;
-// Base64 plus the JSON envelope must fit in one response frame.
-const READ_CAP: u32 = ((FRAME_CAP - 64) / 4 * 3) as u32;
+// What a program that outlives its command holds open is not waited for longer than this.
+const LAST_OUTPUT: Duration = Duration::from_secs(1);
+const LEAVE_GROUP: Duration = Duration::from_millis(250);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -41,12 +42,6 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("invalid exec arguments")]
     InvalidExec,
-    #[error("artifact path escapes root")]
-    PathEscape,
-    #[error("artifact is not a regular file")]
-    NotFile,
-    #[error("invalid artifact read length")]
-    InvalidLength,
 }
 
 impl Error {
@@ -56,9 +51,6 @@ impl Error {
             Self::Json(_) => "invalid_request",
             Self::Io(_) => "io",
             Self::InvalidExec => "invalid_exec",
-            Self::PathEscape => "path_escape",
-            Self::NotFile => "not_file",
-            Self::InvalidLength => "invalid_length",
         }
     }
 }
@@ -74,16 +66,14 @@ pub(crate) enum Request {
         env: Option<BTreeMap<String, String>>,
         cwd: Option<PathBuf>,
     },
-    #[serde(rename = "artifacts.list")]
-    List,
-    #[serde(rename = "artifacts.read")]
-    Read {
-        path: PathBuf,
-        offset: u64,
-        len: u32,
-    },
     #[serde(rename = "ping")]
     Ping,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Incoming {
+    Copy(files::Copy),
+    Request(Request),
 }
 
 #[derive(Serialize)]
@@ -93,11 +83,6 @@ enum Response {
     Refused {
         outcome: &'static str,
         reason: &'static str,
-    },
-    List(Vec<Artifact>),
-    Read {
-        data: String,
-        eof: bool,
     },
     Pong {
         ok: bool,
@@ -123,31 +108,32 @@ struct Executed {
     memory_peak_bytes: Option<u64>,
 }
 
-#[derive(Serialize)]
-struct Artifact {
-    path: String,
-    bytes: u64,
-    sha256: String,
-}
-
 struct Guest {
-    artifacts: PathBuf,
     home: PathBuf,
     identity: Option<(u32, u32)>,
     exec: Mutex<()>,
+    copies: files::Worker,
 }
 
 pub async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), Error> {
     static GUEST: OnceLock<Guest> = OnceLock::new();
     GUEST
         .get_or_init(|| Guest {
-            artifacts: "/artifacts".into(),
             home: "/home/jail".into(),
             identity: Some((1000, 1000)),
             exec: Mutex::new(()),
+            copies: files::Worker {
+                program: "/usr/local/bin/vm-guest-agent".into(),
+                args: &[COPY],
+            },
         })
         .serve(stream)
         .await
+}
+
+pub const COPY: &str = "copy";
+pub fn copy() -> Result<(), Error> {
+    files::work()
 }
 
 async fn installed(path: &Path) -> io::Result<Vec<String>> {
@@ -177,7 +163,13 @@ impl Guest {
     async fn serve(&self, mut stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), Error> {
         let bytes = read_frame(&mut stream).await?;
         let result = match serde_json::from_slice(&bytes) {
-            Ok(request) => {
+            Ok(Incoming::Copy(copy)) => {
+                return self
+                    .copies
+                    .copy(&copy, &self.home, self.identity, stream)
+                    .await;
+            }
+            Ok(Incoming::Request(request)) => {
                 self.dispatch(request, async {
                     let _closed = stream.read_u8().await;
                 })
@@ -250,125 +242,12 @@ impl Guest {
                 .await
                 .map(|result| result.map(Response::Exec))
             }
-            Request::List => self.artifacts(list).await.map(Some),
-            Request::Read { path, offset, len } => self
-                .artifacts(move |root| read(root, &path, offset, len))
-                .await
-                .map(Some),
             Request::Ping => Ok(Some(Response::Pong {
                 ok: true,
                 preconditions: installed(Path::new("/run/preconditions")).await?,
             })),
         }
     }
-
-    async fn artifacts(
-        &self,
-        operation: impl FnOnce(&Dir) -> Result<Response, Error> + Send + 'static,
-    ) -> Result<Response, Error> {
-        let path = self.artifacts.clone();
-        tokio::task::spawn_blocking(move || {
-            let root = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
-            operation(&root)
-        })
-        .await
-        .map_err(io::Error::other)?
-    }
-}
-
-fn confined_error(error: io::Error) -> Error {
-    if error.kind() == io::ErrorKind::PermissionDenied {
-        Error::PathEscape
-    } else {
-        Error::Io(error)
-    }
-}
-
-fn open_artifact(root: &Dir, path: &Path) -> Result<File, Error> {
-    if path
-        .components()
-        .any(|part| !matches!(part, Component::Normal(_)))
-    {
-        return Err(Error::PathEscape);
-    }
-    // Resolve beneath the open root atomically; a separate canonicalize/check races with renames.
-    let file = root
-        .open_with(
-            path,
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32),
-        )
-        .map_err(confined_error)?;
-    if !file.metadata()?.is_file() {
-        return Err(Error::NotFile);
-    }
-    Ok(file)
-}
-
-fn read(root: &Dir, path: &Path, offset: u64, len: u32) -> Result<Response, Error> {
-    if len > FRAME_CAP as u32 {
-        return Err(Error::InvalidLength);
-    }
-    let mut file = open_artifact(root, path)?;
-    let size = file.metadata()?.len();
-    file.seek(io::SeekFrom::Start(offset))?;
-    let mut data = Vec::new();
-    file.take(u64::from(len.min(READ_CAP)))
-        .read_to_end(&mut data)?;
-    Ok(Response::Read {
-        eof: offset.saturating_add(data.len() as u64) >= size,
-        data: STANDARD.encode(data),
-    })
-}
-
-fn list(root: &Dir) -> Result<Response, Error> {
-    let mut directories = vec![(PathBuf::new(), root.entries()?)];
-    let mut artifacts = Vec::new();
-    let mut encoded_size = 2;
-    while let Some((parent, directory)) = directories.last_mut() {
-        let Some(entry) = directory.next() else {
-            directories.pop();
-            continue;
-        };
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let relative = parent.join(entry.file_name());
-        if kind.is_dir() {
-            let directory = root.read_dir(&relative).map_err(confined_error)?;
-            directories.push((relative, directory));
-        } else if kind.is_file() {
-            let mut file = open_artifact(root, &relative)?;
-            let mut hash = Context::new(&SHA256);
-            let mut bytes = 0;
-            let mut buffer = [0; 8192];
-            loop {
-                let n = file.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                hash.update(&buffer[..n]);
-                bytes += n as u64;
-            }
-            let artifact = Artifact {
-                path: relative.to_string_lossy().into_owned(),
-                bytes,
-                sha256: hash
-                    .finish()
-                    .as_ref()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect(),
-            };
-            encoded_size += serde_json::to_vec(&artifact)?.len() + 1;
-            if encoded_size > FRAME_CAP {
-                return Err(Error::FrameTooLarge);
-            }
-            artifacts.push(artifact);
-        }
-    }
-    artifacts.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Response::List(artifacts))
 }
 
 pub(crate) async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, Error> {
@@ -395,6 +274,13 @@ pub(crate) async fn write_frame(
 
 struct ProcessGroup(Option<Pid>);
 impl ProcessGroup {
+    // `setsid -f` exits before the program it forked has left this group.
+    async fn settle(&self) {
+        let until = Instant::now() + LEAVE_GROUP;
+        while self.0.is_some_and(|group| kill(group, None).is_ok()) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     fn kill(&mut self) -> io::Result<()> {
         if let Some(pid) = self.0.take() {
             match kill(pid, Signal::SIGKILL) {
@@ -547,8 +433,8 @@ async fn execute(
         .ok_or_else(|| io::Error::other("missing stderr"))?;
     let mut out = Output::default();
     let mut err = Output::default();
-    let work = async {
-        tokio::try_join!(child.wait(), out.drain(stdout), err.drain(stderr), async {
+    let pipes = async {
+        tokio::try_join!(out.drain(stdout), err.drain(stderr), async {
             if let Some(input) = input
                 && let Err(error) = stdin.write_all(input.as_bytes()).await
                 && error.kind() != io::ErrorKind::BrokenPipe
@@ -558,32 +444,53 @@ async fn execute(
             drop(stdin);
             Ok(())
         })
+        .map(drop)
     };
-    let result = tokio::select! {
-        biased;
-        () = disconnected => None,
-        result = timeout(Duration::from_millis(u64::from(deadline_ms)), work) => Some(result),
-    };
-    let ended = match result {
-        Some(Ok(Ok((status, (), (), ())))) => {
-            use std::os::unix::process::ExitStatusExt;
-            Ok(Some((
-                status
-                    .code()
-                    .unwrap_or_else(|| -status.signal().unwrap_or(1)),
-                false,
-            )))
-        }
-        failure => {
-            async {
-                group.kill()?;
-                child.kill().await?;
-                if let Some(Ok(Err(error))) = failure {
-                    return Err(error);
+    // The command ends when its own process does, whatever still holds its output open.
+    let ended = {
+        let pipes = pipes.fuse();
+        tokio::pin!(pipes);
+        let exit = async {
+            loop {
+                tokio::select! {
+                    status = child.wait() => return status,
+                    piped = &mut pipes, if !pipes.is_terminated() => piped?,
                 }
-                Ok::<_, io::Error>(failure.map(|_| (-9, true)))
             }
-            .await
+        };
+        let result = tokio::select! {
+            biased;
+            () = disconnected => None,
+            result = timeout(Duration::from_millis(u64::from(deadline_ms)), exit) => Some(result),
+        };
+        match result {
+            Some(Ok(Ok(status))) => {
+                use std::os::unix::process::ExitStatusExt;
+                // The rest of its group goes now, and only a program started with setsid is left.
+                let last = async {
+                    group.settle().await;
+                    group.kill()?;
+                    if pipes.is_terminated() {
+                        return Ok(());
+                    }
+                    timeout(LAST_OUTPUT, pipes).await.unwrap_or(Ok(()))
+                };
+                last.await.map(|()| {
+                    let code = status.code();
+                    Some((code.unwrap_or_else(|| -status.signal().unwrap_or(1)), false))
+                })
+            }
+            failure => {
+                async {
+                    group.kill()?;
+                    child.kill().await?;
+                    if let Some(Ok(Err(error))) = failure {
+                        return Err(error);
+                    }
+                    Ok::<_, io::Error>(failure.map(|_| (-9, true)))
+                }
+                .await
+            }
         }
     };
     let duration = start.elapsed();

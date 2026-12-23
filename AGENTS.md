@@ -28,17 +28,20 @@ the design; read the section your change touches.
   the guest's placeholder, on the host and exact paths the push names. It lives in the jail's memory
   and never reaches the guest, a response, a log or a span.
 - A profile may put a short-lived login in the guest. Every guest process can use or print it.
-  Keep values out of runner telemetry, responses, pod specs and Secrets. Guest output and artifacts
+  Keep values out of runner telemetry, responses, pod specs and Secrets. Guest output and files
   pass through unchanged. The image pins every download by version and per-arch sha256.
 
 ## Build and verify
 
 A PR passes `Test (ubuntu-24.04)`, `Test (ubuntu-24.04-arm)`, `Image (…)`, `OTLP conformance`,
 `kvm`, `Guest (…)` and `KVM PR guest` (after successful PR Guest builds, the amd64 PR-built artifact with a local fake) before merge.
-`KVM PR guest` checks two precondition files on guest tmpfs with its first command. It requires
-at least one artifact listing after observing the recording job running
-and before observing its terminal result; every sampled entry must match the final listing. It also
-cancels one command and hangs up on another, and requires both to end with their files kept.
+`KVM PR guest` checks two precondition files on guest tmpfs with its first command. It lists
+`/artifacts` at least once while each recording command runs, and every sampled entry must match the final
+listing. One command must run for 200 seconds and answer once. One is ended at its time limit and one
+by its caller hanging up after 5 seconds, and both must leave their files and free the VM. Only a
+program started with `setsid` may outlive its command. 8 MiB of random bytes must go in and out
+unchanged, an interrupted copy must leave the old file, and paths, `..` and links that lead outside the
+guest user's reach must be refused.
 Both Guest builds check a two-minute recording, a subtitled 5× clip, frames during page loads
 and after a popup closes, browser loss and a full scratch disk. KVM PR guest reports
 encode time and sampled memory use for a five-minute recording on 1 vCPU and 512 MiB. Run `Test`'s steps before a push (Linux, with `tini` installed):

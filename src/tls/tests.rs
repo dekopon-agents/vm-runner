@@ -107,7 +107,7 @@ async fn controller_listeners_tell_a_request_that_its_client_hung_up() {
                 let events = events.clone();
                 async move {
                     let caller = request.extensions().get::<crate::caller::Caller>().unwrap();
-                    assert!(!caller.hung_up());
+                    assert!(caller.disconnected().now_or_never().is_none());
                     events.send("started").await.unwrap();
                     caller.disconnected().await;
                     events.send("hung up").await.unwrap();

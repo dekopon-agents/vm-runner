@@ -21,9 +21,6 @@ impl Caller {
         let (connected, caller) = watch::channel(());
         (connected, Self(caller))
     }
-    pub(crate) fn hung_up(&self) -> bool {
-        self.0.has_changed().is_err()
-    }
     pub(crate) async fn disconnected(&self) {
         let mut caller = self.0.clone();
         while caller.changed().await.is_ok() {}

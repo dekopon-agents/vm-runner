@@ -62,8 +62,7 @@ async fn precondition_refusals_list_all_failures_before_creating_a_pod() {
             ("extra", "undeclared", false),
         ),
     ] {
-        let id = f.session();
-        let url = format!("/v1/sessions/{id}/exec");
+        let url = format!("/v1/sessions/{VM}/exec");
         let encoded = header(&entries);
         client
             .post(&url)
@@ -85,8 +84,8 @@ async fn precondition_refusals_list_all_failures_before_creating_a_pod() {
             .await;
         response.assert_status_is_ok();
         let failures = [first,second].map(|(name,code,retryable)|json!({"name":name,"kind":"jwt","stage":"verify","code":code,"retryable":retryable}));
-        response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","preconditions":failures,"truncated":false})).await;
-        assert!(f.controller.session(SUBJECT, &id).is_err());
+        response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","preconditions":failures})).await;
+        assert!(f.controller.sessions.lock().unwrap().is_empty());
         assert!(f.captured.lock().unwrap().is_empty());
         assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     }
@@ -141,7 +140,7 @@ async fn preconditions_are_only_sent_to_a_waiting_jail_even_after_recovery() {
             "/exec" => {
                 assert_eq!(count.load(Ordering::SeqCst), 1);
                 assert!(request.header(HEADER).is_none());
-                poem::web::Json(json!({"outcome":"executed","exitCode":0,"stdout":"","stderr":"","truncated":false})).into_response()
+                poem::web::Json(json!({"outcome":"executed","exitCode":0,"stdout":"","stderr":"","truncated":false,"timedOut":false})).into_response()
             }
             _ => panic!("unexpected jail request"),
         };
@@ -154,7 +153,7 @@ async fn preconditions_are_only_sent_to_a_waiting_jail_even_after_recovery() {
     )
     .await;
     configure(&mut f);
-    let session = f.session();
+    let session = f.reserved("default");
     id.set(session.clone()).unwrap();
     let client = TestClient::new(f.api_endpoint(&auth).await).default_header(
         "Authorization",
@@ -178,14 +177,14 @@ async fn preconditions_are_only_sent_to_a_waiting_jail_even_after_recovery() {
             delivered.store(0, Ordering::SeqCst);
         }
         let response = client
-            .post(format!("/v1/sessions/{session}/exec"))
+            .post(format!("/v1/sessions/{VM}/exec"))
             .header(HEADER, value)
             .body_json(&exec())
             .send()
             .with_subscriber(dispatch.clone())
             .await;
         response.assert_status_is_ok();
-        response.assert_json(json!({"outcome":"executed","exitCode":0,"stdout":"","stderr":"","truncated":false})).await;
+        response.assert_json(json!({"outcome":"executed","exitCode":0,"stdout":"","stderr":"","truncated":false,"timedOut":false})).await;
         assert_eq!(delivered.load(Ordering::SeqCst), 1);
     }
     {
@@ -269,13 +268,13 @@ async fn preconditions_that_age_during_fetch_or_fail_delivery_retire_without_exe
         )
         .await;
         configure(&mut f);
-        let session = f.session();
+        let session = f.reserved("default");
         id.set(session.clone()).unwrap();
         let client = TestClient::new(f.api_endpoint(&auth).await);
         let exp = now() + if slow { 32 } else { 180 };
         let wire = header(&json!([entry("one", exp), entry("two", now() + 180)]));
         let response = client
-            .post(format!("/v1/sessions/{session}/exec"))
+            .post(format!("/v1/sessions/{VM}/exec"))
             .header(
                 "Authorization",
                 format!("Bearer {}", auth.token(&auth.claims(), "ec")),
@@ -298,14 +297,13 @@ async fn preconditions_that_age_during_fetch_or_fail_delivery_retire_without_exe
                 json!({"name":"two","kind":"jwt","stage":"deliver","code":code,"retryable":true}),
             );
         }
-        response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","truncated":false,"preconditions":failures})).await;
+        response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","preconditions":failures})).await;
         let lines = records(file);
         assert_eq!(lines.matches("preconditions failed").count(), 1);
         assert_eq!(lines.matches(code).count(), failures.len());
         assert_eq!(posts.load(Ordering::SeqCst), usize::from(!slow));
         assert_eq!(f.captured.lock().unwrap().len(), 2);
-        assert_eq!(f.patches.load(Ordering::SeqCst), 0);
-        assert!(f.controller.session(SUBJECT, &session).is_err());
+        assert!(f.controller.current(&session).is_err());
         f.tasks.shutdown().await;
     }
     auth.tasks.shutdown().await;
@@ -314,18 +312,22 @@ async fn preconditions_that_age_during_fetch_or_fail_delivery_retire_without_exe
 #[tokio::test]
 async fn an_unconfigured_profile_ignores_even_a_malformed_precondition_header() {
     let mut f = Fixture::new().await;
-    let id = f.session();
+    let mut auth = crate::tests::Fixture::new().await;
     let (dispatch, file) = capture();
-    let mut headers = hyper::HeaderMap::new();
-    headers.insert(HEADER, "invalid".parse().unwrap());
-    let (_connected, caller) = Caller::connect();
-    let response = f
-        .controller
-        .submit(SUBJECT, &id, &exec(), &headers, &caller, Duration::ZERO)
+    let client = TestClient::new(f.api_endpoint(&auth).await);
+    let response = client
+        .post(format!("/v1/sessions/{VM}/exec"))
+        .header(
+            "Authorization",
+            format!("Bearer {}", auth.token(&auth.claims(), "ec")),
+        )
+        .header(HEADER, "invalid")
+        .body_json(&exec())
+        .send()
         .with_subscriber(dispatch)
-        .await
-        .unwrap();
-    assert!(matches!(response, ExecResponse::Pending(_)));
+        .await;
+    response.assert_status_is_ok();
+    auth.tasks.shutdown().await;
     assert_eq!(records(file).matches("unused preconditions").count(), 1);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     f.tasks.shutdown().await;
@@ -368,9 +370,8 @@ async fn preconditions_require_objects_and_collect_independent_faults_before_pod
             ],
         ),
     ] {
-        let id = f.session();
         let response = client
-            .post(format!("/v1/sessions/{id}/exec"))
+            .post(format!("/v1/sessions/{VM}/exec"))
             .header(HEADER, header(&json!([bad, two])))
             .body_json(&exec())
             .send()
@@ -380,8 +381,8 @@ async fn preconditions_require_objects_and_collect_independent_faults_before_pod
         let failures: Vec<_> = expected.into_iter().map(|(name,code)| json!({
             "name":name,"kind":"jwt","stage":"verify","code":code,"retryable":code=="expires_too_soon"
         })).collect();
-        response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","preconditions":failures,"truncated":false})).await;
-        assert!(f.controller.session(SUBJECT, &id).is_err());
+        response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","preconditions":failures})).await;
+        assert!(f.controller.sessions.lock().unwrap().is_empty());
     }
     f.tasks.shutdown().await;
     auth.tasks.shutdown().await;
@@ -402,11 +403,10 @@ async fn precondition_termination_details_identify_only_unconfirmed_files() {
             "state":{"terminated":{"exitCode":1,"message":message}}
         }]}));
         let client = TestClient::new(f.api_endpoint(&auth).await);
-        let id = f.session();
         let exp = now() + 180;
         let (dispatch, file) = capture();
         let response = client
-            .post(format!("/v1/sessions/{id}/exec"))
+            .post(format!("/v1/sessions/{VM}/exec"))
             .header(
                 "Authorization",
                 format!("Bearer {}", auth.token(&auth.claims(), "ec")),
@@ -424,7 +424,8 @@ async fn precondition_termination_details_identify_only_unconfirmed_files() {
         if names.is_empty() {
             response
                 .assert_json(
-                    json!({"outcome":"not_executed","reason":"boot_failure","truncated":false}),
+                    json!({"outcome":"not_executed","reason":"boot_failure",
+                        "message":"the VM did not start (pod terminated); send it again, and tell the operator if it fails twice"}),
                 )
                 .await;
             assert!(!lines.contains("preconditions failed"));
@@ -432,13 +433,137 @@ async fn precondition_termination_details_identify_only_unconfirmed_files() {
             let failures: Vec<_> = names.iter().map(|name| json!({
                 "name":name,"kind":"jwt","stage":"deliver","code":"deliver_io","retryable":true
             })).collect();
-            response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","preconditions":failures,"truncated":false})).await;
+            response.assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","preconditions":failures})).await;
             assert_eq!(lines.matches("preconditions failed").count(), 1);
             assert_eq!(lines.matches("deliver_io").count(), names.len());
         }
         assert_eq!(f.calls.load(Ordering::SeqCst), 0);
-        assert!(f.controller.session(SUBJECT, &id).is_err());
+        assert!(
+            f.controller
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .all(Session::is_retiring)
+        );
         f.tasks.shutdown().await;
     }
+    auth.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_copy_in_that_would_need_a_login_to_start_its_vm_starts_nothing_and_names_the_way() {
+    let mut auth = crate::tests::Fixture::new().await;
+    let mut f = Fixture::new().await;
+    configure(&mut f);
+    let client = TestClient::new(f.api_endpoint(&auth).await).default_header(
+        "Authorization",
+        format!("Bearer {}", auth.token(&auth.claims(), "ec")),
+    );
+    let put = async || {
+        client
+            .put(format!("/v1/sessions/{VM}/files/cart.csv"))
+            .header("Content-Length", 4)
+            .body("cart")
+            .send()
+            .await
+    };
+    for reserved in [false, true] {
+        if reserved {
+            f.reserved("default");
+        }
+        let refused = put().await;
+        refused.assert_status(StatusCode::CONFLICT);
+        refused
+            .assert_json(json!({"outcome":"not_executed","reason":"needs_command",
+                "message":"this VM needs a login to start and a copy cannot carry one; run a command in it first, then copy"}))
+            .await;
+        assert_eq!(
+            f.controller.sessions.lock().unwrap().len(),
+            usize::from(reserved)
+        );
+        assert!(f.captured.lock().unwrap().is_empty());
+    }
+    f.tasks.shutdown().await;
+    auth.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_copy_to_a_vm_that_waits_for_its_login_keeps_the_vm_and_a_command_then_starts_it() {
+    let mut auth = crate::tests::Fixture::new().await;
+    let mut claims = auth.claims();
+    claims["sub"] = json!("system:serviceaccount:runner:controller");
+    claims["aud"] = json!(["vm-runner-jail"]);
+    let id = Arc::new(OnceLock::<String>::new());
+    let session = Arc::clone(&id);
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&delivered);
+    let jail = poem::endpoint::make(move |request: poem::Request| {
+        let session = session.get().unwrap().clone();
+        let response = match request.uri().path() {
+            "/healthz" if count.load(Ordering::SeqCst) == 0 => poem::Response::builder()
+                .header(SESSION, session)
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(WAITING),
+            "/healthz" => poem::Response::builder().header(SESSION, session).body("ok"),
+            "/preconditions" => {
+                count.fetch_add(1, Ordering::SeqCst);
+                ().into_response()
+            }
+            "/exec" => poem::web::Json(json!({"outcome":"executed","exitCode":0,"stdout":"","stderr":"","truncated":false,"timedOut":false})).into_response(),
+            path => panic!("unexpected jail request: {path}"),
+        };
+        async move { response }
+    });
+    let mut f = Fixture::with_jail(
+        jail.map_to_response().boxed(),
+        auth.token(&claims, "ec"),
+        auth.config.auth.clone(),
+    )
+    .await;
+    configure(&mut f);
+    let key = f.reserved("default");
+    id.set(key).unwrap();
+    let expiry = now() + 180;
+    let login = header(&json!([entry("one", expiry), entry("two", expiry)]));
+    let bearer = format!("Bearer {}", auth.token(&auth.claims(), "ec"));
+    let client = TestClient::new(f.api_endpoint(&auth).await)
+        .default_header("Authorization", bearer.clone());
+    let command = async |client: &TestClient<_>| {
+        let sent = client
+            .post(format!("/v1/sessions/{VM}/exec"))
+            .header(HEADER, &login);
+        let response = sent.body_json(&exec()).send().await;
+        response.assert_status_is_ok();
+        response
+            .json()
+            .await
+            .value()
+            .object()
+            .get("outcome")
+            .assert_string("executed");
+    };
+    command(&client).await;
+    f.restart().await;
+    delivered.store(0, Ordering::SeqCst);
+    let client =
+        TestClient::new(f.api_endpoint(&auth).await).default_header("Authorization", bearer);
+    let path = format!("/v1/sessions/{VM}/files/cart.csv");
+    for copy in [
+        client.get(&path),
+        client.put(&path).header("Content-Length", 4).body("cart"),
+    ] {
+        let refused = copy.send().await;
+        refused.assert_status(StatusCode::CONFLICT);
+        refused
+            .assert_json(json!({"outcome":"not_executed","reason":"needs_command",
+                "message":"this VM needs a login to start and a copy cannot carry one; run a command in it first, then copy"}))
+            .await;
+    }
+    assert_eq!(delivered.load(Ordering::SeqCst), 0);
+    command(&client).await;
+    assert_eq!(delivered.load(Ordering::SeqCst), 1);
+    assert_eq!(f.captured.lock().unwrap().len(), 2, "one pod, one Secret");
+    f.tasks.shutdown().await;
     auth.tasks.shutdown().await;
 }

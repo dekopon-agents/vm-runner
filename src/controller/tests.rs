@@ -39,7 +39,7 @@ pub(crate) fn pod() -> Value {
         "name":"jail-rebuilt", "creationTimestamp":"2026-09-25T00:00:00Z",
         "labels":{"vm-runner/session":"019591f2-439b-7000-8000-000000000001", "vm-runner/profile":"travel",
         "vm-runner/subject-hash":subject_hash("system:serviceaccount:dekopon:default")},
-        "annotations":{"vm-runner/subject":"system:serviceaccount:dekopon:default", "vm-runner/name":"default", "vm-runner/created":"100", "vm-runner/active":"200"}
+        "annotations":{"vm-runner/subject":"system:serviceaccount:dekopon:default", "vm-runner/name":"default", "vm-runner/created":"100"}
     }, "spec":{"containers":[{"name":"jail", "image":"runner@sha256:abc", "resources":{"limits":{"memory":"1152Mi"}}}]},
     "status":{"phase":"Running", "podIP":"127.0.0.1"}})
 }
@@ -62,14 +62,21 @@ pub(crate) async fn setup(items: Vec<Value>) -> (Controller, Mock) {
             json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":items})
         )
     );
-    (controller.unwrap(), mock)
+    let controller = controller.unwrap();
+    // The clock these tests hand the reaper starts at 0.
+    for session in controller.sessions.lock().unwrap().values_mut() {
+        session.active = 200;
+    }
+    (controller, mock)
 }
-fn create(profile: &str, name: Option<&str>) -> Create {
-    Create {
-        profile: profile.into(),
-        name: name.map(str::to_owned),
+impl Controller {
+    // What a command does before it starts anything; the key of the VM's entry.
+    fn create(&self, subject: &str, vm: &str) -> Result<String, proxy::Error> {
+        let mut sessions = self.sessions.lock().unwrap();
+        self.find_or_reserve(&mut sessions, subject, vm, proxy::Use::Command)
     }
 }
+const VM: &str = "travel.default";
 const SUBJECT_VALUE: &str = "system:serviceaccount:dekopon:default";
 const POD_PATH: &str = "/api/v1/namespaces/jails/pods/jail-rebuilt";
 
@@ -87,9 +94,7 @@ async fn session_client(
     poem::test::TestClient::new(crate::endpoint(
         Arc::new(state),
         Arc::new(tokio::sync::Semaphore::new(1)),
-        Arc::new(Mutex::new(crate::RequestRollups::new(
-            crate::Origin::Controller,
-        ))),
+        Arc::new(Mutex::new(crate::RequestRollups::new())),
     ))
 }
 
@@ -146,13 +151,8 @@ async fn controller_telemetry_round_trips_into_strict_jail_config() {
         )
     );
     let controller = controller.unwrap();
-    let Created::New(Json(body), _) = controller
-        .create(SUBJECT_VALUE, create("travel", None))
-        .unwrap()
-    else {
-        panic!("new session")
-    };
-    let (_, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
+    let key = controller.create(SUBJECT_VALUE, VM).unwrap();
+    let session = controller.current(&key).unwrap();
     let (_, secret) = controller.manifests(&session, "jail-test").await.unwrap();
     let files = secret.data.unwrap();
     let jail: Config = serde_yaml_ng::from_slice(&files["config.json"].0).unwrap();
@@ -362,17 +362,9 @@ async fn until_boot_returns<T>(
 #[tokio::test]
 async fn a_rejected_pod_create_ends_the_session_as_a_boot_failure_and_frees_its_name() {
     let (controller, mut mock, _files) = cold_setup().await;
-    let Created::New(Json(body), _) = controller
-        .create(SUBJECT_VALUE, create("travel", None))
-        .unwrap()
-    else {
-        panic!("new session")
-    };
-    let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
-    let pod_path = format!(
-        "/api/v1/namespaces/jails/pods/vm-runner-{}",
-        body.session_id
-    );
+    let key = controller.create(SUBJECT_VALUE, VM).unwrap();
+    let session = controller.current(&key).unwrap();
+    let pod_path = format!("/api/v1/namespaces/jails/pods/vm-runner-{}", key);
     let result = until_boot_returns(controller.boot(&key, &session), async {
         let (request, send) = mock.next_request().await.unwrap();
         assert_eq!(request.method(), "POST");
@@ -385,13 +377,8 @@ async fn a_rejected_pod_create_ends_the_session_as_a_boot_failure_and_frees_its_
     .await;
     assert!(matches!(result, Err(super::proxy::Error::Boot(_))));
     assert!(controller.sessions.lock().unwrap().is_empty());
-    let Created::New(Json(again), _) = controller
-        .create(SUBJECT_VALUE, create("travel", None))
-        .unwrap()
-    else {
-        panic!("new session")
-    };
-    assert_ne!(again.session_id, body.session_id);
+    let again = controller.create(SUBJECT_VALUE, VM).unwrap();
+    assert_ne!(again, key);
 }
 
 fn status_response(status: u16, body: &Value) -> hyper::Response<kube::client::Body> {
@@ -425,16 +412,9 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
             .budget
             .per_caller
             .running = std::num::NonZeroU32::MIN;
-        let Created::New(Json(body), _) =
-            controller.create(LIMITED, create("travel", None)).unwrap()
-        else {
-            panic!("new session")
-        };
-        let (key, session) = controller.session(LIMITED, &body.session_id).unwrap();
-        let pod_path = format!(
-            "/api/v1/namespaces/jails/pods/vm-runner-{}",
-            body.session_id
-        );
+        let key = controller.create(LIMITED, VM).unwrap();
+        let session = controller.current(&key).unwrap();
+        let pod_path = format!("/api/v1/namespaces/jails/pods/vm-runner-{}", key);
         tokio::time::pause();
         let before = tokio::time::Instant::now();
         let result = until_boot_returns(controller.boot(&key, &session), async {
@@ -468,9 +448,8 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
             "{answer:?}"
         );
         assert!(matches!(
-            controller.create(LIMITED, create("travel", None)).unwrap(),
-            Created::Refused(Json(NotExecuted {
-                reason: Failure::Quota,
+            controller.create(LIMITED, VM),
+            Err(proxy::Error::Quota(crate::controller::budget::Full {
                 sessions_in_use: Some(1),
                 ..
             }))
@@ -484,7 +463,7 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
             "a wall-clock jump must not end the hold"
         );
         let mut late = pod();
-        late["metadata"]["name"] = json!(format!("vm-runner-{}", body.session_id));
+        late["metadata"]["name"] = json!(format!("vm-runner-{}", key));
         let deleted = std::cell::Cell::new(false);
         until_boot_returns(controller.reap(now()), async {
             reply(&mut mock, "GET", &pod_path, late.clone()).await;
@@ -510,12 +489,8 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
         tokio::join!(controller.reap(now()), gone(&mut mock, "GET", &pod_path));
         assert!(controller.sessions.lock().unwrap().is_empty());
         assert!(mock.poll_request().is_pending());
-        let Created::New(Json(again), _) =
-            controller.create(LIMITED, create("travel", None)).unwrap()
-        else {
-            panic!("new session")
-        };
-        assert_ne!(again.session_id, body.session_id);
+        let again = controller.create(LIMITED, VM).unwrap();
+        assert_ne!(again, key);
         tokio::time::resume();
     }
 }
@@ -585,23 +560,15 @@ async fn a_pod_create_answered_with_a_gateway_timeout_is_not_resent_and_holds_th
     let controller = Controller::new(config, kube::Config::new(url.parse().unwrap()))
         .await
         .unwrap();
-    let Created::New(Json(body), _) = controller
-        .create(SUBJECT_VALUE, create("travel", None))
-        .unwrap()
-    else {
-        panic!("new session")
-    };
-    let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
+    let key = controller.create(SUBJECT_VALUE, VM).unwrap();
+    let session = controller.current(&key).unwrap();
     let result = controller.boot(&key, &session).await;
     server.abort();
     assert!(matches!(
         result,
         Err(super::proxy::Error::Boot("pod create failed"))
     ));
-    let pod_path = format!(
-        "/api/v1/namespaces/jails/pods/vm-runner-{}",
-        body.session_id
-    );
+    let pod_path = format!("/api/v1/namespaces/jails/pods/vm-runner-{}", key);
     assert_eq!(
         *requests.lock().unwrap(),
         [
@@ -648,17 +615,9 @@ async fn fail(mock: &mut Mock, method: &str, path: &str) {
 #[tokio::test]
 async fn a_failed_cleanup_delete_keeps_the_boot_failure_and_leaves_the_reservation_to_the_reaper() {
     let (controller, mut mock, _files) = cold_setup().await;
-    let Created::New(Json(body), _) = controller
-        .create(SUBJECT_VALUE, create("travel", None))
-        .unwrap()
-    else {
-        panic!("new session")
-    };
-    let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
-    let pod_path = format!(
-        "/api/v1/namespaces/jails/pods/vm-runner-{}",
-        body.session_id
-    );
+    let key = controller.create(SUBJECT_VALUE, VM).unwrap();
+    let session = controller.current(&key).unwrap();
+    let pod_path = format!("/api/v1/namespaces/jails/pods/vm-runner-{}", key);
     let result = until_boot_returns(controller.boot(&key, &session), async {
         let (request, send) = mock.next_request().await.unwrap();
         assert_eq!(request.method(), "POST");
@@ -740,13 +699,8 @@ async fn cold_boot_records_created_uid_even_if_secret_fails_and_on_success() {
         let (mut controller, mut mock, _files) = cold_setup().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         controller.jail_port = listener.local_addr().unwrap().port();
-        let Created::New(Json(body), _) = controller
-            .create(SUBJECT_VALUE, create("travel", None))
-            .unwrap()
-        else {
-            panic!("new session")
-        };
-        let (key, session) = controller.session(SUBJECT_VALUE, &body.session_id).unwrap();
+        let key = controller.create(SUBJECT_VALUE, VM).unwrap();
+        let session = controller.current(&key).unwrap();
         let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
         let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
@@ -755,7 +709,7 @@ async fn cold_boot_records_created_uid_even_if_secret_fails_and_on_success() {
             tracing_subscriber::registry()
                 .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("cold-test"))),
         );
-        let name = format!("vm-runner-{}", body.session_id);
+        let name = format!("vm-runner-{}", key);
         let path = "/api/v1/namespaces/jails/pods";
         let result = until_boot_returns(
             controller.boot(&key, &session).with_subscriber(dispatch),
@@ -955,14 +909,9 @@ async fn session_lifecycle_and_health_are_typed_logs_with_detail() {
             opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&provider),
         ));
     let id = tracing::dispatcher::with_default(&dispatch, || {
-        let Created::New(Json(session), _) = controller
-            .create(SUBJECT_VALUE, create("travel", None))
-            .unwrap()
-        else {
-            panic!("new session")
-        };
+        let key = controller.create(SUBJECT_VALUE, VM).unwrap();
         controller.health();
-        session.session_id
+        key
     });
     let created = controller.sessions.lock().unwrap()[&id].created;
     controller
@@ -1027,113 +976,62 @@ async fn session_lifecycle_and_health_are_typed_logs_with_detail() {
 }
 
 #[tokio::test]
-async fn named_sessions_are_lazy_subject_scoped_and_profile_consistent() {
-    let (controller, _mock) = setup(vec![]).await;
-    let Created::New(Json(first), _) = controller
-        .create(SUBJECT_VALUE, create("travel", None))
-        .unwrap()
-    else {
-        panic!("new session")
-    };
-    assert_eq!(first.name, "default");
-    assert_eq!(
-        uuid::Uuid::parse_str(&first.session_id)
-            .unwrap()
-            .get_version_num(),
-        7
-    );
-    let Created::Existing(Json(same), _) = controller
-        .create(SUBJECT_VALUE, create("travel", Some("default")))
-        .unwrap()
-    else {
-        panic!("existing session")
-    };
-    assert_eq!(same.session_id, first.session_id);
-    controller
-        .sessions
-        .lock()
-        .unwrap()
-        .get_mut(&first.session_id)
-        .unwrap()
-        .active = 1;
-    assert!(matches!(
-        controller
-            .create(SUBJECT_VALUE, create("travel", None))
-            .unwrap(),
-        Created::Existing(..)
-    ));
-    assert!(controller.sessions.lock().unwrap()[&first.session_id].active > 1);
-    assert!(matches!(
-        controller
-            .create(SUBJECT_VALUE, create("other", None))
-            .unwrap(),
-        Created::Conflict(_)
-    ));
-    assert!(matches!(
-        controller
-            .create(
-                "system:serviceaccount:other:default",
-                create("travel", None)
-            )
-            .unwrap(),
-        Created::New(..)
-    ));
-    assert!(
-        controller
-            .sessions
-            .lock()
-            .unwrap()
-            .values()
-            .all(|s| s.pod.is_none())
-    );
-    for name in ["", "UPPER", "-prefix", "has space"] {
-        assert!(matches!(
-            controller
-                .create(SUBJECT_VALUE, create("travel", Some(name)))
-                .unwrap(),
-            Created::Refused(Json(NotExecuted {
-                reason: Failure::BadName,
-                ..
-            }))
-        ));
+async fn a_vm_is_its_callers_by_profile_and_name_and_reserving_one_starts_nothing() {
+    let (mut controller, _mock) = setup(vec![]).await;
+    let config = Arc::get_mut(&mut controller.config).unwrap();
+    config.budget.memory = std::num::NonZeroU64::new(1152 * 9).unwrap();
+    let again: Config =
+        serde_yaml_ng::from_str(include_str!("../../examples/vm-runner.yaml")).unwrap();
+    let big = again.profiles.0.into_iter().next().unwrap().1;
+    config.profiles.0.push(("big".into(), big));
+
+    let first = controller.create(SUBJECT_VALUE, "travel.a").unwrap();
+    assert_eq!(uuid::Uuid::parse_str(&first).unwrap().get_version_num(), 7);
+    assert_eq!(controller.create(SUBJECT_VALUE, "travel.a").unwrap(), first);
+    let other = controller.create("system:serviceaccount:other:default", "travel.a");
+    assert_ne!(other.unwrap(), first);
+    let same_name = controller.create(SUBJECT_VALUE, "big.a").unwrap();
+    assert_ne!(same_name, first);
+    {
+        let sessions = controller.sessions.lock().unwrap();
+        assert!(sessions.values().all(|s| s.pod.is_none()));
+        assert_eq!(sessions[&same_name].body.profile, "big");
     }
+    for vm in [
+        "travel",
+        "travel.",
+        "travel.UPPER",
+        "travel.-prefix",
+        "travel.has space",
+        "travel.a.b",
+        &format!("travel.{}", "a".repeat(64)),
+    ] {
+        let refused = controller.create(SUBJECT_VALUE, vm);
+        assert!(matches!(refused, Err(proxy::Error::BadName)), "{vm}");
+    }
+    let longest = format!("travel.{}", "a".repeat(63));
+    assert!(matches!(
+        controller.create(SUBJECT_VALUE, &longest),
+        Err(proxy::Error::Quota(_))
+    ));
+    for vm in ["missing.a", ".a"] {
+        let refused = controller.create("system:serviceaccount:third:default", vm);
+        assert!(matches!(refused, Err(proxy::Error::BadProfile(_))), "{vm}");
+    }
+    assert_eq!(controller.sessions.lock().unwrap().len(), 3);
 }
 #[tokio::test]
-async fn quota_and_bad_profile_refusals_preserve_the_registry() {
-    let (controller, _mock) = setup(vec![]).await;
-    let subject = "system:serviceaccount:other:default";
-    assert!(matches!(
-        controller.create(subject, create("missing", None)).unwrap(),
-        Created::Refused(Json(NotExecuted {
-            reason: Failure::BadProfile,
-            ..
-        }))
-    ));
-    assert!(matches!(
-        controller.create(subject, create("travel", None)).unwrap(),
-        Created::New(..)
-    ));
-    assert!(matches!(
-        controller
-            .create(subject, create("travel", Some("second")))
-            .unwrap(),
-        Created::New(..)
-    ));
-    assert!(matches!(
-        controller
-            .create(subject, create("travel", Some("third")))
-            .unwrap(),
-        Created::Refused(Json(NotExecuted {
-            reason: Failure::Quota,
-            ..
-        }))
-    ));
-    assert_eq!(controller.sessions.lock().unwrap().len(), 2);
+async fn a_vm_in_the_old_registry_form_is_adopted_under_its_profile_and_name() {
+    let (controller, _mock) = setup(vec![pod()]).await;
+    assert_eq!(
+        controller.create(SUBJECT_VALUE, VM).unwrap(),
+        "jail-rebuilt"
+    );
 }
 async fn without_times(listed: poem::test::TestResponse) -> Value {
     listed.assert_status_is_ok();
     let mut listed: Value = listed.0.into_body().into_json().await.unwrap();
-    for vm in listed.as_array_mut().unwrap() {
+    for vm in listed["sessions"].as_array_mut().unwrap() {
         for key in ["ageSeconds", "idleSeconds", "endsInSeconds"] {
             assert!(vm.as_object_mut().unwrap().remove(key).unwrap().is_u64());
         }
@@ -1157,31 +1055,14 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
     let id = existing["metadata"]["labels"]["vm-runner/session"]
         .as_str()
         .unwrap();
-    let path = format!("/v1/sessions/{id}");
+    let path = format!("/v1/sessions/{VM}");
     let (mut controller, mut mock) = setup(vec![existing.clone()]).await;
     Arc::get_mut(&mut controller.config).unwrap().budget.memory =
         std::num::NonZeroU64::new(1152 * 9).unwrap();
-    let client = session_client(fixture.config, Arc::new(controller)).await;
-    let reserve = |authorization: &str, name: &str| {
-        client
-            .post("/v1/sessions")
-            .header("Authorization", authorization)
-            .body_json(&json!({"profile":"travel","name":name}))
-    };
-    let owned = reserve(&caller, "second").send().await;
-    owned.assert_status(StatusCode::CREATED);
-    let owned_id = owned
-        .0
-        .headers()
-        .get(SESSION_HEADER)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    reserve(&other, "foreign")
-        .send()
-        .await
-        .assert_status(StatusCode::CREATED);
+    let controller = Arc::new(controller);
+    let client = session_client(fixture.config, Arc::clone(&controller)).await;
+    let owned_id = controller.create(SUBJECT_VALUE, "travel.second").unwrap();
+    controller.create(subject, "travel.foreign").unwrap();
 
     let listed = client
         .get("/v1/sessions")
@@ -1191,13 +1072,13 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
         .await;
     assert_eq!(
         without_times(listed).await,
-        json!([
+        json!({"sessions":[
             {"sessionId":id,"name":"default","profile":"travel","state":"pending","memoryMiB":1152},
             {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending","memoryMiB":1152}
-        ])
+        ],"budget":{"memoryMiB":10368,"memoryInUseMiB":3456,"sessionsInUse":2,"maxSessions":2}})
     );
 
-    for candidate in [path.as_str(), "/v1/sessions/missing"] {
+    for candidate in [path.as_str(), &format!("/v1/sessions/{id}")] {
         let response = client
             .delete(candidate)
             .header("Authorization", &other)
@@ -1219,11 +1100,22 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
         terminating["metadata"]["deletionTimestamp"] = json!("2026-09-25T00:00:01Z");
         reply(&mut mock, "GET", POD_PATH, terminating).await;
 
-        let quota = reserve(&caller, "next").send().await;
+        let quota = client
+            .put("/v1/sessions/travel.next/files/cart.csv")
+            .header("Authorization", &caller)
+            .header("Content-Length", 4)
+            .body("cart")
+            .send()
+            .await;
         quota.assert_status(StatusCode::BAD_REQUEST);
         let mut quota: Value = quota.0.into_body().into_json().await.unwrap();
         let message = quota.as_object_mut().unwrap().remove("message").unwrap();
-        assert!(message.as_str().unwrap().contains("default, closing"));
+        assert!(
+            message
+                .as_str()
+                .unwrap()
+                .contains("travel.default, closing")
+        );
         assert_eq!(
             quota,
             json!({"outcome":"not_executed","reason":"quota","sessionsInUse":2,"maxSessions":2})
@@ -1235,10 +1127,10 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
             .await;
         assert_eq!(
             without_times(listed).await,
-            json!([
+            json!({"sessions":[
                 {"sessionId":id,"name":"default","profile":"travel","state":"down","reason":"closed","memoryMiB":1152},
                 {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending","memoryMiB":1152}
-            ])
+            ],"budget":{"memoryMiB":10368,"memoryInUseMiB":3456,"sessionsInUse":2,"maxSessions":2}})
         );
 
         gone(&mut mock, "GET", POD_PATH).await;
@@ -1249,13 +1141,10 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
         () = kubernetes => {}
     }
     close.await.assert_status(StatusCode::NO_CONTENT);
-    reserve(&caller, "next")
-        .send()
-        .await
-        .assert_status(StatusCode::CREATED);
+    controller.create(SUBJECT_VALUE, "travel.next").unwrap();
 
     client
-        .delete(format!("/v1/sessions/{owned_id}"))
+        .delete("/v1/sessions/travel.second")
         .header("Authorization", &caller)
         .send()
         .await
@@ -1275,14 +1164,11 @@ async fn close_returns_502_with_session_delete_failed_when_kubernetes_rejects_th
     let mut fixture = Fixture::new().await;
     let token = fixture.token(&fixture.claims(), "ec");
     let existing = pod();
-    let id = existing["metadata"]["labels"]["vm-runner/session"]
-        .as_str()
-        .unwrap();
     let (controller, mut mock) = setup(vec![existing.clone()]).await;
     let client = session_client(fixture.config, Arc::new(controller)).await;
     let (response, ()) = tokio::join!(
         client
-            .delete(format!("/v1/sessions/{id}"))
+            .delete(format!("/v1/sessions/{VM}"))
             .header("Authorization", format!("Bearer {token}"))
             .send(),
         async {
@@ -1314,14 +1200,11 @@ async fn close_returns_504_with_session_delete_timeout_and_reserves_the_session_
     let mut fixture = Fixture::new().await;
     let token = fixture.token(&fixture.claims(), "ec");
     let existing = pod();
-    let id = existing["metadata"]["labels"]["vm-runner/session"]
-        .as_str()
-        .unwrap();
     let (controller, mut mock) = setup(vec![existing.clone()]).await;
     let controller = Arc::new(controller);
     let client = session_client(fixture.config, Arc::clone(&controller)).await;
     let close = client
-        .delete(format!("/v1/sessions/{id}"))
+        .delete(format!("/v1/sessions/{VM}"))
         .header("Authorization", format!("Bearer {token}"))
         .send();
     tokio::pin!(close);
@@ -1358,11 +1241,8 @@ async fn close_requests_one_second_grace_for_an_already_terminating_pod() {
     let mut terminating = pod();
     terminating["metadata"]["deletionTimestamp"] = json!("2026-09-25T00:01:00Z");
     terminating["metadata"]["deletionGracePeriodSeconds"] = json!(60);
-    let id = terminating["metadata"]["labels"]["vm-runner/session"]
-        .as_str()
-        .unwrap();
     let (controller, mut mock) = setup(vec![terminating.clone()]).await;
-    let (result, ()) = tokio::join!(controller.close(SUBJECT_VALUE, id), async {
+    let (result, ()) = tokio::join!(controller.close(SUBJECT_VALUE, VM), async {
         reply(&mut mock, "GET", POD_PATH, terminating.clone()).await;
         reply_close_delete(&mut mock, 200, &terminating).await;
         gone(&mut mock, "GET", POD_PATH).await;
@@ -1529,13 +1409,10 @@ async fn rebuild_keeps_the_oldest_named_session_and_deletes_duplicates_in_any_li
             }
         );
         let controller = controller.unwrap();
-        let Created::Existing(Json(session), _) = controller
-            .create(SUBJECT_VALUE, create("travel", None))
-            .unwrap()
-        else {
-            panic!("recovered session")
-        };
-        assert_eq!(session.session_id, "019591f2-439b-7000-8000-000000000001");
+        assert_eq!(
+            controller.create(SUBJECT_VALUE, VM).unwrap(),
+            "jail-rebuilt"
+        );
         assert_eq!(controller.sessions.lock().unwrap().len(), 2);
         tokio::join!(
             controller.reap(499),
@@ -1593,11 +1470,46 @@ fn jail_cpu_request_must_be_nonzero_and_fit_every_used_shape() {
     assert!(config.conflicts().is_empty());
 }
 
+#[test]
+fn a_profile_name_that_cannot_start_a_vms_name_in_a_path_is_a_conflict() {
+    let mut config = config();
+    let config = Arc::get_mut(&mut config).unwrap();
+    config.jails = None;
+    for (name, valid) in [
+        ("travel", true),
+        ("Pw_1c-1g", true),
+        ("pw.1c1g", false),
+        ("pw/1c1g", false),
+        ("", false),
+    ] {
+        config.profiles.0[0].0 = name.into();
+        let expected = (!valid).then(|| crate::config::Conflict::ProfileName(name.into()));
+        assert_eq!(config.conflicts(), Vec::from_iter(expected), "{name}");
+    }
+}
+#[test]
+fn a_copy_may_carry_64_mebibytes_unless_the_operator_says_otherwise_and_never_none() {
+    let jails = |limit: Option<u32>| {
+        let mut jails = json!({
+            "namespace":"jails", "image":"runner@sha256:abc", "imageCacheHostPath":"/images",
+            "controllerAudience":"vm-runner-jail", "controllerSubject":"system:serviceaccount:test:controller", "tokenFile":"/token"
+        });
+        if let Some(limit) = limit {
+            jails["maxFileMiB"] = json!(limit);
+        }
+        serde_json::from_value::<crate::config::Jails>(jails).map(|jails| jails.max_file_mib.get())
+    };
+    assert_eq!(jails(None).unwrap(), 64);
+    assert_eq!(jails(Some(8)).unwrap(), 8);
+    assert!(jails(Some(0)).is_err());
+}
+
 #[tokio::test]
 async fn maximum_lifetime_reaps_even_an_active_session() {
-    let mut active = pod();
-    active["metadata"]["annotations"]["vm-runner/active"] = json!("1899");
-    let (controller, mut mock) = setup(vec![active]).await;
+    let (controller, mut mock) = setup(vec![pod()]).await;
+    for session in controller.sessions.lock().unwrap().values_mut() {
+        session.active = 1899;
+    }
     tokio::join!(controller.reap(1900), async {
         reply(&mut mock, "GET", POD_PATH, pod()).await;
         reply(&mut mock, "DELETE", POD_PATH, pod()).await;
@@ -1618,21 +1530,11 @@ async fn terminating_pods_count_toward_quota_but_never_satisfy_create_or_get_unt
     let mut terminating = pod();
     terminating["metadata"]["deletionTimestamp"] = json!("2026-09-26T00:00:00Z");
     let (controller, mut mock) = setup(vec![terminating.clone()]).await;
-    let Created::New(Json(new), _) = controller
-        .create(SUBJECT_VALUE, create("travel", None))
-        .unwrap()
-    else {
-        panic!("terminating is not live")
-    };
-    assert_ne!(new.session_id, "019591f2-439b-7000-8000-000000000001");
+    let new = controller.create(SUBJECT_VALUE, VM).unwrap();
+    assert_ne!(new, "jail-rebuilt", "terminating is not live");
     assert!(matches!(
-        controller
-            .create(SUBJECT_VALUE, create("travel", Some("second")))
-            .unwrap(),
-        Created::Refused(Json(NotExecuted {
-            reason: Failure::Quota,
-            ..
-        }))
+        controller.create(SUBJECT_VALUE, "travel.second"),
+        Err(proxy::Error::Quota(_))
     ));
     tokio::join!(
         controller.reap(499),
@@ -1640,12 +1542,7 @@ async fn terminating_pods_count_toward_quota_but_never_satisfy_create_or_get_unt
     );
     assert_eq!(controller.sessions.lock().unwrap().len(), 2);
     tokio::join!(controller.reap(499), gone(&mut mock, "GET", POD_PATH));
-    assert!(matches!(
-        controller
-            .create(SUBJECT_VALUE, create("travel", Some("second")))
-            .unwrap(),
-        Created::New(..)
-    ));
+    controller.create(SUBJECT_VALUE, "travel.second").unwrap();
 }
 #[test]
 fn models_route_reports_every_invalid_field_and_rejects_unknown_keys() {

@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub(crate) const HEADER: &str = "x-dekopon-vm-precondition";
-pub(crate) use crate::controller::SESSION_HEADER as SESSION;
+pub(crate) const SESSION: &str = "x-dekopon-vm-session";
 pub(crate) const WAITING: &str = "awaiting preconditions";
 pub(crate) const JWT: &str = "jwt";
 const LIMIT: usize = 16_384;

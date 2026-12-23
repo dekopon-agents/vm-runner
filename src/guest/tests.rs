@@ -6,15 +6,17 @@ use tokio::{
     io::{DuplexStream, duplex},
 };
 
-fn guest() -> (TempDir, Guest) {
-    let dir = tempfile::tempdir().unwrap();
-    let guest = Guest {
-        artifacts: dir.path().join("artifacts"),
-        home: dir.path().to_owned(),
+pub(super) fn guest_at(home: PathBuf) -> Guest {
+    Guest {
+        home,
         identity: None,
         exec: Mutex::new(()),
-    };
-    std::fs::create_dir(&guest.artifacts).unwrap();
+        copies: files::tests::worker(),
+    }
+}
+pub(super) fn guest() -> (TempDir, Guest) {
+    let dir = tempfile::tempdir().unwrap();
+    let guest = guest_at(dir.path().to_owned());
     (dir, guest)
 }
 
@@ -25,12 +27,7 @@ pub(crate) async fn serve_one(stream: impl AsyncRead + AsyncWrite + Unpin) -> Re
 
 // Serves Firecracker's vsock handshake and every later connection from one guest and one home.
 pub(crate) async fn serve_vsock(listener: tokio::net::UnixListener, home: PathBuf) {
-    let guest = std::sync::Arc::new(Guest {
-        artifacts: home.join("artifacts"),
-        home,
-        identity: None,
-        exec: Mutex::new(()),
-    });
+    let guest = std::sync::Arc::new(guest_at(home));
     let mut connections = tokio::task::JoinSet::new();
     loop {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -40,7 +37,8 @@ pub(crate) async fn serve_vsock(listener: tokio::net::UnixListener, home: PathBu
             stream.read_exact(&mut hello).await.unwrap();
             assert_eq!(&hello, b"CONNECT 1024\n");
             stream.write_all(b"OK 1234\n").await.unwrap();
-            guest.serve(stream).await.unwrap();
+            // A peer that leaves mid-copy is the business of the test that did it.
+            let _served = guest.serve(stream).await;
         });
     }
 }
@@ -65,7 +63,7 @@ pub(crate) async fn running(pid: u32) -> bool {
     !state.trim().is_empty() && !state.trim().starts_with('Z')
 }
 
-async fn send(stream: &mut DuplexStream, request: Value) {
+pub(super) async fn send(stream: &mut DuplexStream, request: Value) {
     let bytes = serde_json::to_vec(&request).unwrap();
     stream.write_u32(bytes.len() as u32).await.unwrap();
     stream.write_all(&bytes).await.unwrap();
@@ -116,10 +114,12 @@ async fn exec_delivers_stdin_environment_and_default_home() {
     assert!(response["durationMs"].is_u64());
     assert!(response.get("timedOut").is_none());
     let mut request = exec("pwd");
-    request["cwd"] = json!(guest.artifacts);
+    let elsewhere = guest.home.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    request["cwd"] = json!(elsewhere);
     assert_eq!(
         call(&guest, request).await["stdout"],
-        format!("{}\n", guest.artifacts.canonicalize().unwrap().display())
+        format!("{}\n", elsewhere.canonicalize().unwrap().display())
     );
 }
 
@@ -281,152 +281,72 @@ async fn output_is_drained_but_each_stream_is_capped() {
     assert_eq!(response["truncated"], true);
 }
 
-#[tokio::test]
-async fn artifacts_list_hashes_nested_files_and_read_supports_offsets() {
-    let (_dir, guest) = guest();
-    fs::create_dir(guest.artifacts.join("nested"))
-        .await
-        .unwrap();
-    fs::write(guest.artifacts.join("nested/file"), b"abc")
-        .await
-        .unwrap();
-    assert_eq!(
-        call(&guest, json!({"op":"artifacts.list"})).await,
-        json!([{
-            "path":"nested/file", "bytes":3,
-            "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        }])
-    );
-    assert_eq!(
-        call(
-            &guest,
-            json!({"op":"artifacts.read", "path":"nested/file", "offset":1, "len":1})
-        )
-        .await,
-        json!({"data":"Yg==", "eof":false})
-    );
-    assert_eq!(
-        call(
-            &guest,
-            json!({"op":"artifacts.read", "path":"nested/file", "offset":2, "len":10})
-        )
-        .await,
-        json!({"data":"Yw==", "eof":true})
-    );
-    fs::write(guest.artifacts.join("large"), vec![42; FRAME_CAP])
-        .await
-        .unwrap();
-    let response = call(
-        &guest,
-        json!({"op":"artifacts.read", "path":"large", "offset":0, "len":FRAME_CAP}),
-    )
-    .await;
-    assert_eq!(
-        STANDARD
-            .decode(response["data"].as_str().unwrap())
-            .unwrap()
-            .len(),
-        READ_CAP as usize
-    );
-    assert_eq!(response["eof"], false);
+fn deadline(mut request: Value, ms: u32) -> Value {
+    request["deadlineMs"] = json!(ms);
+    request
 }
 
 #[tokio::test]
-async fn artifacts_refuse_parent_and_symlink_escapes() {
+async fn a_command_past_its_deadline_says_so_with_the_output_it_had() {
     let (_dir, guest) = guest();
-    fs::write(guest.home.join("secret"), b"secret")
-        .await
-        .unwrap();
-    std::os::unix::fs::symlink(guest.home.join("secret"), guest.artifacts.join("link")).unwrap();
-    for path in ["../secret", "link", "/etc/passwd"] {
-        assert_eq!(
-            call(
-                &guest,
-                json!({"op":"artifacts.read", "path":path, "offset":0, "len":100})
-            )
-            .await,
-            json!({"outcome":"not_executed", "reason":"path_escape"})
-        );
-    }
-    assert_eq!(
-        call(&guest, json!({"op":"artifacts.list"})).await,
-        json!([])
-    );
+    let request = deadline(exec("echo out; echo err >&2; sleep 600"), 1000);
+    let response = call(&guest, request).await;
+    assert_eq!(response["timedOut"], true);
+    assert_eq!(response["exitCode"], -9);
+    assert_eq!(response["stdout"], "out\n");
+    assert_eq!(response["stderr"], "err\n");
 }
 
-#[tokio::test]
-async fn replacement_after_canonicalization_cannot_escape_the_open_root() {
-    for replace_parent in [false, true] {
-        let (_dir, guest) = guest();
-        fs::create_dir(guest.artifacts.join("nested"))
-            .await
-            .unwrap();
-        fs::write(guest.artifacts.join("nested/file"), b"inside")
-            .await
-            .unwrap();
-        let outside = guest.home.join("outside");
-        fs::create_dir(&outside).await.unwrap();
-        fs::write(outside.join("file"), b"outside secret")
-            .await
-            .unwrap();
-        let root = Dir::open_ambient_dir(&guest.artifacts, cap_std::ambient_authority()).unwrap();
-        let (checked, ready) = tokio::sync::oneshot::channel();
-        let (replaced, changed) = tokio::sync::oneshot::channel();
-        let worker = tokio::task::spawn_blocking(move || {
-            let path = root.canonicalize("nested/file").unwrap();
-            checked.send(()).unwrap();
-            changed.blocking_recv().unwrap();
-            open_artifact(&root, &path).map(|_| ())
-        });
-        ready.await.unwrap();
-        if replace_parent {
-            fs::rename(guest.artifacts.join("nested"), guest.home.join("moved"))
-                .await
-                .unwrap();
-            std::os::unix::fs::symlink(&outside, guest.artifacts.join("nested")).unwrap();
-        } else {
-            fs::remove_file(guest.artifacts.join("nested/file"))
-                .await
-                .unwrap();
-            std::os::unix::fs::symlink(outside.join("file"), guest.artifacts.join("nested/file"))
-                .unwrap();
-        }
-        replaced.send(()).unwrap();
-        assert!(matches!(worker.await.unwrap(), Err(Error::PathEscape)));
-        assert_eq!(
-            call(
-                &guest,
-                json!({"op":"artifacts.read", "path":"nested/file", "offset":0, "len":100})
-            )
-            .await,
-            json!({"outcome":"not_executed", "reason":"path_escape"})
-        );
-        assert_eq!(
-            call(&guest, json!({"op":"artifacts.list"})).await,
-            json!([])
-        );
-    }
-}
+// macOS has no setsid, and this is what `setsid -f` does: it forks, and exits before its child has
+// a session of its own. The child keeps the command's output open.
+#[cfg(target_os = "linux")]
+const DETACH: &str = "setsid -f sh -c 'echo $$ > detached; exec sleep 300'";
+#[cfg(not(target_os = "linux"))]
+const DETACH: &str = r#"perl -MPOSIX -e 'exit if fork; setsid; open F, ">", "detached"; print F "$$\n"; close F; exec "sleep", "300"'"#;
 
 #[tokio::test]
-async fn non_regular_artifacts_are_refused_without_blocking_on_open() {
+async fn a_program_started_with_setsid_outlives_its_command_which_answers_without_waiting_for_it() {
     let (_dir, guest) = guest();
+    let started = Instant::now();
+    let response = call(&guest, exec(&format!("{DETACH}; echo done"))).await;
+    assert!(started.elapsed() < Duration::from_secs(5), "{response}");
+    assert_eq!(response["exitCode"], 0);
+    assert_eq!(response["stdout"], "done\n");
+    assert!(response.get("timedOut").is_none());
+    let pid = pid_in(&guest.home.join("detached")).await;
+    assert_eq!(call(&guest, exec("exit 0")).await["exitCode"], 0);
     assert!(
-        Command::new("mkfifo")
-            .arg(guest.artifacts.join("pipe"))
-            .status()
-            .await
-            .unwrap()
-            .success()
+        running(pid).await,
+        "the command took the detached program with it"
     );
-    assert_eq!(
-        call(
-            &guest,
-            json!({"op":"artifacts.read", "path":"pipe", "offset":0, "len":1})
-        )
-        .await,
-        json!({"outcome":"not_executed", "reason":"not_file"})
-    );
+    kill(Pid::from_raw(pid as i32), Signal::SIGKILL).unwrap();
+}
+
+#[tokio::test]
+async fn a_program_left_in_its_commands_group_ends_with_the_command() {
+    let (_dir, guest) = guest();
+    let started = Instant::now();
+    let script = "sleep 300 & echo $! > left; echo done";
+    let response = call(&guest, exec(script)).await;
+    assert!(started.elapsed() < Duration::from_secs(5), "{response}");
+    assert_eq!(response["exitCode"], 0);
+    assert_eq!(response["stdout"], "done\n");
+    ended(pid_in(&guest.home.join("left")).await).await;
+}
+
+async fn pid_in(file: &Path) -> u32 {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(text) = fs::read_to_string(file).await
+                && text.ends_with('\n')
+            {
+                return text.trim().parse().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -646,7 +566,7 @@ async fn wait_for_file(path: &Path) {
 }
 
 #[tokio::test]
-async fn listings_reads_and_pings_finish_while_an_exec_is_running() {
+async fn copies_and_pings_finish_while_an_exec_is_running() {
     let (_dir, guest) = guest();
     let execution = call(
         &guest,
@@ -658,16 +578,16 @@ async fn listings_reads_and_pings_finish_while_an_exec_is_running() {
             response = &mut execution => panic!("exec ended before release: {response}"),
             () = async {
                 wait_for_file(&guest.home.join("started")).await;
-                assert_eq!(call(&guest, json!({"op":"artifacts.list"})).await, json!([]));
-                fs::write(guest.artifacts.join("file"), b"abc").await.unwrap();
-                assert_eq!(call(&guest, json!({"op":"artifacts.read", "path":"file", "offset":0, "len":3})).await,
-                    json!({"data":"YWJj", "eof":true}));
+                files::tests::put(&guest, "file", b"abc").await.unwrap();
+                assert_eq!(files::tests::get(&guest, "file", 3).await.unwrap(), b"abc");
                 assert_eq!(call(&guest, json!({"op":"ping"})).await, json!({"ok":true}));
             } => {}
         }
         fs::write(guest.home.join("release"), b"").await.unwrap();
         execution.await
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(response["outcome"], "executed");
     assert_eq!(response["stdout"], "done");
     assert_eq!(response["exitCode"], 7);

@@ -46,9 +46,7 @@ async fn reaper_kube_error_or_timeout_leaves_api_serving_and_retries_next_tick()
     );
     let controller = Arc::new(controller.unwrap());
     let admission = Arc::new(tokio::sync::Semaphore::new(1));
-    let rollups = Arc::new(std::sync::Mutex::new(RequestRollups::new(
-        Origin::Controller,
-    )));
+    let rollups = Arc::new(std::sync::Mutex::new(RequestRollups::new()));
     let requests = Arc::new(Requests {
         admission: Arc::clone(&admission),
         reaper_drain: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -77,16 +75,11 @@ async fn reaper_kube_error_or_timeout_leaves_api_serving_and_retries_next_tick()
         assert_eq!(requests.admission.available_permits(), 1);
         client.get("/healthz").send().await.assert_text("ok").await;
         client
-            .post("/v1/sessions")
+            .get("/v1/sessions")
             .header("Authorization", format!("Bearer {token}"))
-            .body_json(&json!({"profile":"travel","name":"second"}))
             .send()
             .await
-            .assert_status(if index == 0 {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            });
+            .assert_status_is_ok();
         match index {
             0 => send.send_response(hyper::Response::new(kube::client::Body::from(controller::tests::pod().to_string().into_bytes()))),
             1 => send.send_response(hyper::Response::builder().status(503).body(kube::client::Body::from(
@@ -122,34 +115,26 @@ async fn reaper_kube_error_or_timeout_leaves_api_serving_and_retries_next_tick()
 }
 
 #[tokio::test]
-async fn session_400_and_503_bodies_match_the_openapi_declarations() {
+async fn a_vms_400_and_503_bodies_match_the_openapi_declarations() {
     let mut fixture = Fixture::new().await;
     let token = fixture.token(&fixture.claims(), "ec");
     let (endpoint, requests) = app(fixture.config).await.unwrap();
     let response = TestClient::new(endpoint)
-        .post("/v1/sessions")
+        .post("/v1/sessions/travel.default/exec")
         .header("Authorization", format!("Bearer {token}"))
-        .body_json(&json!({"profile":"travel"}))
+        .body_json(&json!({"argv":["true"],"deadlineMs":1000}))
         .send()
         .await;
     response.assert_status(StatusCode::SERVICE_UNAVAILABLE);
-    response.assert_text("jails are not configured").await;
+    response
+        .assert_json(json!({"outcome":"not_executed","reason":"unavailable","message":"jails are not configured"}))
+        .await;
     let spec: Value = serde_yaml_ng::from_str(&openapi()).unwrap();
-    let responses = &spec["paths"]["/v1/sessions"]["post"]["responses"];
-    assert_eq!(
-        responses["503"]["content"]["text/plain; charset=utf-8"]["schema"]["type"],
-        "string"
-    );
-    assert_eq!(
-        responses["400"]["content"]["application/json; charset=utf-8"]["schema"]["$ref"],
-        "#/components/schemas/NotExecuted"
-    );
-    assert!(
-        spec["components"]["schemas"]["Failure"]["enum"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("bad_name"))
-    );
+    let responses = &spec["paths"]["/v1/sessions/{vm}/exec"]["post"]["responses"];
+    for status in ["400", "503"] {
+        let schema = &responses[status]["content"]["application/json; charset=utf-8"]["schema"];
+        assert_eq!(schema["$ref"], "#/components/schemas/VmRefusal");
+    }
     requests.drain().await.unwrap();
     fixture.tasks.shutdown().await;
 }

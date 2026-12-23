@@ -197,7 +197,7 @@ async function sessionSmoke() {
     assert.match(await exec(record('start', 'invalid', '--max-seconds', value), 1), /1 to 900/);
   }
   await exec(['browse', 'open', solid('aa0000')]);
-  assert.match(await exec(record('start', 'session', '--max-seconds', '120')), /poll/);
+  assert.match(await exec(record('start', 'session', '--max-seconds', '120')), /run stop again/);
   const start = performance.now();
   const elapsed = () => (performance.now() - start) / 1000;
   const until = seconds => new Promise(resolve => setTimeout(resolve, Math.max(0, seconds - elapsed()) * 1000));

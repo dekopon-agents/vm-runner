@@ -1,5 +1,5 @@
 use super::{
-    super::super::line::{Line, WAITING},
+    super::super::line::{COPIES, Line, WAITING},
     *,
 };
 use poem::{
@@ -11,16 +11,11 @@ use tokio::{sync::Semaphore, task::JoinHandle};
 use tracing::{Dispatch, instrument::WithSubscriber};
 
 const HELD_MS: i64 = 300;
-const JOB: &str = "job";
 const HELD: &str = "held";
 
 #[derive(Default)]
 struct Jail {
     ran: Mutex<Vec<String>>,
-    // The first request for each of these paths waits for the read gate; later ones answer at once.
-    hold_first: Mutex<HashSet<&'static str>>,
-    // Once set, a job answers its result, and a cancel says it had finished.
-    job_done: std::sync::atomic::AtomicBool,
 }
 struct Stack {
     f: Fixture,
@@ -28,7 +23,6 @@ struct Stack {
     client: Arc<TestClient<poem::endpoint::BoxEndpoint<'static, poem::Response>>>,
     jail: Arc<Jail>,
     gate: Arc<Semaphore>,
-    read_gate: Arc<Semaphore>,
 }
 impl Stack {
     async fn new() -> Self {
@@ -38,52 +32,44 @@ impl Stack {
         claims["aud"] = json!(["vm-runner-jail"]);
         let jail = Arc::new(Jail::default());
         let gate = Arc::new(Semaphore::new(0));
-        let read_gate = Arc::new(Semaphore::new(0));
         let (state, opened) = (Arc::clone(&jail), Arc::clone(&gate));
-        let reads_opened = Arc::clone(&read_gate);
         let endpoint = poem::endpoint::make(move |mut request: poem::Request| {
             let (jail, gate) = (Arc::clone(&state), Arc::clone(&opened));
-            let read_gate = Arc::clone(&reads_opened);
             async move {
                 let path = request.uri().path().to_owned();
                 if path == "/healthz" {
                     return "ok".into_response();
-                }
-                if request.method() == poem::http::Method::DELETE {
-                    let done = jail.job_done.load(Ordering::SeqCst);
-                    let state = if done { "finished" } else { "cancelled" };
-                    return poem::web::Json(json!({"state":state})).into_response();
-                }
-                let held = jail.hold_first.lock().unwrap().take(path.as_str());
-                if held.is_some() {
-                    read_gate.acquire().await.unwrap().forget();
                 }
                 match path.as_str() {
                     "/exec" => {
                         let body: Value = request.take_body().into_json().await.unwrap();
                         let command = body["argv"][0].as_str().unwrap().to_owned();
                         jail.ran.lock().unwrap().push(command.clone());
-                        if command == JOB {
-                            return poem::web::Json(json!({"outcome":"unknown","jobId":"remote"}))
-                                .with_status(StatusCode::ACCEPTED)
-                                .into_response();
-                        }
                         if command == HELD {
                             gate.acquire().await.unwrap().forget();
                         }
-                        poem::web::Json(json!({"outcome":"executed","exitCode":0,"stdout":command,"stderr":"","truncated":false}))
+                        poem::web::Json(json!({"outcome":"executed","exitCode":0,"stdout":command,"stderr":"","truncated":false,"timedOut":false}))
                             .into_response()
                     }
-                    "/artifacts" => poem::web::Json(json!([])).into_response(),
-                    "/artifacts/file" => poem::Response::builder()
+                    "/files" if request.method() == poem::http::Method::PUT => {
+                        gate.acquire().await.unwrap().forget();
+                        let body = request.take_body().into_bytes().await;
+                        assert_ne!(request.uri().query(), Some("path=lost"), "the jail dies");
+                        match body {
+                            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                            Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+                        }
+                    }
+                    "/files" => poem::Response::builder()
                         .header("sha256", "a".repeat(64))
                         .header("Content-Length", 6)
-                        .body("abcdef"),
-                    _ if jail.job_done.load(Ordering::SeqCst) => poem::web::Json(
-                        json!({"outcome":"executed","exitCode":0,"stdout":JOB,"stderr":"","truncated":false}),
-                    )
-                    .into_response(),
-                    _ => poem::web::Json(json!({"state":"running"})).into_response(),
+                        .body(poem::Body::from_bytes_stream(futures_util::stream::once(
+                            async move {
+                                gate.acquire().await.unwrap().forget();
+                                Ok::<_, std::io::Error>("abcdef")
+                            },
+                        ))),
+                    _ => panic!("unexpected jail route: {path}"),
                 }
             }
         });
@@ -102,40 +88,64 @@ impl Stack {
             client: Arc::new(client),
             jail,
             gate,
-            read_gate,
         }
     }
-    fn line(&self, id: &str) -> Arc<Line> {
-        self.f.controller.session(SUBJECT, id).unwrap().1.line
+    fn line(&self, vm: &str) -> Arc<Line> {
+        self.f.controller.current(&self.id(vm)).unwrap().line
     }
-    fn command_in(&self, dispatch: Dispatch, id: &str, command: &str) -> JoinHandle<TestResponse> {
+    fn id(&self, vm: &str) -> String {
+        let (profile, name) = vm.split_once('.').unwrap();
+        let sessions = self.f.controller.sessions.lock().unwrap();
+        let mut named = sessions
+            .iter()
+            .filter(|(_, s)| s.is_named(SUBJECT, profile, name));
+        named.next().unwrap().0.clone()
+    }
+    fn pod(&self, vm: &str) -> String {
+        format!("vm-runner-{}", self.id(vm))
+    }
+    fn command_in(&self, dispatch: Dispatch, vm: &str, command: &str) -> JoinHandle<TestResponse> {
         let client = Arc::clone(&self.client);
-        let path = format!("/v1/sessions/{id}/exec");
-        let body = json!({"argv":[command],"deadlineMs":1000});
+        let path = format!("/v1/sessions/{vm}/exec");
+        let body = json!({"argv":[command],"deadlineMs":240_000});
         tokio::spawn(
             async move { client.post(path).body_json(&body).send().await }
                 .with_subscriber(dispatch),
         )
     }
-    fn command(&self, id: &str, command: &str) -> JoinHandle<TestResponse> {
-        self.command_in(Dispatch::none(), id, command)
+    fn command(&self, vm: &str, command: &str) -> JoinHandle<TestResponse> {
+        self.command_in(Dispatch::none(), vm, command)
     }
-    fn get(&self, path: String, prefer: &'static str) -> JoinHandle<TestResponse> {
+    fn get(&self, vm: &str) -> JoinHandle<TestResponse> {
         let client = Arc::clone(&self.client);
-        tokio::spawn(async move { client.get(path).header("Prefer", prefer).send().await })
+        let path = format!("/v1/sessions/{vm}/files/file");
+        tokio::spawn(async move { client.get(path).send().await })
     }
-    fn delete(&self, path: String) -> JoinHandle<TestResponse> {
+    fn put(&self, vm: &str) -> JoinHandle<TestResponse> {
         let client = Arc::clone(&self.client);
+        let path = format!("/v1/sessions/{vm}/files/file");
+        tokio::spawn(async move {
+            let put = client.put(path).header("Content-Length", 6);
+            put.body("abcdef").send().await
+        })
+    }
+    fn close(&self, vm: &str) -> JoinHandle<TestResponse> {
+        let client = Arc::clone(&self.client);
+        let path = format!("/v1/sessions/{vm}");
         tokio::spawn(async move { client.delete(path).send().await })
     }
-    fn close(&self, id: &str) -> JoinHandle<TestResponse> {
-        self.delete(format!("/v1/sessions/{id}"))
+    fn idle_after(&self, seconds: u64) {
+        let vm = self.f.reserved("default");
+        let mut sessions = self.f.controller.sessions.lock().unwrap();
+        sessions.get_mut(&vm).unwrap().lifetime.idle = seconds;
     }
-    async fn job(&self, id: &str) -> String {
-        let response = answer(self.command(id, JOB)).await;
-        response.assert_status(StatusCode::ACCEPTED);
-        let body = response.json().await;
-        body.value().object().get("jobId").string().to_owned()
+    async fn goes_sixty_seconds_after_its_last_use(&self, id: &str) {
+        let ended = self.f.controller.sessions.lock().unwrap()[id].active;
+        assert!(now() - ended < 5);
+        self.f.controller.reap(ended + 59).await;
+        assert!(self.f.controller.current(id).is_ok());
+        self.f.controller.reap(ended + 60).await;
+        assert!(self.f.controller.current(id).is_err());
     }
     fn ran(&self) -> Vec<String> {
         self.jail.ran.lock().unwrap().clone()
@@ -164,14 +174,22 @@ async fn executed(request: JoinHandle<TestResponse>, command: &str) {
     let response = answer(request).await;
     response.assert_status_is_ok();
     response
-        .assert_json(json!({"outcome":"executed","exitCode":0,"stdout":command,"stderr":"","truncated":false}))
+        .assert_json(json!({"outcome":"executed","exitCode":0,"stdout":command,"stderr":"","truncated":false,"timedOut":false}))
         .await;
 }
 async fn refused_with(request: JoinHandle<TestResponse>, reason: &str) {
     let response = answer(request).await;
     response.assert_status_is_ok();
+    let body = response.json().await;
+    let body = body.value().object();
+    body.get("outcome").assert_string("not_executed");
+    body.get("reason").assert_string(reason);
+}
+async fn unknown(request: JoinHandle<TestResponse>, message: &str) {
+    let response = answer(request).await;
+    response.assert_status(StatusCode::BAD_GATEWAY);
     response
-        .assert_json(json!({"outcome":"not_executed","reason":reason,"truncated":false}))
+        .assert_json(json!({"outcome":"unknown","message":message}))
         .await;
 }
 struct Trace {
@@ -216,22 +234,20 @@ impl Trace {
 #[tokio::test]
 async fn one_vm_that_never_starts_delays_no_command_or_close_on_another() {
     let s = Stack::new().await;
-    let (a, b) = (s.f.session(), s.f.named_session(Some("b")));
-    s.f.unplaced
-        .lock()
-        .unwrap()
-        .insert(format!("vm-runner-{a}"));
-    let starting = s.command(&a, "a");
+    let (a, b) = ("travel.a", "travel.b");
+    s.f.reserved("a");
+    s.f.unplaced.lock().unwrap().insert(s.pod(a));
+    let starting = s.command(a, "a");
     until(|| s.f.captured.lock().unwrap().len() == 2).await;
 
-    executed(s.command(&b, "b"), "b").await;
-    answer(s.close(&b))
+    executed(s.command(b, "b"), "b").await;
+    answer(s.close(b))
         .await
         .assert_status(StatusCode::NO_CONTENT);
 
-    assert!(!starting.is_finished() && s.line(&a).is_starting());
+    assert!(!starting.is_finished() && s.line(a).is_starting());
     assert_eq!(s.ran(), ["b"]);
-    answer(s.close(&a))
+    answer(s.close(a))
         .await
         .assert_status(StatusCode::NO_CONTENT);
     refused_with(starting, "boot_failure").await;
@@ -243,11 +259,10 @@ async fn one_vm_that_never_starts_delays_no_command_or_close_on_another() {
 #[tokio::test]
 async fn two_commands_on_one_vm_run_in_order_and_each_span_carries_its_own_wait() {
     let s = Stack::new().await;
-    let id = s.f.session();
     let (first, second) = (Trace::new(), Trace::new());
-    let ahead = s.command_in(first.dispatch.clone(), &id, HELD);
+    let ahead = s.command_in(first.dispatch.clone(), VM, HELD);
     until(|| s.ran() == [HELD]).await;
-    let behind = s.command_in(second.dispatch.clone(), &id, "second");
+    let behind = s.command_in(second.dispatch.clone(), VM, "second");
     tokio::time::sleep(Duration::from_millis(HELD_MS as u64 + 50)).await;
     assert_eq!(s.ran(), [HELD]);
     s.gate.add_permits(1);
@@ -262,12 +277,11 @@ async fn two_commands_on_one_vm_run_in_order_and_each_span_carries_its_own_wait(
 #[tokio::test]
 async fn a_command_that_waits_for_admission_carries_that_wait_too() {
     let s = Stack::new().await;
-    let id = s.f.session();
     let trace = Trace::new();
     let work = s.f.controller.flights.admission(&poem::http::Method::POST);
     let every = u32::try_from(work.available_permits()).unwrap();
     let busy = work.acquire_many(every).await.unwrap();
-    let command = s.command_in(trace.dispatch.clone(), &id, "late");
+    let command = s.command_in(trace.dispatch.clone(), VM, "late");
     tokio::time::sleep(Duration::from_millis(HELD_MS as u64 + 50)).await;
     drop(busy);
     executed(command, "late").await;
@@ -279,13 +293,10 @@ async fn a_command_that_waits_for_admission_carries_that_wait_too() {
 async fn a_caller_that_hangs_up_during_a_start_frees_the_line_and_the_next_command_joins_that_start()
  {
     let s = Stack::new().await;
-    let id = s.f.session();
-    let line = s.line(&id);
-    s.f.unplaced
-        .lock()
-        .unwrap()
-        .insert(format!("vm-runner-{id}"));
-    let gone = s.command(&id, "gone");
+    s.f.reserved("default");
+    let line = s.line(VM);
+    s.f.unplaced.lock().unwrap().insert(s.pod(VM));
+    let gone = s.command(VM, "gone");
     until(|| s.f.captured.lock().unwrap().len() == 2).await;
     assert!(!line.is_free());
     gone.abort();
@@ -295,18 +306,13 @@ async fn a_caller_that_hangs_up_during_a_start_frees_the_line_and_the_next_comma
     assert!(futures_util::poll!(std::pin::pin!(drain)).is_pending());
 
     let trace = Trace::new();
-    let next = s.command_in(trace.dispatch.clone(), &id, "next");
+    let next = s.command_in(trace.dispatch.clone(), VM, "next");
     tokio::time::sleep(Duration::from_millis(HELD_MS as u64 + 50)).await;
     assert!(line.is_starting() && !next.is_finished());
     s.f.unplaced.lock().unwrap().clear();
     executed(next, "next").await;
     assert_eq!(s.ran(), ["next"]);
     assert_eq!(s.f.captured.lock().unwrap().len(), 2, "one pod, one Secret");
-    assert_eq!(
-        s.f.patches.load(Ordering::SeqCst),
-        1,
-        "only the command that ran refreshes the VM's activity"
-    );
     assert!(trace.lane_wait_ms() >= HELD_MS);
     tokio::time::timeout(Duration::from_secs(5), s.f.controller.flights.drain())
         .await
@@ -318,11 +324,11 @@ async fn a_caller_that_hangs_up_during_a_start_frees_the_line_and_the_next_comma
 #[tokio::test]
 async fn a_close_during_a_pod_create_waits_for_it_and_leaves_no_pod_behind() {
     let s = Stack::new().await;
-    let id = s.f.session();
+    let id = s.f.reserved("default");
     let hold = s.f.create_pause.acquire().await.unwrap();
-    let starting = s.command(&id, "a");
+    let starting = s.command(VM, "a");
     s.f.create_started.notified().await;
-    let close = s.close(&id);
+    let close = s.close(VM);
     until(|| s.f.controller.sessions.lock().unwrap()[&id].is_retiring()).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!close.is_finished());
@@ -337,31 +343,21 @@ async fn a_close_during_a_pod_create_waits_for_it_and_leaves_no_pod_behind() {
 }
 
 #[tokio::test]
-async fn a_close_deletes_a_warm_vm_and_its_job_while_the_next_commands_kubernetes_call_is_stalled()
-{
-    for call in ["GET", "PATCH"] {
-        let s = Stack::new().await;
-        let id = s.f.session();
-        let job = s.job(&id).await;
-        *s.f.kube_stall.lock().unwrap() = Some((call, "pods"));
-        let stalled = s.command(&id, "stalled");
-        until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
+async fn a_close_deletes_a_warm_vm_while_the_next_commands_kubernetes_call_is_stalled() {
+    let s = Stack::new().await;
+    executed(s.command(VM, "first"), "first").await;
+    *s.f.kube_stall.lock().unwrap() = Some(("GET", "pods"));
+    let stalled = s.command(VM, "stalled");
+    until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
 
-        answer(s.close(&id))
-            .await
-            .assert_status(StatusCode::NO_CONTENT);
-        assert!(s.f.pods.lock().unwrap().is_empty(), "{call}");
-        assert!(s.f.controller.sessions.lock().unwrap().is_empty());
-        match call {
-            "GET" => refused_with(stalled, "boot_failure").await,
-            _ => answer(stalled).await.assert_status(StatusCode::NOT_FOUND),
-        }
-        answer(s.get(format!("/v1/jobs/{job}"), ""))
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
-        assert_eq!(s.ran(), [JOB]);
-        s.stop().await;
-    }
+    answer(s.close(VM))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    assert!(s.f.pods.lock().unwrap().is_empty());
+    assert!(s.f.controller.sessions.lock().unwrap().is_empty());
+    refused_with(stalled, "boot_failure").await;
+    assert_eq!(s.ran(), ["first"]);
+    s.stop().await;
 }
 
 #[tokio::test]
@@ -369,14 +365,13 @@ async fn a_close_interrupts_a_start_at_its_secret_create_and_does_not_wait_for_a
  {
     for (call, resource) in [("POST", "secrets"), ("DELETE", "pods")] {
         let s = Stack::new().await;
-        let id = s.f.session();
         *s.f.pod_status.lock().unwrap() = Some(json!({"phase":"Failed"}));
         *s.f.kube_stall.lock().unwrap() = Some((call, resource));
-        let starting = s.command(&id, "a");
+        let starting = s.command(VM, "a");
         until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
         assert_eq!(s.f.pods.lock().unwrap().len(), 1);
 
-        answer(s.close(&id))
+        answer(s.close(VM))
             .await
             .assert_status(StatusCode::NO_CONTENT);
         assert!(s.f.pods.lock().unwrap().is_empty(), "{call} {resource}");
@@ -392,41 +387,23 @@ async fn a_close_interrupts_a_start_at_its_secret_create_and_does_not_wait_for_a
 }
 
 #[tokio::test]
-async fn a_caller_that_hangs_up_while_its_vms_activity_update_is_stalled_frees_the_line() {
-    let s = Stack::new().await;
-    let id = s.f.session();
-    executed(s.command(&id, "boot"), "boot").await;
-    *s.f.kube_stall.lock().unwrap() = Some(("PATCH", "pods"));
-    let gone = s.command(&id, "gone");
-    until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
-    gone.abort();
-    executed(s.command(&id, "next"), "next").await;
-    assert_eq!(s.ran(), ["boot", "next"]);
-    s.stop().await;
-}
-
-#[tokio::test]
 async fn a_close_that_outlasts_its_limit_on_a_pod_create_keeps_the_entry_until_the_pod_is_gone() {
     let s = Stack::new().await;
-    let id = s.f.session();
+    let id = s.f.reserved("default");
     let hold = s.f.create_pause.acquire().await.unwrap();
-    let controller = Arc::clone(&s.f.controller);
-    let session = id.clone();
-    let starting = tokio::spawn(async move { controller.exec(SUBJECT, &session, &exec()).await });
+    let starting = s.command(VM, "a");
     s.f.create_started.notified().await;
     tokio::time::pause();
-    assert!(matches!(
-        s.f.controller.close(SUBJECT, &id).await,
-        Err(CloseError::Timeout)
-    ));
+    let (closed, ()) = tokio::join!(
+        s.f.controller.close(SUBJECT, VM),
+        tokio::time::advance(CLOSE_TIMEOUT * 2)
+    );
+    assert!(matches!(closed, Err(CloseError::Timeout)));
     tokio::time::resume();
     s.f.controller.reap(now()).await;
     assert!(s.f.controller.sessions.lock().unwrap().contains_key(&id));
     drop(hold);
-    assert!(matches!(
-        starting.await.unwrap().unwrap(),
-        ExecResponse::Complete(Json(ExecResult::NotExecuted(ref refused))) if refused.reason == "boot_failure"
-    ));
+    refused_with(starting, "boot_failure").await;
     s.f.controller.reap(now()).await;
     assert!(s.f.pods.lock().unwrap().is_empty());
     assert!(s.f.controller.sessions.lock().unwrap().is_empty());
@@ -436,17 +413,19 @@ async fn a_close_that_outlasts_its_limit_on_a_pod_create_keeps_the_entry_until_t
 #[tokio::test]
 async fn a_close_ends_the_running_command_and_the_ones_in_line_behind_it() {
     let s = Stack::new().await;
-    let id = s.f.session();
-    let running = s.command(&id, HELD);
+    let running = s.command(VM, HELD);
     until(|| s.ran() == [HELD]).await;
-    let waiting = s.command(&id, "waiting");
+    let waiting = s.command(VM, "waiting");
     tokio::time::sleep(Duration::from_millis(50)).await;
-    answer(s.close(&id))
+    answer(s.close(VM))
         .await
         .assert_status(StatusCode::NO_CONTENT);
-    for command in [running, waiting] {
-        answer(command).await.assert_status(StatusCode::NOT_FOUND);
-    }
+    unknown(
+        running,
+        "the VM was closed, so the command may have run; look before you send it again",
+    )
+    .await;
+    refused_with(waiting, "vm_ended").await;
     assert_eq!(s.ran(), [HELD]);
     assert!(s.f.pods.lock().unwrap().is_empty());
     s.stop().await;
@@ -455,20 +434,20 @@ async fn a_close_ends_the_running_command_and_the_ones_in_line_behind_it() {
 #[tokio::test]
 async fn a_full_line_refuses_at_once_leaves_other_vms_alone_and_reopens_when_a_waiter_hangs_up() {
     let s = Stack::new().await;
-    let (a, b) = (s.f.session(), s.f.named_session(Some("b")));
-    let running = s.command(&a, HELD);
+    let (a, b) = ("travel.a", "travel.b");
+    let running = s.command(a, HELD);
     until(|| s.ran() == [HELD]).await;
     let work = s.f.controller.flights.admission(&poem::http::Method::POST);
     let free = work.available_permits();
-    let mut waiting: Vec<_> = (0..WAITING).map(|_| s.command(&a, "waiting")).collect();
+    let mut waiting: Vec<_> = (0..WAITING).map(|_| s.command(a, "waiting")).collect();
     until(|| work.available_permits() == free - WAITING).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    refused_with(s.command(&a, "refused"), "lane_full").await;
-    executed(s.command(&b, "b"), "b").await;
+    refused_with(s.command(a, "refused"), "too_many_waiting").await;
+    executed(s.command(b, "b"), "b").await;
 
     waiting.pop().unwrap().abort();
     until(|| work.available_permits() == free - WAITING + 1).await;
-    waiting.push(s.command(&a, "waiting"));
+    waiting.push(s.command(a, "waiting"));
     until(|| work.available_permits() == free - WAITING).await;
     s.gate.add_permits(1);
     executed(running, HELD).await;
@@ -481,287 +460,256 @@ async fn a_full_line_refuses_at_once_leaves_other_vms_alone_and_reopens_when_a_w
 }
 
 #[tokio::test]
-async fn one_vms_slow_reads_and_command_hold_no_read_on_another_and_no_cancel_on_their_own() {
+async fn copies_run_beside_a_command_and_the_fifth_is_refused_until_one_of_the_four_ends() {
     let s = Stack::new().await;
-    let (a, b) = (s.f.session(), s.f.named_session(Some("b")));
-    let (job_a, job_b) = (s.job(&a).await, s.job(&b).await);
-    let files = |id: &str| format!("/v1/sessions/{id}/artifacts");
-    let file = |id: &str| format!("/v1/sessions/{id}/artifacts/file");
-    let job = |id: &str| format!("/v1/jobs/{id}");
-
-    let running = s.command(&a, HELD);
-    until(|| s.ran().contains(&HELD.to_owned())).await;
-    for (path, held, other, prefer) in [
-        ("/jobs/remote", job(&job_a), job(&job_b), "wait=20"),
-        ("/artifacts/file", file(&a), file(&b), ""),
-        ("/artifacts", files(&a), files(&b), ""),
-    ] {
-        s.jail.hold_first.lock().unwrap().insert(path);
-        let slow = s.get(held, prefer);
-        until(|| !s.jail.hold_first.lock().unwrap().contains(path)).await;
-        answer(s.get(other, prefer)).await.assert_status_is_ok();
-        if path == "/artifacts" {
-            answer(s.delete(job(&job_a))).await.assert_status_is_ok();
-        }
-        assert!(!slow.is_finished() && !running.is_finished(), "{path}");
-        s.read_gate.add_permits(1);
-        answer(slow).await.assert_status_is_ok();
+    let running = s.command(VM, HELD);
+    until(|| s.ran() == [HELD]).await;
+    let mut out = Vec::new();
+    for _ in 0..COPIES - 1 {
+        let copy = answer(s.get(VM)).await;
+        copy.assert_status_is_ok();
+        out.push(copy);
     }
-    s.gate.add_permits(1);
-    executed(running, HELD).await;
-    s.stop().await;
-}
-
-#[tokio::test]
-async fn a_full_read_line_refuses_with_a_way_on_and_a_hung_up_reader_gives_up_its_place() {
-    let s = Stack::new().await;
-    let id = s.f.session();
-    executed(s.command(&id, "boot"), "boot").await;
-    let path = format!("/v1/sessions/{id}/artifacts");
-    s.jail.hold_first.lock().unwrap().insert("/artifacts");
-    let work = s.f.controller.flights.admission(&poem::http::Method::GET);
-    let idle = work.available_permits();
-    let slow = s.get(path.clone(), "");
-    until(|| s.jail.hold_first.lock().unwrap().is_empty()).await;
-    let mut waiting: Vec<_> = (0..WAITING).map(|_| s.get(path.clone(), "")).collect();
-    until(|| work.available_permits() == idle - 1 - WAITING).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let refused = answer(s.get(path.clone(), "")).await;
+    let line = s.line(VM);
+    let copying = s.put(VM);
+    until(|| line.free_copies() == 0).await;
+    let refused = answer(s.get(VM)).await;
     refused.assert_status(StatusCode::SERVICE_UNAVAILABLE);
     refused
-        .assert_text(
-            "this session's line is full; send the request again when an earlier one has answered",
-        )
+        .assert_json(json!({"outcome":"not_executed","reason":"too_many_waiting",
+            "message":"too many requests already wait for this VM; send it again when one has answered"}))
         .await;
-    waiting.pop().unwrap().abort();
-    until(|| work.available_permits() == idle - WAITING).await;
-    waiting.push(s.get(path, ""));
-    s.read_gate.add_permits(1);
-    answer(slow).await.assert_status_is_ok();
-    for read in waiting {
-        answer(read).await.assert_status_is_ok();
+    drop(out.pop());
+    until(|| line.free_copies() == 1).await;
+    out.push(answer(s.get(VM)).await);
+
+    s.gate.add_permits(1 + COPIES);
+    executed(running, HELD).await;
+    answer(copying).await.assert_status(StatusCode::NO_CONTENT);
+    for copy in out {
+        copy.assert_header("Content-Length", 6);
+        copy.assert_text("abcdef").await;
     }
+    until(|| line.free_copies() == COPIES).await;
     s.stop().await;
 }
 
 #[tokio::test]
-async fn a_vm_is_never_idle_while_a_command_runs_and_its_idle_time_counts_from_the_answer() {
+async fn a_copy_in_whose_jail_dies_after_the_last_byte_answers_unknown_and_never_not_executed() {
     let s = Stack::new().await;
-    let id = s.f.session();
-    let age = |seconds: u64| {
-        let mut sessions = s.f.controller.sessions.lock().unwrap();
-        sessions.get_mut(&id).unwrap().active = now() - seconds;
-    };
-    let idle = || s.f.controller.list(SUBJECT)[0].idle_seconds;
-    let running = s.command(&id, HELD);
+    s.gate.add_permits(1);
+    let lost = s
+        .client
+        .put(format!("/v1/sessions/{VM}/files/lost"))
+        .header("Content-Length", 6)
+        .body("abcdef")
+        .send()
+        .await;
+    lost.assert_status(StatusCode::BAD_GATEWAY);
+    lost.assert_json(json!({"outcome":"unknown","message":
+        "the VM did not confirm the copy (jail transport failed (timeout=false, connect=false)); look at the file before you send it again"}))
+        .await;
+    s.stop().await;
+}
+
+// The 200 seconds pass on the registry's own clock, which the reaper is handed.
+#[tokio::test]
+async fn with_sixty_idle_seconds_a_vm_outlives_a_command_of_200_and_goes_60_after_it_and_not_before()
+ {
+    let s = Stack::new().await;
+    s.idle_after(60);
+    let running = s.command(VM, HELD);
     until(|| s.ran() == [HELD]).await;
-    age(301);
+    let id = s.id(VM);
+    s.f.age(&id, 200);
     s.f.controller.reap(now()).await;
-    assert_eq!(idle(), 0);
+    s.f.controller.reap(now() + 200).await;
+    assert_eq!(listed(&s, "default").0, 0);
     s.gate.add_permits(1);
     executed(running, HELD).await;
-    assert!(idle() < 5);
-
-    s.f.controller.reap(now() + 301).await;
-    assert!(s.f.controller.session(SUBJECT, &id).is_err());
+    s.goes_sixty_seconds_after_its_last_use(&id).await;
     s.stop().await;
+}
+
+#[tokio::test]
+async fn a_copy_keeps_its_vm_until_its_last_byte_and_idle_time_counts_from_there() {
+    for out in [true, false] {
+        let s = Stack::new().await;
+        s.idle_after(60);
+        executed(s.command(VM, "boot"), "boot").await;
+        let id = s.id(VM);
+        let copy = if out {
+            let copy = answer(s.get(VM)).await;
+            tokio::spawn(async move {
+                copy.assert_text("abcdef").await;
+            })
+        } else {
+            let copy = s.put(VM);
+            tokio::spawn(async move {
+                answer(copy).await.assert_status(StatusCode::NO_CONTENT);
+            })
+        };
+        until(|| s.f.controller.sessions.lock().unwrap()[&id].in_use()).await;
+        s.f.age(&id, 200);
+        s.f.controller.reap(now()).await;
+        s.f.controller.reap(now() + 200).await;
+        assert_eq!(listed(&s, "default").0, 0);
+        s.gate.add_permits(1);
+        copy.await.unwrap();
+        until(|| !s.f.controller.sessions.lock().unwrap()[&id].in_use()).await;
+        s.goes_sixty_seconds_after_its_last_use(&id).await;
+        s.stop().await;
+    }
 }
 
 fn listed(s: &Stack, name: &str) -> (u64, u64) {
-    let listed = s.f.controller.list(SUBJECT);
+    let listed = s.f.controller.list(SUBJECT).sessions;
     let vm = listed.iter().find(|vm| vm.name == name).unwrap();
     (vm.idle_seconds, vm.ends_in_seconds)
 }
-fn age(s: &Stack, id: &str, seconds: u64) {
-    let mut sessions = s.f.controller.sessions.lock().unwrap();
-    sessions.get_mut(id).unwrap().active = now() - seconds;
-}
 fn third_refused(s: &Stack) -> String {
-    let created = s.f.controller.create(
-        SUBJECT,
-        Create {
-            profile: "travel".into(),
-            name: Some("third".into()),
-        },
-    );
-    let Created::Refused(Json(refused)) = created.unwrap() else {
+    let third = s.f.controller.claim(SUBJECT, "travel.third", Use::Command);
+    let Err(Error::Quota(full)) = third.map(drop) else {
         panic!("a third VM must be refused")
     };
-    refused.message.unwrap()
-}
-fn is_live(s: &Stack, id: &str) -> bool {
-    s.f.controller.session(SUBJECT, id).is_ok()
+    full.message
 }
 
 #[tokio::test]
-async fn an_unread_job_does_not_keep_its_vm_and_its_vm_is_suggested_for_closing_last() {
+async fn a_vm_in_use_is_suggested_for_closing_last_and_the_cost_is_said() {
     let s = Stack::new().await;
-    let (scout, buyer) = (
-        s.f.named_session(Some("scout")),
-        s.f.named_session(Some("buyer")),
+    let (scout, buyer) = ("travel.scout", "travel.buyer");
+    executed(s.command(scout, "quick"), "quick").await;
+    let running = s.command(buyer, HELD);
+    until(|| s.ran().contains(&HELD.to_owned())).await;
+    s.f.age(&s.id(scout), 125);
+    let message = third_refused(&s);
+    assert!(
+        message.contains("Yours: travel.scout, idle 2 min; travel.buyer, running a command or a copy. Close travel.scout, or"),
+        "{message}"
     );
-    executed(s.command(&scout, "quick"), "quick").await;
-    let job = s.job(&buyer).await;
-    let refused = || third_refused(&s);
-    age(&s, &scout, 125);
-    age(&s, &buyer, 185);
-    let (idle, ends) = listed(&s, "buyer");
-    assert!((185..190).contains(&idle));
-    assert_eq!(idle + ends, 300);
-    let message = refused();
+    s.gate.add_permits(1);
+    executed(running, HELD).await;
+    s.f.age(&s.id(buyer), 185);
+    let message = third_refused(&s);
     assert!(
         message.contains(
-            "Yours: scout, idle 2 min; buyer, idle 3 min, may be running a command. Close scout, or"
+            "Yours: travel.buyer, idle 3 min; travel.scout, idle 2 min. Close travel.buyer, or"
         ),
         "{message}"
     );
-
-    s.jail.job_done.store(true, Ordering::SeqCst);
-    answer(s.get(format!("/v1/jobs/{job}"), ""))
-        .await
-        .assert_status_is_ok();
-    age(&s, &buyer, 185);
-    let message = refused();
-    assert!(
-        message.contains("Yours: buyer, idle 3 min; scout, idle 2 min. Close buyer, or"),
-        "{message}"
-    );
-
-    s.jail.job_done.store(false, Ordering::SeqCst);
-    s.job(&buyer).await;
-    age(&s, &buyer, 301);
-    s.f.controller.reap(now()).await;
-    assert!(!is_live(&s, &buyer));
-    assert!(is_live(&s, &scout));
     s.stop().await;
 }
 
 #[tokio::test]
-async fn a_cancel_that_comes_after_the_command_ended_leaves_its_vm_suggested_last_until_the_read() {
+async fn a_start_whose_caller_hung_up_keeps_its_vm_and_idle_time_counts_from_the_starts_end() {
     let s = Stack::new().await;
-    let (scout, buyer) = (
-        s.f.named_session(Some("scout")),
-        s.f.named_session(Some("buyer")),
-    );
-    executed(s.command(&scout, "quick"), "quick").await;
-    let job = format!("/v1/jobs/{}", s.job(&buyer).await);
-    s.jail.job_done.store(true, Ordering::SeqCst);
-    age(&s, &buyer, 200);
-    let cancel = answer(s.delete(job.clone())).await;
-    cancel.assert_status_is_ok();
-    cancel.assert_json(json!({"state":"finished"})).await;
-    assert!(listed(&s, "buyer").0 < 5);
-
-    age(&s, &scout, 125);
-    age(&s, &buyer, 185);
-    let unread = third_refused(&s);
-    assert!(
-        unread.contains("buyer, idle 3 min, may be running a command. Close scout, or"),
-        "{unread}"
-    );
-    answer(s.get(job, "")).await.assert_status_is_ok();
-    age(&s, &buyer, 185);
-    let read = third_refused(&s);
-    assert!(
-        read.contains("Yours: buyer, idle 3 min; scout, idle 2 min. Close buyer, or"),
-        "{read}"
-    );
-    s.stop().await;
-}
-
-#[tokio::test]
-async fn a_vm_whose_caller_hung_up_during_its_start_is_idle_from_the_hang_up() {
-    let s = Stack::new().await;
-    let id = s.f.session();
-    let line = s.line(&id);
-    s.f.unplaced
-        .lock()
-        .unwrap()
-        .insert(format!("vm-runner-{id}"));
-    let gone = s.command(&id, "gone");
+    let id = s.f.reserved("default");
+    let line = s.line(VM);
+    s.f.unplaced.lock().unwrap().insert(s.pod(VM));
+    let gone = s.command(VM, "gone");
     until(|| s.f.captured.lock().unwrap().len() == 2).await;
-    age(&s, &id, 200);
-    let open = listed(&s, "default").0;
     gone.abort();
     until(|| line.is_free()).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let hung_up = listed(&s, "default").0;
-    age(&s, &id, 200);
-    let (later, starting) = (listed(&s, "default").0, line.is_starting());
+    s.f.age(&id, 301);
+    s.f.controller.reap(now()).await;
+    assert!(line.is_starting() && s.f.controller.current(&id).is_ok());
+    assert_eq!(listed(&s, "default").0, 0);
     s.f.unplaced.lock().unwrap().clear();
     until(|| !line.is_starting()).await;
-    assert!(starting && open == 0 && hung_up < 5);
-    assert!((200..205).contains(&later), "{later}");
-    assert!((200..210).contains(&listed(&s, "default").0));
+    until(|| !s.f.controller.sessions.lock().unwrap()[&id].in_use()).await;
+    assert!(listed(&s, "default").0 < 5);
     assert!(s.ran().is_empty());
     s.stop().await;
 }
 
 #[tokio::test]
-async fn every_request_for_a_vm_restarts_its_idle_time_even_one_that_fails() {
+async fn a_start_that_uses_up_the_limit_answers_still_starting_and_goes_on_for_the_next_request() {
     let s = Stack::new().await;
-    let id = s.f.session();
-    let (first, second) = (s.job(&id).await, s.job(&id).await);
-    let job = format!("/v1/jobs/{first}");
-    let artifacts = format!("/v1/sessions/{id}/artifacts");
-    let idle = || listed(&s, "default").0;
-
-    s.f.kube_status.store(503, Ordering::SeqCst);
-    age(&s, &id, 200);
-    answer(s.get(job.clone(), ""))
-        .await
-        .assert_status(StatusCode::BAD_GATEWAY);
-    assert!(idle() < 5);
-    s.f.kube_status.store(200, Ordering::SeqCst);
-    for path in [job, artifacts.clone(), format!("{artifacts}/file")] {
-        age(&s, &id, 200);
-        answer(s.get(path.clone(), "")).await.assert_status_is_ok();
-        assert!(idle() < 5, "{path}");
-    }
-    for job in [first, second] {
-        age(&s, &id, 200);
-        answer(s.delete(format!("/v1/jobs/{job}")))
-            .await
-            .assert_status_is_ok();
-        assert!(idle() < 5);
-    }
-    assert!(
-        s.f.controller.sessions.lock().unwrap()[&id]
-            .unread
-            .is_empty()
-    );
-    age(&s, &id, 200);
-    let again = Create {
-        profile: "travel".into(),
-        name: None,
+    s.f.reserved("default");
+    s.f.unplaced.lock().unwrap().insert(s.pod(VM));
+    let post = |command: &str| {
+        let body = json!({"argv":[command],"deadlineMs":1000});
+        let client = Arc::clone(&s.client);
+        tokio::spawn(async move {
+            let path = format!("/v1/sessions/{VM}/exec");
+            client.post(path).body_json(&body).send().await
+        })
     };
-    assert!(matches!(
-        s.f.controller.create(SUBJECT, again).unwrap(),
-        Created::Existing(..)
-    ));
-    assert!(idle() < 5);
+    let (late, behind) = (post("late"), post("behind"));
+    for command in [late, behind] {
+        let response = answer(command).await;
+        response.assert_status_is_ok();
+        response
+            .assert_json(json!({"outcome":"not_executed","reason":"still_starting",
+                "message":"the VM is still starting and will go on; send it again in a minute"}))
+            .await;
+    }
+    assert!(s.line(VM).is_starting() && s.line(VM).is_free());
+    s.f.unplaced.lock().unwrap().clear();
+    executed(s.command(VM, "next"), "next").await;
+    assert_eq!(s.ran(), ["next"]);
+    assert_eq!(s.f.captured.lock().unwrap().len(), 2, "one pod, one Secret");
     s.stop().await;
 }
 
 #[tokio::test]
-async fn after_a_restart_job_ids_are_forgotten_and_idle_time_counts_from_the_last_command_sent() {
+async fn a_command_whose_limit_passes_behind_another_says_the_vm_is_still_busy_and_never_runs() {
+    let s = Stack::new().await;
+    let running = s.command(VM, HELD);
+    until(|| s.ran() == [HELD]).await;
+    let late = s
+        .client
+        .post(format!("/v1/sessions/{VM}/exec"))
+        .body_json(&json!({"argv":["late"],"deadlineMs":1000}))
+        .send()
+        .await;
+    late.assert_json(json!({"outcome":"not_executed","reason":"still_busy",
+        "message":"the VM was still running an earlier command at this one's time limit; send it again"}))
+        .await;
+    s.gate.add_permits(1);
+    executed(running, HELD).await;
+    assert_eq!(s.ran(), [HELD]);
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn after_a_restart_the_same_name_in_two_profiles_is_still_two_vms() {
     let mut s = Stack::new().await;
-    let id = s.f.session();
-    let job = s.job(&id).await;
+    executed(s.command("travel.a", "small"), "small").await;
+    executed(s.command("big.a", "big"), "big").await;
+    let ids = [s.id("travel.a"), s.id("big.a")];
+    s.f.restart().await;
+    assert_eq!(s.f.controller.list(SUBJECT).sessions.len(), 2);
+    for (vm, id) in ["travel.a", "big.a"].iter().zip(&ids) {
+        let session = s.f.controller.current(&s.id(vm)).unwrap();
+        assert_eq!(session.body.session_id, *id);
+    }
+    assert_eq!(s.f.pods.lock().unwrap().len(), 2);
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_starts_idle_time_again_so_a_vm_never_goes_early_and_its_age_goes_on() {
+    let mut s = Stack::new().await;
+    executed(s.command(VM, "recorded"), "recorded").await;
+    // The VM started, and its command was sent, 205 seconds before the restart.
     for pod in s.f.pods.lock().unwrap().values_mut() {
-        let sent = &mut pod["metadata"]["annotations"][ACTIVE];
-        assert!(now() - sent.as_str().unwrap().parse::<u64>().unwrap() < 5);
-        *sent = json!((now() - 200).to_string());
+        for (name, at) in pod["metadata"]["annotations"].as_object_mut().unwrap() {
+            if ["vm-runner/created", "vm-runner/active"].contains(&name.as_str()) {
+                *at = json!((now() - 205).to_string());
+            }
+        }
     }
     s.f.restart().await;
-    assert!(matches!(
-        s.f.controller.job(SUBJECT, &job, None).await,
-        Err(Error::NotFound)
-    ));
-    let (idle, ends) = listed(&s, "default");
-    assert!((200..205).contains(&idle));
-    assert_eq!(idle + ends, 300);
-    s.f.controller.reap(now() + 101).await;
-    assert!(!is_live(&s, &id));
+    let key = s.id(VM);
+    let set_idle = |sessions: &mut HashMap<String, Session>| {
+        sessions.get_mut(&key).unwrap().lifetime.idle = 60;
+    };
+    set_idle(&mut s.f.controller.sessions.lock().unwrap());
+    s.f.controller.reap(now()).await;
+    let session = s.f.controller.current(&key).unwrap();
+    assert!(now() - session.created >= 205);
+    s.goes_sixty_seconds_after_its_last_use(&key).await;
     s.stop().await;
 }

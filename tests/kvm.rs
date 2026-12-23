@@ -52,7 +52,7 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
     let now = jsonwebtoken::get_current_timestamp();
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
     header.kid = Some("kvm".into());
-    let token = jsonwebtoken::encode(&header, &json!({"iss":issuer,"sub":"system:serviceaccount:test:controller","aud":["vm-runner-jail"],"exp":now+1000,"iat":now,"nbf":now}), &jsonwebtoken::EncodingKey::from_ec_der(key.to_pkcs8v1().unwrap().as_ref())).unwrap();
+    let token = jsonwebtoken::encode(&header, &json!({"iss":issuer,"sub":"system:serviceaccount:test:controller","aud":["vm-runner-jail"],"exp":now+1300,"iat":now,"nbf":now}), &jsonwebtoken::EncodingKey::from_ec_der(key.to_pkcs8v1().unwrap().as_ref())).unwrap();
     let config = tempfile::NamedTempFile::new().unwrap();
     let mut value: Value =
         serde_yaml_ng::from_str(include_str!("../examples/vm-runner.yaml")).unwrap();
@@ -111,8 +111,8 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
             }
         }
     });
-    let outcome = tokio::time::timeout(Duration::from_secs(900), async {
-        let api = reqwest::Client::builder().timeout(Duration::from_secs(180)).build().unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(1200), async {
+        let api = reqwest::Client::builder().timeout(Duration::from_secs(260)).build().unwrap();
         let checks = if pr_guest { Some(deliver_preconditions(&api,&token).await) } else { None };
         let pid = received_ready.await.expect("jail exited before ready");
         let status = tokio::fs::read_to_string(format!("/proc/{pid}/status")).await.unwrap();
@@ -185,15 +185,13 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         assert_eq!((seen.path.as_str(), seen.subjects.as_slice(), seen.model.as_str(), seen.admitted), ("/v1/responses", ["test:kvm-vm".to_owned()].as_slice(), "unlisted", false));
         assert_eq!(received_models.upstream_calls(), if pr_guest { 2 } else { 1 }, "a model outside the subject's grant must make zero upstream calls");
         assert!(received_models.requests.lock().await.try_recv().is_err());
-        exec(&api, &token, "mkdir -p /artifacts/nested; printf hello > /artifacts/nested/test.txt").await;
-        let files: Value = api.get("http://127.0.0.1:8080/artifacts").bearer_auth(&token).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-        assert_eq!(files[0]["path"], "nested/test.txt");
-        assert_eq!(files[0]["bytes"], 5);
-        let response = api.get("http://127.0.0.1:8080/artifacts/nested%2Ftest.txt").bearer_auth(&token).header("Range", "bytes=1-3").send().await.unwrap();
-        assert_eq!(response.status(), 206);
-        assert_eq!(response.headers()["content-range"], "bytes 1-3/5");
-        assert_eq!(response.headers()["sha256"], "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
-        assert_eq!(response.text().await.unwrap(), "ell");
+        if pr_guest {
+            files_go_in_and_out_with_the_guest_users_rights(&api, &token).await;
+        } else {
+            let refused = get(&api, &token, "/etc/hostname").await;
+            assert_eq!(refused.status(), 501, "drop this check once the pinned guest copies files");
+            assert_eq!(refused.json::<Value>().await.unwrap(), json!({"reason":"invalid_request"}));
+        }
         let vmm = reqwest::Client::builder().unix_socket("/run/vm-runner/firecracker.sock").build().unwrap();
         let config: Value = vmm.get("http://localhost/vm/config").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         // Post-boot config enumerates the device manager's HashMap, not boot drive order.
@@ -218,39 +216,34 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         if pr_guest {
         assert_browser_identity(&api, &token, &received_models).await;
         ended_commands_leave_the_vm_and_its_files(&api, &token).await;
+        only_a_program_started_with_setsid_outlives_its_command(&api, &token).await;
         exec(&api, &token, "browse open 'data:text/html,<title>CDP proof</title><body style=\"background:#174b72;color:white\"><p>CDP proof without heading</p></body>'").await;
         assert_eq!(exec(&api, &token, "browse eval \"document.querySelector('h1') === null\"").await["stdout"], "true\n", "proof tab must have no heading");
         // A failed encoder must leave the artifact namespace untouched.
-        let failure = succeeded(exec_job(&api, &token, "set -eu; d=$(mktemp -d /home/jail/failed-encode.XXXXXX); printf '#!/bin/sh\\neval \"out=\\${$#}\"\\nprintf junk > \"$out\"\\necho FORCED_ENCODER_FAILURE >&2\\nexit 42\\n' > \"$d/ffmpeg\"; chmod +x \"$d/ffmpeg\"; code=0; PATH=\"$d:/usr/local/bin:/usr/bin:/bin\" record-cdp rejected || code=$?; rm -rf \"$d\"; test \"$code\" -ne 0; echo ENCODE_FAILED", 25000, async || {}).await);
+        let failure = exec_for(&api, &token, "set -eu; d=$(mktemp -d /home/jail/failed-encode.XXXXXX); printf '#!/bin/sh\\neval \"out=\\${$#}\"\\nprintf junk > \"$out\"\\necho FORCED_ENCODER_FAILURE >&2\\nexit 42\\n' > \"$d/ffmpeg\"; chmod +x \"$d/ffmpeg\"; code=0; PATH=\"$d:/usr/local/bin:/usr/bin:/bin\" record-cdp rejected || code=$?; rm -rf \"$d\"; test \"$code\" -ne 0; echo ENCODE_FAILED", LONGEST_MS).await;
         assert_capture_seconds(&failure);
         assert_eq!(exec(&api, &token, "browse eval \"typeof window.recordTimer === 'undefined' && document.querySelector('[data-cdp-recording]') === null\"").await["stdout"], "true\n", "record-cdp must leave the page unchanged");
         assert!(failure["stdout"].as_str().unwrap().contains("CDP_FRAME_ELAPSED_MS="), "capture must complete before forced encoder failure: {failure}");
         assert_eq!(failure["stdout"].as_str().unwrap().lines().last(), Some("ENCODE_FAILED"));
         assert!(failure["stderr"].as_str().unwrap().contains("FORCED_ENCODER_FAILURE"), "the encode, not capture, must be the failing step: {failure}");
         let files = list_artifacts(&api, &token).await;
-        assert!(!files.iter().any(|f| f["path"].as_str().unwrap().contains("rejected")));
+        assert!(!files.iter().any(|f| f["name"].as_str().unwrap().contains("rejected")));
 
         // Record the most recently opened tab and compare every observed artifact to final content.
-        let mut sampled = Vec::new();
-        let result = succeeded(exec_job(&api, &token, "record-cdp proof", 25000, async || {
-            sampled.push(list_artifacts(&api, &token).await);
-        }).await);
-        assert!(!sampled.is_empty(), "no artifact listing completed after observing the recording job running and before observing its terminal result");
+        let (result, sampled) = exec_while_listing_artifacts(&api, &token, "record-cdp proof").await;
+        assert!(!sampled.is_empty(), "no listing completed while the recording command ran");
         println!("encode stdout: {}", result["stdout"]);
         assert_capture_seconds(&result);
         assert!(result["stdout"].as_str().unwrap().contains("published /artifacts/proof.mp4"));
         let files = list_artifacts(&api, &token).await;
-        assert!(sampled.iter().all(|sample| samples_match_final(&entries(sample), &files)), "observed partial or unpublished proof entry: {sampled:?}; final: {files:?}");
+        assert!(sampled.iter().all(|sample| samples_match_final(sample, &files)), "observed partial or unpublished proof entry: {sampled:?}; final: {files:?}");
         let proof = assert_recording(&api, &token, "proof", 30.0).await;
-        let prior_hash = proof.movie["sha256"].clone();
-        let duplicate = exec_job(&api, &token, "record-cdp proof", 25000, async || {}).await;
+        let duplicate = exec_raw(&api, &token, "record-cdp proof", LONGEST_MS).await;
         assert_capture_seconds(&duplicate);
         assert_eq!(duplicate["outcome"], "executed");
         assert_ne!(duplicate["exitCode"], 0, "existing artifact must not be overwritten");
         assert!(duplicate["stderr"].as_str().unwrap().contains("FileExistsError"), "the existing name, not capture, must cause refusal: {duplicate}");
-        let after = list_artifacts(&api, &token).await;
-        assert_eq!(after.iter().find(|f| f["path"] == "proof.mp4").unwrap()["sha256"], prior_hash);
-        assert_eq!(read_artifact(&api, &token, after.iter().find(|f| f["path"] == "proof.mp4").unwrap()).await, proof.bytes);
+        assert_eq!(read_artifact(&api, &token, "proof.mp4").await, proof.bytes);
 
         exec(&api, &token, r#"browse <<'BROWSE'
 open 'data:text/html,<title>Selected green tab</title><body style="background:%2311cc33">Selected green tab</body>'
@@ -258,29 +251,33 @@ open --tab 'data:text/html,<title>Last purple tab</title><body style="background
 tab 0
 BROWSE"#).await;
         assert_eq!(exec(&api, &token, "browse eval 'getComputedStyle(document.body).backgroundColor'").await["stdout"], "\"rgb(17, 204, 51)\"\n", "browse must select the green tab before recording");
-        let mut sampled = Vec::new();
-        succeeded(exec_job(&api, &token, "browse record current", 1000, async || {
-            sampled.push(list_artifacts(&api, &token).await);
-        }).await);
-        assert!(!sampled.is_empty(), "browse record must expose a running job before its terminal result");
+        let (_, sampled) = exec_while_listing_artifacts(&api, &token, "browse record current").await;
+        assert!(!sampled.is_empty(), "no listing completed while browse record ran");
         let files = list_artifacts(&api, &token).await;
-        assert!(sampled.iter().all(|sample| samples_match_final(&entries(sample), &files)), "observed partial or unpublished browse recording: {sampled:?}; final: {files:?}");
+        assert!(sampled.iter().all(|sample| samples_match_final(sample, &files)), "observed partial or unpublished browse recording: {sampled:?}; final: {files:?}");
         let selected = assert_recording(&api, &token, "current", 10.0).await;
         let pixel = (719 * 1280 + 1279) * 3;
         assert_eq!(&selected.preview[pixel..pixel + 3], &[0x11, 0xcc, 0x33], "recording must show the selected green tab, not the last purple tab");
         exec(&api, &token, "browse record start session").await;
         exec(&api, &token, "browse tab 1").await;
-        let result = succeeded(exec_job(&api, &token, r#"set -eu
+        let watch = |seconds: u32| format!(r#"set -eu
 peak=0
-while test -d /scratch/recordings/active; do
-    used=$(awk '/^MemTotal:/ {total=$2} /^MemAvailable:/ {print total-$2}' /proc/meminfo)
+end=$(($(date +%s) + {seconds}))
+while test -d /scratch/recordings/active && test "$(date +%s)" -lt "$end"; do
+    used=$(awk '/^MemTotal:/ {{total=$2}} /^MemAvailable:/ {{print total-$2}}' /proc/meminfo)
     if test "$used" -gt "$peak"; then peak=$used; fi
     sleep 0.2
 done
-echo "peak_used_kib=$peak"
-browse record stop session"#, 1000, async || {}).await);
+echo "peak_used_kib=$peak""#);
+        // The recording takes five minutes, so its first watch is also the command of 200 seconds.
+        let began = tokio::time::Instant::now();
+        let first = exec_for(&api, &token, &watch(200), LONGEST_MS).await;
+        assert!((199..230).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+        assert_eq!(first["stdout"].as_str().unwrap().lines().count(), 1, "{first}");
+        let rest = format!("{}\nbrowse record stop session", watch(150));
+        let result = exec_for(&api, &token, &rest, LONGEST_MS).await;
         let report = result["stdout"].as_str().unwrap();
-        println!("five-minute recording on 1 vCPU / 512 MiB: {report}");
+        println!("five-minute recording on 1 vCPU / 512 MiB: {} {report}", first["stdout"]);
         assert!(report.contains("time limit reached") && report.contains("encode_seconds="));
         assert_recording(&api, &token, "session", 300.0).await;
         }
@@ -353,11 +350,16 @@ async fn deliver_preconditions(api: &reqwest::Client, token: &str) -> String {
     checks
 }
 
+const LONGEST_MS: u32 = 240_000;
 async fn exec(api: &reqwest::Client, token: &str, script: &str) -> Value {
-    succeeded(exec_raw(api, token, script).await)
+    exec_for(api, token, script, 25_000).await
+}
+async fn exec_for(api: &reqwest::Client, token: &str, script: &str, deadline_ms: u32) -> Value {
+    succeeded(exec_raw(api, token, script, deadline_ms).await)
 }
 fn succeeded(result: Value) -> Value {
     assert_eq!(result["outcome"], "executed", "{result}");
+    assert_eq!(result["timedOut"], false, "{result}");
     assert_eq!(result["exitCode"], 0, "{result}");
     result
 }
@@ -414,7 +416,6 @@ async fn assert_browser_identity(api: &reqwest::Client, token: &str, upstream: &
     println!("Browser identity: {receipt}");
 }
 struct Recording {
-    movie: Value,
     bytes: Vec<u8>,
     preview: Vec<u8>,
 }
@@ -424,17 +425,8 @@ async fn assert_recording(
     name: &str,
     seconds: f64,
 ) -> Recording {
-    let files = list_artifacts(api, token).await;
-    let movie = files
-        .iter()
-        .find(|f| f["path"] == format!("{name}.mp4"))
-        .unwrap();
-    let png = files
-        .iter()
-        .find(|f| f["path"] == format!("{name}.png"))
-        .unwrap();
-    let movie_bytes = read_artifact(api, token, movie).await;
-    let png_bytes = read_artifact(api, token, png).await;
+    let movie_bytes = read_artifact(api, token, &format!("{name}.mp4")).await;
+    let png_bytes = read_artifact(api, token, &format!("{name}.png")).await;
     let dir = tempfile::tempdir().unwrap();
     let mp4_path = dir.path().join(format!("{name}.mp4"));
     let png_path = dir.path().join(format!("{name}.png"));
@@ -455,11 +447,7 @@ async fn assert_recording(
         .unwrap();
     assert!(probe.status.success());
     let measured: Value = serde_json::from_slice(&probe.stdout).unwrap();
-    println!(
-        "MP4 actual bytes={} sha256={} ffprobe={measured}",
-        movie_bytes.len(),
-        movie["sha256"]
-    );
+    println!("MP4 actual bytes={} ffprobe={measured}", movie_bytes.len());
     assert_eq!(measured["streams"][0]["codec_name"], "h264");
     assert_eq!(measured["streams"][0]["width"], 1280);
     assert_eq!(measured["streams"][0]["height"], 720);
@@ -503,40 +491,21 @@ async fn assert_recording(
         "PNG must match the first video frame despite lossy H.264"
     );
     Recording {
-        movie: movie.clone(),
         bytes: movie_bytes,
         preview,
     }
 }
-fn entries(files: &[Value]) -> Vec<(String, u64, String)> {
-    files
-        .iter()
-        .map(|file| {
-            (
-                file["path"].as_str().unwrap().to_owned(),
-                file["bytes"].as_u64().unwrap(),
-                file["sha256"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect()
-}
-fn samples_match_final(samples: &[(String, u64, String)], final_files: &[Value]) -> bool {
-    let final_entries = entries(final_files);
-    samples.iter().all(|sample| final_entries.contains(sample))
+fn samples_match_final(samples: &[Value], final_files: &[Value]) -> bool {
+    samples.iter().all(|sample| final_files.contains(sample))
 }
 #[test]
 fn sampled_listing_rejects_partial_or_hidden_entries() {
-    let final_files = [json!({"path":"proof.mp4","bytes":10,"sha256":"final"})];
-    assert!(samples_match_final(
-        &[("proof.mp4".into(), 10, "final".into())],
-        &final_files
-    ));
+    let entry = |name: &str, bytes: u64| json!({"name":name,"type":"file","bytes":bytes});
+    let final_files = [entry("proof.mp4", 10)];
+    assert!(samples_match_final(&[entry("proof.mp4", 10)], &final_files));
+    assert!(!samples_match_final(&[entry("proof.mp4", 5)], &final_files));
     assert!(!samples_match_final(
-        &[("proof.mp4".into(), 5, "partial".into())],
-        &final_files
-    ));
-    assert!(!samples_match_final(
-        &[(".proof.tmp".into(), 5, "partial".into())],
+        &[entry(".proof.tmp", 5)],
         &final_files
     ));
 }
@@ -598,73 +567,48 @@ async fn submit(
         .await
         .unwrap()
 }
-async fn exec_raw(api: &reqwest::Client, token: &str, script: &str) -> Value {
-    let response = submit(api, token, script, 25000).await;
+async fn exec_raw(api: &reqwest::Client, token: &str, script: &str, deadline_ms: u32) -> Value {
+    let response = submit(api, token, script, deadline_ms).await;
     assert_eq!(response.status(), 200);
     response.json().await.unwrap()
 }
-async fn exec_job(
+async fn exec_while_listing_artifacts(
     api: &reqwest::Client,
     token: &str,
     script: &str,
-    deadline_ms: u32,
-    mut sample: impl AsyncFnMut(),
-) -> Value {
-    let response = submit(api, token, script, deadline_ms).await;
-    let status = response.status();
-    let pending: Value = response.json().await.unwrap();
-    assert_eq!(
-        status, 202,
-        "recording must outlive its {deadline_ms} ms response deadline: {pending}"
-    );
-    assert_eq!(pending["outcome"], "unknown", "{pending}");
-    let job = format!(
-        "http://127.0.0.1:8080/jobs/{}",
-        pending["jobId"].as_str().unwrap()
-    );
-    tokio::time::timeout(Duration::from_secs(480), async {
-        loop {
-            let response = api.get(&job).bearer_auth(token).send().await.unwrap();
-            assert_eq!(response.status(), 200, "job outcome must be known");
-            let view: Value = response.json().await.unwrap();
-            if view["state"] != "running" {
-                println!("{script}: job {job} finished: {}", view["outcome"]);
-                return view;
-            }
-            sample().await;
+) -> (Value, Vec<Vec<Value>>) {
+    let mut listings = Vec::new();
+    let running = exec_for(api, token, script, LONGEST_MS);
+    tokio::pin!(running);
+    loop {
+        let listing = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            list_artifacts(api, token).await
+        };
+        tokio::select! {
+            result = &mut running => return (result, listings),
+            listing = listing => listings.push(listing),
         }
-    })
-    .await
-    .expect("job did not finish within 480 s of its 202")
+    }
 }
 async fn ended_commands_leave_the_vm_and_its_files(api: &reqwest::Client, token: &str) {
-    let long = "echo kept > kept; sleep 600 & echo $$ $! > pids; wait";
+    let long = "echo kept > kept; echo said; sleep 600 & echo $$ $! > pids; wait";
     let check = "for _ in $(seq 50); do alive=; for pid in $(cat pids); do if kill -0 $pid 2>/dev/null; then alive=$pid; fi; done; if [ -z \"$alive\" ]; then break; fi; sleep 0.1; done; cat kept; echo alive=$alive; rm kept pids";
-    let response = submit(api, token, long, 1000).await;
-    assert_eq!(response.status(), 202);
-    let pending: Value = response.json().await.unwrap();
-    let job = format!(
-        "http://127.0.0.1:8080/jobs/{}",
-        pending["jobId"].as_str().unwrap()
-    );
-    let response = api.delete(&job).bearer_auth(token).send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(
-        response.json::<Value>().await.unwrap(),
-        json!({"state":"cancelled"})
-    );
+    let ended = exec_raw(api, token, long, 1000).await;
+    assert_eq!(ended["outcome"], "executed", "{ended}");
+    assert_eq!(ended["timedOut"], true, "{ended}");
+    assert_eq!(ended["stdout"], "said\n", "{ended}");
     let next = tokio::time::timeout(Duration::from_secs(10), exec(api, token, check)).await;
     assert_eq!(
-        next.expect("cancel must free the VM")["stdout"],
+        next.expect("a command's time limit must free the VM")["stdout"],
         "kept\nalive=\n"
     );
 
     let dropped = api
         .post("http://127.0.0.1:8080/exec")
         .bearer_auth(token)
-        .json(&json!({"argv":["/bin/sh","-c",long],"deadlineMs":25000}))
-        .timeout(Duration::from_secs(3))
+        .json(&json!({"argv":["/bin/sh","-c",long],"deadlineMs":LONGEST_MS}))
+        .timeout(Duration::from_secs(5))
         .send()
         .await;
     assert!(dropped.unwrap_err().is_timeout());
@@ -673,6 +617,78 @@ async fn ended_commands_leave_the_vm_and_its_files(api: &reqwest::Client, token:
         next.expect("a hang-up must free the VM")["stdout"],
         "kept\nalive=\n"
     );
+}
+async fn only_a_program_started_with_setsid_outlives_its_command(
+    api: &reqwest::Client,
+    token: &str,
+) {
+    let started = exec(api, token, "setsid -f sleep 300; sleep 301 & echo started");
+    let started = tokio::time::timeout(Duration::from_secs(10), started).await;
+    assert_eq!(
+        started
+            .expect("the sleepers hold the command's output open, and it must not wait for them")["stdout"],
+        "started\n"
+    );
+    let sleepers = r"for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null) || continue; case $c in 'sleep 30'?' ') echo $c; kill ${p#/proc/};; esac; done";
+    assert_eq!(exec(api, token, sleepers).await["stdout"], "sleep 300\n");
+}
+async fn files_go_in_and_out_with_the_guest_users_rights(api: &reqwest::Client, token: &str) {
+    const SIZE: usize = 8 * 1024 * 1024;
+    let mut random = vec![0; SIZE];
+    aws_lc_rs::rand::fill(&mut random).unwrap();
+    assert_eq!(put(api, token, "blob", random.clone()).await.0, 204);
+    let sum = exec(api, token, "sha256sum < /home/jail/blob").await;
+    let back = get(api, token, "blob").await;
+    assert_eq!(back.status(), 200);
+    let sha256 = back.headers()["sha256"].to_str().unwrap().to_owned();
+    assert_eq!(sum["stdout"], format!("{sha256}  -\n"));
+    assert!(
+        back.bytes().await.unwrap() == random,
+        "8 MiB must come back unchanged"
+    );
+
+    let half = hyper::body::Bytes::from(vec![0; SIZE / 2]);
+    let broken = futures_util::stream::iter([
+        Ok(hyper::body::Frame::data(half)),
+        Err(std::io::Error::other("the caller went")),
+    ]);
+    let broken = file(api, token, reqwest::Method::PUT, "blob")
+        .header("Content-Length", SIZE)
+        .header("Content-Type", "application/octet-stream")
+        .body(reqwest::Body::wrap(http_body_util::StreamBody::new(broken)))
+        .send()
+        .await;
+    assert!(broken.is_err());
+    let left = r"for _ in $(seq 50); do ls -A | grep -q '^\.copy-' || break; sleep 0.1; done; ls -A | grep '^\.copy-' | wc -l";
+    assert_eq!(exec(api, token, left).await["stdout"], "0\n");
+    let old = get(api, token, "blob").await.bytes().await.unwrap();
+    assert!(old == random, "an interrupted copy must leave the old file");
+
+    exec(
+        api,
+        token,
+        "test -e /etc/shadow; test ! -r /etc/shadow; ln -s /etc/shadow secret; ln -s /etc outside",
+    )
+    .await;
+    for path in [
+        "/etc/shadow",
+        "../../etc/shadow",
+        "secret",
+        "outside/shadow",
+        "/root/new",
+    ] {
+        if path != "/root/new" {
+            let refused = get(api, token, path).await;
+            assert_eq!(refused.status(), 403, "GET {path}");
+            assert_eq!(
+                refused.json::<Value>().await.unwrap(),
+                json!({"reason":"forbidden"})
+            );
+        }
+        let refused = put(api, token, path, b"guest".to_vec()).await;
+        assert_eq!(refused, (403, json!({"reason":"forbidden"})), "PUT {path}");
+    }
+    exec(api, token, "rm secret outside blob").await;
 }
 async fn stderr_probe_on_failure(api: &reqwest::Client, token: &str, url: &str) {
     let script = format!(
@@ -723,25 +739,9 @@ for d in /proc/[0-9]*; do
 done
 "#;
 async fn browser_diagnostic(api: &reqwest::Client, token: &str) {
-    let response = submit(api, token, BROWSER_DIAGNOSTIC, 25000).await;
+    let response = submit(api, token, BROWSER_DIAGNOSTIC, 60_000).await;
     let status = response.status();
-    let mut view: Value = response.json().await.unwrap_or_default();
-    if status == 202 {
-        let job = format!(
-            "http://127.0.0.1:8080/jobs/{}",
-            view["jobId"].as_str().unwrap_or_default()
-        );
-        for _ in 0..60 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let Ok(response) = api.get(&job).bearer_auth(token).send().await else {
-                break;
-            };
-            view = response.json().await.unwrap_or_default();
-            if view["state"] != "running" {
-                break;
-            }
-        }
-    }
+    let view: Value = response.json().await.unwrap_or_default();
     println!(
         "browser diagnostic (HTTP {status}, outcome {}):\n{}\n== diagnostic stderr\n{}",
         view["outcome"],
@@ -778,42 +778,45 @@ async fn browser_diagnostic(api: &reqwest::Client, token: &str) {
         lines[lines.len().saturating_sub(30)..].join("\n")
     );
 }
-async fn list_artifacts(api: &reqwest::Client, token: &str) -> Vec<Value> {
-    api.get("http://127.0.0.1:8080/artifacts")
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
+fn file(
+    api: &reqwest::Client,
+    token: &str,
+    method: reqwest::Method,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    let mut url = reqwest::Url::parse("http://127.0.0.1:8080/files").unwrap();
+    url.query_pairs_mut().append_pair("path", path);
+    if method == reqwest::Method::GET {
+        url.query_pairs_mut().append_pair("maxBytes", "67108864");
+    }
+    api.request(method, url).bearer_auth(token)
 }
-async fn read_artifact(api: &reqwest::Client, token: &str, listed: &Value) -> Vec<u8> {
-    let path = listed["path"].as_str().unwrap();
-    let response = api
-        .get(format!("http://127.0.0.1:8080/artifacts/{path}"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    assert_eq!(
-        response.headers()["sha256"],
-        listed["sha256"].as_str().unwrap()
-    );
+async fn get(api: &reqwest::Client, token: &str, path: &str) -> reqwest::Response {
+    let get = file(api, token, reqwest::Method::GET, path);
+    get.send().await.unwrap()
+}
+async fn put(api: &reqwest::Client, token: &str, path: &str, bytes: Vec<u8>) -> (u16, Value) {
+    let put = file(api, token, reqwest::Method::PUT, path)
+        .header("Content-Type", "application/octet-stream")
+        .body(bytes);
+    let response = put.send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or_default())
+}
+async fn list_artifacts(api: &reqwest::Client, token: &str) -> Vec<Value> {
+    let listed = get(api, token, "/artifacts").await;
+    let listed: Value = listed.error_for_status().unwrap().json().await.unwrap();
+    listed["entries"].as_array().unwrap().clone()
+}
+async fn read_artifact(api: &reqwest::Client, token: &str, name: &str) -> Vec<u8> {
+    let response = get(api, token, &format!("/artifacts/{name}")).await;
+    let response = response.error_for_status().unwrap();
+    let sent = response.headers()["sha256"].to_str().unwrap().to_owned();
     let bytes = response.bytes().await.unwrap().to_vec();
-    assert_eq!(bytes.len() as u64, listed["bytes"].as_u64().unwrap());
     let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
-    let hex = hash
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    assert_eq!(hex, listed["sha256"]);
-    println!("artifact {path} bytes={} sha256={hex}", bytes.len());
+    let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, sent);
+    println!("artifact {name} bytes={} sha256={hex}", bytes.len());
     bytes
 }
 async fn decoded_rgb(path: &std::path::Path) -> Vec<u8> {

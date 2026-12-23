@@ -17,7 +17,7 @@ profiles:
     shape: pw-1c1g
     image: ghcr.io/dekopon-agents/vm-runner-guest@sha256:0000000000000000000000000000000000000000000000000000000000000000 # replace with published digest
     browser: headless
-    idleSeconds: 1800 # above the 1200 s a command may run, or an unread one can lose its VM
+    idleSeconds: 1800 # from the end of the last command or copy
     maxSeconds: 1800
     egress:
       allow:

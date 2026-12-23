@@ -294,6 +294,11 @@ async fn a_caller_that_hangs_up_during_a_start_frees_the_line_and_the_next_comma
     executed(next, "next").await;
     assert_eq!(s.ran(), ["next"]);
     assert_eq!(s.f.captured.lock().unwrap().len(), 2, "one pod, one Secret");
+    assert_eq!(
+        s.f.patches.load(Ordering::SeqCst),
+        1,
+        "only the command that ran refreshes the VM's activity"
+    );
     assert!(trace.lane_wait_ms() >= HELD_MS);
     tokio::time::timeout(Duration::from_secs(5), s.f.controller.flights.drain())
         .await
@@ -320,6 +325,75 @@ async fn a_close_during_a_pod_create_waits_for_it_and_leaves_no_pod_behind() {
     assert!(s.f.pods.lock().unwrap().is_empty());
     assert!(s.f.controller.sessions.lock().unwrap().is_empty());
     assert!(s.ran().is_empty());
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_close_deletes_a_warm_vm_and_its_job_while_the_next_commands_kubernetes_call_is_stalled()
+{
+    for call in ["GET", "PATCH"] {
+        let s = Stack::new().await;
+        let id = s.f.session();
+        let job = s.job(&id).await;
+        *s.f.kube_stall.lock().unwrap() = Some((call, "pods"));
+        let stalled = s.command(&id, "stalled");
+        until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
+
+        answer(s.close(&id))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert!(s.f.pods.lock().unwrap().is_empty(), "{call}");
+        assert!(s.f.controller.sessions.lock().unwrap().is_empty());
+        match call {
+            "GET" => refused_with(stalled, "boot_failure").await,
+            _ => answer(stalled).await.assert_status(StatusCode::NOT_FOUND),
+        }
+        answer(s.get(format!("/v1/jobs/{job}"), ""))
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        assert_eq!(s.ran(), [JOB]);
+        s.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_close_interrupts_a_start_at_its_secret_create_and_does_not_wait_for_a_failed_starts_cleanup()
+ {
+    for (call, resource) in [("POST", "secrets"), ("DELETE", "pods")] {
+        let s = Stack::new().await;
+        let id = s.f.session();
+        *s.f.pod_status.lock().unwrap() = Some(json!({"phase":"Failed"}));
+        *s.f.kube_stall.lock().unwrap() = Some((call, resource));
+        let starting = s.command(&id, "a");
+        until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
+        assert_eq!(s.f.pods.lock().unwrap().len(), 1);
+
+        answer(s.close(&id))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert!(s.f.pods.lock().unwrap().is_empty(), "{call} {resource}");
+        assert!(s.f.controller.sessions.lock().unwrap().is_empty());
+        if call == "POST" {
+            refused_with(starting, "boot_failure").await;
+        } else {
+            starting.abort();
+        }
+        assert!(s.ran().is_empty());
+        s.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_caller_that_hangs_up_while_its_vms_activity_update_is_stalled_frees_the_line() {
+    let s = Stack::new().await;
+    let id = s.f.session();
+    executed(s.command(&id, "boot"), "boot").await;
+    *s.f.kube_stall.lock().unwrap() = Some(("PATCH", "pods"));
+    let gone = s.command(&id, "gone");
+    until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
+    gone.abort();
+    executed(s.command(&id, "next"), "next").await;
+    assert_eq!(s.ran(), ["boot", "next"]);
     s.stop().await;
 }
 

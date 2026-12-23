@@ -255,8 +255,8 @@ impl Controller {
         key: &str,
         session: &Session,
         headers: &hyper::HeaderMap,
-        // A reap or close may retire this entry, but cannot free it until this start has settled.
-        _starting: Starting,
+        // A reap or close may retire this entry, but cannot free it until this is dropped.
+        starting: Starting,
     ) -> Result<url::Url, Error> {
         let name = session
             .pod
@@ -282,15 +282,18 @@ impl Controller {
                 .1.preconditions;
             let mut delivery = Delivery::begin(session, required, headers)?;
             let mut pod = if session.pod.is_some() {
-                let pod = self
-                    .pods
-                    .get_opt(&name)
+                let pod = session
+                    .line
+                    .unless_retired(async { Ok(self.pods.get_opt(&name).await?) })
                     .await?
                     .ok_or(Error::Boot("pod missing"))?;
                 record("warm", &pod);
                 pod
             } else {
-                let (pod, mut secret) = self.manifests(session, &name).await?;
+                let (pod, mut secret) = session
+                    .line
+                    .unless_retired(self.manifests(session, &name))
+                    .await?;
                 // Record before create so a lost create response still leaves a reapable pod name.
                 if let Some(stored) = self
                     .sessions
@@ -323,10 +326,16 @@ impl Controller {
                     pod.controller_owner_ref(&())
                         .ok_or(Error::Boot("pod owner reference missing"))?,
                 ]);
-                self.secrets
-                    .create(&PostParams::default(), &secret)
-                    .await
-                    .map_err(kubernetes("config secret create failed"))?;
+                // Kubernetes collects a Secret that commits after its owner pod is gone.
+                session
+                    .line
+                    .unless_retired(async {
+                        self.secrets
+                            .create(&PostParams::default(), &secret)
+                            .await
+                            .map_err(kubernetes("config secret create failed"))
+                    })
+                    .await?;
                 pod
             };
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -398,11 +407,7 @@ impl Controller {
                     .await?
                     .ok_or(Error::Boot("pod missing"))?;
             } };
-            let address = tokio::select! {
-                biased;
-                () = session.line.retired() => return Err(Error::Boot("session retiring")),
-                address = healthy => address?,
-            };
+            let address = session.line.unless_retired(healthy).await?;
             if let Some(stored) = self
                 .sessions
                 .lock()
@@ -452,16 +457,10 @@ impl Controller {
             self.drop_retired_jobs(&sessions);
             (registered, grace)
         };
-        if registered
-            && let Ok(Some(pod)) = self.pods.get_opt(&name).await
-            && let Some(stored) = self
-                .sessions
-                .lock()
-                .expect("session registry poisoned")
-                .get_mut(key)
-        {
-            stored.pod_end = PodEnd::from_pod(&pod);
-            stored.pod_read = true;
+        // The entry is retired and its create has settled, so a close need not wait for this cleanup.
+        drop(starting);
+        if registered && let Ok(Some(pod)) = self.pods.get_opt(&name).await {
+            self.remember_pod_end(key, Some(&pod));
         }
         let gone = !registered
             || match delete_pod(&self.pods, &name, grace).await {

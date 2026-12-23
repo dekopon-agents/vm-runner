@@ -79,7 +79,8 @@ pub(super) struct Line {
     reads: Lane,
     waits: Lane,
     pub(super) downloads: Arc<Semaphore>,
-    // Held by the request that runs a start, which can outlive that request's turn.
+    // Held by the request that runs a start, which can outlive that request's turn. A close waits for
+    // it, so of a start's awaits only the pod create may run on after the session retires.
     start: Arc<Mutex<()>>,
     retired: CancellationToken,
 }
@@ -120,5 +121,15 @@ impl Line {
     }
     pub(super) async fn retired(&self) {
         self.retired.cancelled().await;
+    }
+    pub(super) async fn unless_retired<T>(
+        &self,
+        step: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        tokio::select! {
+            biased;
+            () = self.retired() => Err(Error::Boot("session retiring")),
+            value = step => value,
+        }
     }
 }

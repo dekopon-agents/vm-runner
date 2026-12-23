@@ -25,6 +25,8 @@ pub(crate) struct Fixture {
     calls: Arc<AtomicUsize>,
     create_pause: Arc<tokio::sync::Semaphore>,
     create_started: Arc<tokio::sync::Notify>,
+    // The first Kubernetes request that matches never gets an answer; later ones do.
+    kube_stall: Arc<Mutex<Option<(&'static str, &'static str)>>>,
     kube_status: Arc<AtomicUsize>,
     health_status: Arc<AtomicUsize>,
     patches: Arc<AtomicUsize>,
@@ -76,6 +78,8 @@ impl Fixture {
         let pause = Arc::clone(&create_pause);
         let create_started = Arc::new(tokio::sync::Notify::new());
         let started = Arc::clone(&create_started);
+        let kube_stall = Arc::new(Mutex::new(None::<(&'static str, &'static str)>));
+        let stalls = Arc::clone(&kube_stall);
         let kube_status = Arc::new(AtomicUsize::new(200));
         let kube_code = Arc::clone(&kube_status);
         let patches = Arc::new(AtomicUsize::new(0));
@@ -97,6 +101,7 @@ impl Fixture {
                 let pause = Arc::clone(&pause);
                 let started = Arc::clone(&started);
                 let kube_code = Arc::clone(&kube_code);
+                let stalls = Arc::clone(&stalls);
                 let patch_count = Arc::clone(&patch_count);
                 let current_status = Arc::clone(&current_status);
                 let read_delay = Arc::clone(&read_delay);
@@ -108,6 +113,12 @@ impl Fixture {
                     let uri = request.uri().clone();
                     let name = uri.path().rsplit('/').next().unwrap().to_owned();
                     let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let stalled = stalls.lock().unwrap().take_if(|(stalled, resource)| {
+                        method == *stalled && uri.path().contains(&format!("/{resource}"))
+                    });
+                    if stalled.is_some() {
+                        std::future::pending::<()>().await;
+                    }
                     let mut status = 200;
                     let code = kube_code.load(Ordering::SeqCst);
                     if method == "GET" && code == 0 {
@@ -314,6 +325,7 @@ impl Fixture {
             calls,
             create_pause,
             create_started,
+            kube_stall,
             kube_status,
             health_status,
             patches,

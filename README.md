@@ -74,8 +74,8 @@ session without a pod closes immediately. Missing or foreign IDs return 404
 If cleanup exceeds 20 seconds, the API returns 504 `session_delete_timeout`.
 The reaper retries cleanup after either error. A close does not queue behind the session's
 commands: it ends the running one and those in line, which answer 404, and a start, whose command
-answers `not_executed` with reason `boot_failure`. If that start's pod create is still in flight,
-the close waits for it, so the pod it makes is deleted too. Without `jails`, session requests
+answers `not_executed` with reason `boot_failure`. The close waits for a command in one case only: a
+pod create still in flight, so that the pod it makes is deleted too. Without `jails`, session requests
 return 503.
 
 Configure `jails` for both controller and jail roles; `controllerSubject` is required and

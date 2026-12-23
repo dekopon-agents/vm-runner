@@ -428,14 +428,24 @@ impl Controller {
             return Ok(ExecResponse::Complete(Json(result)));
         }
         let (key, session) = self.session(subject, id)?;
-        let address = self.target(&key, &session).await?;
         let Some(_turn) = turn else {
             return abandoned();
         };
-        let response = tokio::select! {
+        let dispatched = async {
+            let address = self.target(&key, &session).await?;
+            let response = self
+                .send(
+                    reqwest::Method::POST,
+                    address.join("exec")?,
+                    Some((exec, push)),
+                )
+                .await?;
+            Ok::<_, Error>((address, response))
+        };
+        let (address, response) = tokio::select! {
             biased;
             // Ahead of the hang-up: a 202 that has arrived names a job that only a DELETE can end.
-            response = self.send(reqwest::Method::POST, address.join("exec")?, Some((exec, push))) => response?,
+            dispatched = dispatched => dispatched?,
             // Closing the connection makes the jail end a command whose job ID it has not returned.
             () = session.line.retired() => return Err(Error::NotFound),
             () = caller.disconnected() => return abandoned(),

@@ -56,6 +56,8 @@ pub(crate) struct Shape {
     pub net_mbps: NonZeroU32,
 }
 const POD_OVERHEAD_MIB: u64 = 128;
+// Kubernetes refuses a pod whose activeDeadlineSeconds is larger.
+const MAX_POD_DEADLINE_SECONDS: u64 = i32::MAX as u64;
 impl Shape {
     pub fn pod_memory(&self) -> u64 {
         u64::from(self.memory.get()) + POD_OVERHEAD_MIB
@@ -478,7 +480,9 @@ pub enum Conflict {
         "egress allow entry in profile {0} must be http://host[:port] or https://host[:port]: {1}"
     )]
     EgressAllow(String, String),
-    #[error("idleSeconds and maxSeconds must be at least 60, with idleSeconds <= maxSeconds: {0}")]
+    #[error(
+        "idleSeconds and maxSeconds must be from 60 to 2147483647, with idleSeconds <= maxSeconds: {0}"
+    )]
     Lifetime(String),
     #[error("a VM of profile {0} takes {1} MiB, overhead included, more than budget.memoryMiB")]
     Budget(String, u64),
@@ -619,6 +623,7 @@ impl Config {
             if profile.idle_seconds < 60
                 || profile.max_seconds < 60
                 || profile.idle_seconds > profile.max_seconds
+                || profile.max_seconds > MAX_POD_DEADLINE_SECONDS
             {
                 errors.push(Conflict::Lifetime(name.clone()));
             }

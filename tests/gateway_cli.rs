@@ -45,7 +45,7 @@ budget: {memoryMiB: 1152, perCaller: {running: 1}}
         let stderr = String::from_utf8(output.stderr).unwrap();
         for conflict in [
             "unknown shape in profile: test",
-            "idleSeconds and maxSeconds must be at least 60, with idleSeconds <= maxSeconds: test",
+            "idleSeconds and maxSeconds must be from 60 to 2147483647, with idleSeconds <= maxSeconds: test",
             "empty allow list: test",
             &format!("invalid --gateway {address}:"),
         ] {

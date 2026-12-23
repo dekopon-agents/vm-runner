@@ -273,16 +273,62 @@ fn a_refusal_only_suggests_closing_vms_that_would_make_room() {
     );
 }
 
+#[test]
+fn a_refusal_suggests_closing_nothing_that_vms_already_closing_make_unneeded() {
+    let person = budget(23040, 2);
+    let mut buyer = vm(SUBJECT_VALUE, "buyer", 1152, 0);
+    buyer.retire(EndReason::Closed);
+    let scout = vm(SUBJECT_VALUE, "scout", 1152, 180);
+    let settled = message(&person, 1152, &[buyer.clone(), scout.clone()]);
+    assert!(
+        settled.ends_with(
+            "Yours: scout, idle 3 min; buyer, closing. Expect room in about 1 min if idle VMs stay idle."
+        ),
+        "{settled}"
+    );
+    let both = message(&budget(2304, 9), 2304, &[buyer, scout]);
+    assert!(both.contains(" Close scout, or expect"), "{both}");
+}
+
+#[test]
+fn another_callers_work_changes_the_wait_only_when_the_wait_depends_on_it() {
+    let mut theirs = vm(OTHER, "theirs", 1152, 1200);
+    theirs.unread.insert("job".into());
+    let vms = [
+        theirs,
+        vm(SUBJECT_VALUE, "one", 1152, 600),
+        vm(SUBJECT_VALUE, "two", 1152, 300),
+    ];
+    let own_limit = message(&budget(23040, 2), 1152, &vms);
+    assert!(
+        own_limit.ends_with("expect room in about 20 min if idle VMs stay idle."),
+        "{own_limit}"
+    );
+    let both_limits = message(&budget(3456, 2), 1152, &vms);
+    assert!(
+        both_limits.ends_with("expect room in 20 min at the earliest."),
+        "{both_limits}"
+    );
+}
+
 #[tokio::test]
 async fn a_labelled_pod_this_runner_cannot_adopt_is_closed_at_start_and_counts_until_it_is_gone() {
     const OWNED: bool = true;
     let mut unlisted = pod()["metadata"].take();
     unlisted["annotations"][SUBJECT] = json!(OTHER);
     unlisted["labels"][SUBJECT_HASH] = json!(subject_hash(OTHER));
+    let mut one_gibibyte = pod()["spec"]["containers"][0].take();
+    one_gibibyte["resources"]["limits"]["memory"] = json!("1Gi");
     for (pointer, value, owned, check) in [
         (
             "/spec/containers/0/image",
             json!("older@sha256:abc"),
+            OWNED,
+            "jail image differs",
+        ),
+        (
+            "/spec/containers",
+            json!([one_gibibyte, one_gibibyte]),
             OWNED,
             "jail image differs",
         ),

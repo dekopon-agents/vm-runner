@@ -317,17 +317,18 @@ impl Controller {
             session: stored.clone(),
         })
     }
-    fn job_ended(&self, session: &str, id: &str) {
+    fn forget_job(&self, key: &str, id: &str) {
         if let Some(stored) = self
             .sessions
             .lock()
             .expect("session registry poisoned")
-            .values_mut()
-            .find(|s| !s.is_retiring() && s.body.session_id == session)
+            .get_mut(key)
+            .filter(|s| !s.is_retiring())
         {
             stored.unread.remove(id);
             stored.active = now();
         }
+        self.jobs.lock().expect("job registry poisoned").remove(id);
     }
     pub(super) async fn request(
         &self,
@@ -430,6 +431,7 @@ impl Controller {
             // This request's worker finishes the start, so the next command finds one VM, not two.
             () = caller.disconnected() => {
                 drop(turn);
+                drop(in_flight);
                 (boot.await, None)
             }
         };
@@ -543,7 +545,7 @@ impl Controller {
             None => line.read(caller).await,
         }
     }
-    async fn owned_job(&self, subject: &str, id: &str) -> Result<(Job, url::Url), Error> {
+    async fn owned_job(&self, subject: &str, id: &str) -> Result<(String, Job, url::Url), Error> {
         let job = self
             .jobs
             .lock()
@@ -572,25 +574,27 @@ impl Controller {
         };
         let address = self.address(&pod)?.ok_or(Error::Boot("jail not ready"))?;
         let url = job_url(address, &job.jail_id)?;
-        Ok((job, url))
+        Ok((key, job, url))
     }
     async fn cancel(&self, subject: &str, id: &str) -> Result<CancelResponse, Error> {
-        let (job, url) = self.owned_job(subject, id).await?;
+        let (key, _job, url) = self.owned_job(subject, id).await?;
         let response = self.send(reqwest::Method::DELETE, url, None).await?;
         if response.status().as_u16() == 404 {
-            self.jobs.lock().expect("job registry poisoned").remove(id);
-            self.job_ended(&job.session, id);
+            self.forget_job(&key, id);
             return Err(Error::NotFound);
         }
         let cancellation: Cancellation = json(checked(response, 200)?).await?;
         let state = match cancellation.state {
             CancellationState::Cancelled => {
-                self.jobs.lock().expect("job registry poisoned").remove(id);
+                self.forget_job(&key, id);
                 "cancelled"
             }
-            CancellationState::Finished => "completed",
+            // The command ended before the cancel, and the VM still holds its result to read.
+            CancellationState::Finished => {
+                self.touch(&key)?;
+                "completed"
+            }
         };
-        self.job_ended(&job.session, id);
         tracing::Span::current().record("vm_runner.job.state", state);
         Ok(CancelResponse::Ok(Json(cancellation)))
     }
@@ -600,7 +604,7 @@ impl Controller {
         id: &str,
         wait: Option<JobWait>,
     ) -> Result<JobResponse, Error> {
-        let (job, url) = self.owned_job(subject, id).await?;
+        let (key, job, url) = self.owned_job(subject, id).await?;
         let mut request = self.request(reqwest::Method::GET, url).await?;
         let mut expected_preference = None;
         if let Some(wait) = wait {
@@ -628,8 +632,7 @@ impl Controller {
         });
         let applied = wait.filter(|_| acknowledged).map(JobWait::applied);
         if response.status().as_u16() == 404 {
-            self.jobs.lock().expect("job registry poisoned").remove(id);
-            self.job_ended(&job.session, id);
+            self.forget_job(&key, id);
             tracing::Span::current().record("vm_runner.job.state", "not_found");
             return Err(Error::NotFound);
         }
@@ -637,8 +640,7 @@ impl Controller {
             let _: Pending = json(response).await?;
             self.session(subject, &job.session)?;
             tracing::Span::current().record("vm_runner.job.state", "unknown");
-            self.job_ended(&job.session, id);
-            self.jobs.lock().expect("job registry poisoned").remove(id);
+            self.forget_job(&key, id);
             return Ok(JobResponse::Ok(
                 Json(JobStatus::Complete(refused("unknown"))),
                 applied,
@@ -648,8 +650,7 @@ impl Controller {
         self.session(subject, &job.session)?;
         match &mut status {
             JobStatus::Complete(result) => {
-                self.jobs.lock().expect("job registry poisoned").remove(id);
-                self.job_ended(&job.session, id);
+                self.forget_job(&key, id);
                 cap(result);
                 tracing::Span::current().record("vm_runner.job.state", "completed");
             }

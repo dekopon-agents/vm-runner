@@ -107,7 +107,7 @@ impl Claim<'_> {
         let live = &own[..own.iter().filter(|vm| !vm.is_retiring()).count()];
         let wait = self.wait(vms, now);
         match self.making_room(vms, live) {
-            Some(vms) => {
+            Some(vms) if !vms.is_empty() => {
                 let names: Vec<_> = vms.iter().map(|vm| vm.body.name.as_str()).collect();
                 let cost = if vms.iter().any(|vm| vm.work() != Work::None) {
                     ", which may end a running command"
@@ -116,22 +116,25 @@ impl Claim<'_> {
                 };
                 format!("{yours} Close {}{cost}, or e{wait}", names.join(" and "))
             }
-            None if live.is_empty() => format!("{yours} E{wait}"),
-            None => format!("{yours} Closing them would not make room. E{wait}"),
+            None if !live.is_empty() => {
+                format!("{yours} Closing them would not make room. E{wait}")
+            }
+            _ => format!("{yours} E{wait}"),
         }
     }
 
     // `own` starts with the VMs whose closing loses least, so those that would lose more are only
-    // named when the rest would not do.
+    // named when the rest would not do, and none are when those already closing will do.
     fn making_room<'s>(&self, vms: &[&Session], own: &[&'s Session]) -> Option<Vec<&'s Session>> {
         let enough = |closed: &[&Session]| {
             self.fits(
                 vms.iter()
                     .copied()
+                    .filter(|vm| !vm.is_retiring())
                     .filter(|vm| !closed.iter().any(|gone| std::ptr::eq(*gone, *vm))),
             )
         };
-        let mut closed = (1..=own.len())
+        let mut closed = (0..=own.len())
             .map(|n| &own[..n])
             .find(|closed| enough(closed))?
             .to_vec();
@@ -150,10 +153,12 @@ impl Claim<'_> {
         let mut room_at = now;
         let mut after_work = false;
         while !self.fits(left.iter().copied())
+            && let used = BudgetUse::of(self.budget, self.subject, left.iter().copied())
             && let Some(ended) = left.pop()
         {
             room_at = ended.ends_at(now);
-            after_work |= !ended.is_retiring() && ended.work() != Work::None;
+            let helps = used.machine_is_full_for(self.memory) || ended.is_owned_by(self.subject);
+            after_work |= helps && !ended.is_retiring() && ended.work() != Work::None;
         }
         let minutes = room_at.saturating_sub(now).div_ceil(60).max(1);
         if after_work {

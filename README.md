@@ -66,7 +66,8 @@ alphanumeric with internal/trailing hyphens, at most 63 characters; omitted name
 `default`. Changing the profile for an existing name returns `409 session_profile_conflict`.
 A new session must fit the [budget](#budget). Every ten seconds the
 reaper deletes pods and reservations exceeding the profile's idle or maximum lifetime.
-Both lifetimes must be at least 60 seconds. Idle time counts from the last request for that session:
+Both lifetimes must be at least 60 seconds, and at most the 2147483647 that Kubernetes allows a pod.
+Idle time counts from the last request for that session:
 a command sent or answered, a job read or cancelled, create-or-get, or an artifact listed or
 fetched. A session with an `exec` request still open is not idle. A job that nobody reads does not
 keep its session, so keep `idleSeconds` above the 1200 s a command may run: at less, a session can
@@ -112,9 +113,10 @@ A session that does not fit is refused at once, never queued: 400 with `outcome:
 limit is reached. The message gives the limit and its use, the caller's own VMs with their idle times,
 which of them to close if that would make room, and when room is expected otherwise. A VM with an
 `exec` request open is "running a command". One with a job not yet read to its end "may be running a
-command". Either is suggested for closing only when the caller's idle VMs would not make room, and
-the message then says that closing may end a running command. Room that waits for such a VM is given
-as "at the earliest". Other callers appear only in totals.
+command", even if a cancel said it had finished: its result goes with the VM. Either is suggested for
+closing only when the caller's idle VMs would not make room, and the message then says that closing
+may end a running command. Nothing is suggested when VMs already closing will make room. Room that
+waits for a VM with a command is given as "at the earliest". Other callers appear only in totals.
 
 ```json
 {"outcome":"not_executed","reason":"quota","message":"This machine's VMs may use 2304 MiB and 2304 are in use; this one needs 1152. Yours: buyer, idle 12 min. Close buyer, or expect room in about 18 min if idle VMs stay idle."}

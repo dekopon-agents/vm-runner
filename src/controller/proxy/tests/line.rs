@@ -19,6 +19,7 @@ struct Jail {
     ran: Mutex<Vec<String>>,
     // The first request for each of these paths waits for the read gate; later ones answer at once.
     hold_first: Mutex<HashSet<&'static str>>,
+    // Once set, a job answers its result, and a cancel says it had finished.
     job_done: std::sync::atomic::AtomicBool,
 }
 struct Stack {
@@ -49,7 +50,9 @@ impl Stack {
                     return "ok".into_response();
                 }
                 if request.method() == poem::http::Method::DELETE {
-                    return poem::web::Json(json!({"state":"cancelled"})).into_response();
+                    let done = jail.job_done.load(Ordering::SeqCst);
+                    let state = if done { "finished" } else { "cancelled" };
+                    return poem::web::Json(json!({"state":state})).into_response();
                 }
                 let held = jail.hold_first.lock().unwrap().take(path.as_str());
                 if held.is_some() {
@@ -573,6 +576,19 @@ fn age(s: &Stack, id: &str, seconds: u64) {
     let mut sessions = s.f.controller.sessions.lock().unwrap();
     sessions.get_mut(id).unwrap().active = now() - seconds;
 }
+fn third_refused(s: &Stack) -> String {
+    let created = s.f.controller.create(
+        SUBJECT,
+        Create {
+            profile: "travel".into(),
+            name: Some("third".into()),
+        },
+    );
+    let Created::Refused(Json(refused)) = created.unwrap() else {
+        panic!("a third VM must be refused")
+    };
+    refused.message.unwrap()
+}
 fn is_live(s: &Stack, id: &str) -> bool {
     s.f.controller.session(SUBJECT, id).is_ok()
 }
@@ -586,19 +602,7 @@ async fn an_unread_job_does_not_keep_its_vm_and_its_vm_is_suggested_for_closing_
     );
     executed(s.command(&scout, "quick"), "quick").await;
     let job = s.job(&buyer).await;
-    let refused = || {
-        let created = s.f.controller.create(
-            SUBJECT,
-            Create {
-                profile: "travel".into(),
-                name: Some("third".into()),
-            },
-        );
-        let Created::Refused(Json(refused)) = created.unwrap() else {
-            panic!("a third VM must be refused")
-        };
-        refused.message.unwrap()
-    };
+    let refused = || third_refused(&s);
     age(&s, &scout, 125);
     age(&s, &buyer, 185);
     let (idle, ends) = listed(&s, "buyer");
@@ -629,6 +633,67 @@ async fn an_unread_job_does_not_keep_its_vm_and_its_vm_is_suggested_for_closing_
     s.f.controller.reap(now()).await;
     assert!(!is_live(&s, &buyer));
     assert!(is_live(&s, &scout));
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancel_that_comes_after_the_command_ended_leaves_its_vm_suggested_last_until_the_read() {
+    let s = Stack::new().await;
+    let (scout, buyer) = (
+        s.f.named_session(Some("scout")),
+        s.f.named_session(Some("buyer")),
+    );
+    executed(s.command(&scout, "quick"), "quick").await;
+    let job = format!("/v1/jobs/{}", s.job(&buyer).await);
+    s.jail.job_done.store(true, Ordering::SeqCst);
+    age(&s, &buyer, 200);
+    let cancel = answer(s.delete(job.clone())).await;
+    cancel.assert_status_is_ok();
+    cancel.assert_json(json!({"state":"finished"})).await;
+    assert!(listed(&s, "buyer").0 < 5);
+
+    age(&s, &scout, 125);
+    age(&s, &buyer, 185);
+    let unread = third_refused(&s);
+    assert!(
+        unread.contains("buyer, idle 3 min, may be running a command. Close scout, or"),
+        "{unread}"
+    );
+    answer(s.get(job, "")).await.assert_status_is_ok();
+    age(&s, &buyer, 185);
+    let read = third_refused(&s);
+    assert!(
+        read.contains("Yours: buyer, idle 3 min; scout, idle 2 min. Close buyer, or"),
+        "{read}"
+    );
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_vm_whose_caller_hung_up_during_its_start_is_idle_from_the_hang_up() {
+    let s = Stack::new().await;
+    let id = s.f.session();
+    let line = s.line(&id);
+    s.f.unplaced
+        .lock()
+        .unwrap()
+        .insert(format!("vm-runner-{id}"));
+    let gone = s.command(&id, "gone");
+    until(|| s.f.captured.lock().unwrap().len() == 2).await;
+    age(&s, &id, 200);
+    let open = listed(&s, "default").0;
+    gone.abort();
+    until(|| line.is_free()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let hung_up = listed(&s, "default").0;
+    age(&s, &id, 200);
+    let (later, starting) = (listed(&s, "default").0, line.is_starting());
+    s.f.unplaced.lock().unwrap().clear();
+    until(|| !line.is_starting()).await;
+    assert!(starting && open == 0 && hung_up < 5);
+    assert!((200..205).contains(&later), "{later}");
+    assert!((200..210).contains(&listed(&s, "default").0));
+    assert!(s.ran().is_empty());
     s.stop().await;
 }
 

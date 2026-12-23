@@ -302,12 +302,11 @@ async fn launch(
     .await
 }
 
-fn log_jail_ready(guest: &client::Guest, pid: Option<u32>) {
+fn log_jail_ready(pid: Option<u32>) {
     let depth = telemetry::detail!(crate::config::Category::VmLifecycle);
     tracing::info!(name: "vm_runner.boot.ready", target: crate::config::Category::VmLifecycle.target(), {
         telemetry.detail = depth,
         process.pid = pid.map(i64::from),
-        vm_runner.guest.exec_deadline_ms = i64::from(guest.exec_deadline_ms()),
     }, "jail ready");
 }
 
@@ -474,7 +473,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                 return Ok(());
             }
             state.mark_ready();
-            log_jail_ready(&guest, pid);
+            log_jail_ready(pid);
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
@@ -488,7 +487,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
             }
         }
         .await;
-        let stopped_jobs = state.stop();
+        state.stop();
         let stopped_vm = match vm.as_mut() {
             Some(child) => stop_vm(child).await,
             None => Ok(()),
@@ -502,11 +501,10 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
             }
         }
         requests.drain().await?;
-        state.drain().await?;
         if let Some(firewall) = firewall.as_mut() {
             firewall.sample(firewall::Interval::End).await;
         }
-        result.and(stopped_jobs).and(stopped_vm).and(drained)
+        result.and(stopped_vm).and(drained)
     };
     let result = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || runtime.block_on(lifecycle))

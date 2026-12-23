@@ -40,11 +40,13 @@ context. NAME is 1–63 letters, digits, dots, underscores or hyphens and starts
 a letter or digit. Use open --tab URL, tab N and reset without a named selection.
 With no command, commands are read from stdin, one per line (quote arguments with
 spaces), and run in order in one call. Output is capped at ${MAX_OUT} characters per command.
-Page loads are bounded so single commands finish well inside a 25 s exec; a load that times
-out still reports the page as it stands. Long batches may outlive the exec: poll the job.
+Page loads are bounded so single commands finish within 25 s; a load that times out still
+reports the page as it stands. Your command is ended at its time limit, at most 240 s: split a
+longer batch.
 One recorder uses scratch disk until stop, the time limit or low space. Encoding may take minutes.
 Note cue times from when start returns. Stop before reset, which closes all pages.
-If stop or film returns a job, poll GET /v1/jobs/{jobId} until complete before attaching files.
+If your command ends before stop returns, the recorder goes on: run stop again. film does not go
+on: film --help shows how to run a long one.
   browse record start checkout
   browse wait 2000
   browse record stop checkout

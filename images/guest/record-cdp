@@ -26,7 +26,7 @@ def arguments():
     parser = argparse.ArgumentParser(description=(
         'Record the last CDP tab for 1–30 seconds (default 30) as /artifacts/NAME.mp4 '
         'and NAME.png. Use browse record start NAME and browse record stop NAME for '
-        'a session. Poll the returned job if encoding exceeds the exec deadline.'))
+        'a session. Allow for encoding too in the time limit of the command that runs this.'))
     parser.add_argument('name', metavar='NAME')
     parser.add_argument('--target', metavar='ID')
     mode = parser.add_mutually_exclusive_group()
@@ -211,7 +211,7 @@ def current_name():
 def stop(name, lock, receipt):
     running = current_name()
     if running == name:
-        print('If stop returns a job, poll GET /v1/jobs/{jobId} until complete.', flush=True)
+        print('If your command ends before stop returns, run stop again.', flush=True)
         (ACTIVE / 'running').unlink(missing_ok=True)
         fcntl.flock(lock, fcntl.LOCK_SH)
     if receipt.exists():
@@ -266,7 +266,7 @@ def main():
         nonlocal detached
         save_result(error=f'recorder interrupted or scratch disk full (ENOSPC), free space and inspect {work}')
         print(f'recording {name} for up to {args.start} seconds, use browse record stop {name}. '
-              'If stop returns a job, poll GET /v1/jobs/{jobId} until complete.', flush=True)
+              'If your command ends before stop returns, run stop again.', flush=True)
         with (work / 'log').open('w') as log:
             os.dup2(log.fileno(), 1)
             os.dup2(log.fileno(), 2)

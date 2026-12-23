@@ -168,9 +168,9 @@ tab as it loads. If it closes, the last frame repeats until the next page
 command selects a live tab. Losing the browser ends capture early.
 One recording can run at a time. It ends at 300 seconds by default (range 1–900).
 Use `browse record stop NAME` to finish early or collect the result of an automatic
-stop. If an exec returns a job, poll `GET /v1/jobs/{jobId}` to completion before
-using the files. A cancelled wait leaves the recorder running. Repeat the stop
-command to collect the result.
+stop. A stop that reaches its command's time limit (240 seconds at most) leaves the
+recorder running. Repeat the stop command to collect the result.
+`film` ends with its command. Its help shows how to run a longer encode under `setsid`.
 
 ```sh
 browse open 'data:text/html,<button onclick="this.textContent=42">Compute</button>'

@@ -15,6 +15,9 @@ use tokio::io::AsyncReadExt;
 #[cfg(test)]
 mod tests;
 
+// A jail answers these at once or not at all.
+const PROBE: Duration = Duration::from_secs(30);
+
 pub(super) async fn read(path: &Path) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     tokio::fs::File::open(path)
@@ -253,14 +256,14 @@ pub(super) fn recover(config: &Config, pod: &Pod, pod_name: &str) -> Session {
 }
 
 impl Controller {
-    pub(super) fn session(&self, subject: &str, id: &str) -> Result<(String, Session), Error> {
+    pub(super) fn current(&self, key: &str) -> Result<Session, Error> {
         self.sessions
             .lock()
             .expect("session registry poisoned")
-            .iter()
-            .find(|(_, s)| !s.is_retiring() && s.is_owned_by(subject) && s.body.session_id == id)
-            .map(|(key, session)| (key.clone(), session.clone()))
-            .ok_or(Error::NotFound)
+            .get(key)
+            .filter(|s| !s.is_retiring())
+            .cloned()
+            .ok_or(Error::Ended)
     }
     pub(super) fn address(&self, pod: &Pod) -> Result<Option<url::Url>, Error> {
         if terminal_pod(pod) {
@@ -287,30 +290,19 @@ impl Controller {
             std::net::SocketAddr::new(ip, self.jail_port)
         ))?))
     }
-    pub(super) async fn target(&self, key: &str, session: &Session) -> Result<url::Url, Error> {
-        let name = session.pod.as_ref().ok_or(Error::NotFound)?;
-        self.touch(key)?;
+    pub(super) async fn target(&self, key: &str) -> Result<url::Url, Error> {
+        let name = self.current(key)?.pod.ok_or(Error::Ended)?;
         let pod = self
             .pods
             .patch(
-                name,
+                &name,
                 &PatchParams::default(),
                 &Patch::Merge(json!({"metadata":{"annotations":{ACTIVE:now().to_string()}}})),
             )
             .await?;
         // The session may have retired during the patch.
-        self.touch(key)?;
+        self.current(key)?;
         self.address(&pod)?.ok_or(Error::Boot("jail not ready"))
-    }
-    pub(super) fn touch(&self, key: &str) -> Result<(), Error> {
-        self.sessions
-            .lock()
-            .expect("session registry poisoned")
-            .get_mut(key)
-            .filter(|s| !s.is_retiring())
-            .ok_or(Error::NotFound)?
-            .active = now();
-        Ok(())
     }
     #[cfg(test)]
     pub(super) async fn boot(&self, key: &str, session: &Session) -> Result<url::Url, Error> {
@@ -328,7 +320,7 @@ impl Controller {
         headers: &hyper::HeaderMap,
     ) -> Result<(), Error> {
         let request = self
-            .request(reqwest::Method::POST, address.join("preconditions")?)
+            .request(reqwest::Method::POST, address.join("preconditions")?, PROBE)
             .await?;
         preconditions::verify(required, headers, Stage::Deliver, now())
             .map_err(Error::Preconditions)?;
@@ -470,8 +462,11 @@ impl Controller {
                     // A Ready pod can precede the jail listener or the guest's ping. Only
                     // these startup states are retried; auth and other failures propagate.
                     match self
-                        .send(reqwest::Method::GET, address.join("healthz")?, None)
+                        .request(reqwest::Method::GET, address.join("healthz")?, PROBE)
+                        .await?
+                        .send()
                         .await
+                        .map_err(Error::from)
                     {
                         Ok(response) => {
                             let id = &session.body.session_id;
@@ -558,12 +553,11 @@ impl Controller {
         let observed = tokio::time::Instant::now();
         let (registered, grace) = {
             let mut sessions = self.sessions.lock().expect("session registry poisoned");
-            let stored = sessions.get_mut(key).ok_or(Error::NotFound)?;
+            let stored = sessions.get_mut(key).ok_or(Error::Ended)?;
             stored.retire(EndReason::BootFailure);
             stored.cause = Some(cause);
             let registered = stored.pod.is_some();
             let grace = stored.retiring.and_then(EndReason::grace);
-            self.drop_retired_jobs(&sessions);
             (registered, grace)
         };
         // The entry is retired and its create has settled, so a close need not wait for this cleanup.

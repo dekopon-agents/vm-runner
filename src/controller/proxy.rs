@@ -1,30 +1,61 @@
-use super::{line::Turn, *};
-use crate::{caller::Caller, egress::push, job_wait::JobWait};
-use poem::http::HeaderValue;
+use super::{line::Starting, *};
+use crate::{Admitted, caller::Caller, egress::push, files};
+use poem::http::StatusCode;
 use poem_openapi::{
-    OpenApi, Union,
+    ApiResponse, OpenApi, Union,
     param::{Header, Path},
+    payload::Json,
 };
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
-pub(crate) mod artifacts;
+use tokio::time::{Instant, sleep_until, timeout_at};
+pub(crate) mod copies;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
-    #[error("session or job not found")]
-    NotFound,
-    #[error("precondition_failed")]
-    Preconditions(Vec<crate::preconditions::Failure>),
-    #[error("jail boot failed: {0}")]
-    Boot(&'static str),
-    #[error("artifact path refused")]
-    Forbidden,
-    #[error("artifact service unavailable")]
-    Unavailable,
-    #[error("this session's line is full; send the request again when an earlier one has answered")]
+    #[error("{0}")]
+    Invalid(String),
+    #[error(
+        "name a VM {{profile}}.{{name}}, such as small.build-1; a name is a-z, 0-9 and -, at most 63 long"
+    )]
+    BadName,
+    #[error("no profile here is named {0:?}; put one the operator configured before the dot")]
+    BadProfile(String),
+    #[error("{}", .0.message)]
+    Quota(budget::Full),
+    #[error(
+        "this VM is not running, so there is nothing to copy out; a command or a copy in starts it"
+    )]
+    NotRunning,
+    #[error(
+        "this VM needs a login to start and a copy cannot carry one; run a command in it first, then copy"
+    )]
+    NeedsCommand,
+    #[error("send Content-Length with the file's size in bytes")]
+    LengthRequired,
+    #[error(
+        "the request is larger than {0} bytes; copy the input in as a file and read it in the command"
+    )]
+    BodyTooLarge(u64),
+    #[error(transparent)]
+    Copy(#[from] files::Refused),
+    #[error("too many requests already wait for this VM; send it again when one has answered")]
     Busy,
+    #[error("the VM was still running an earlier command at this one's time limit; send it again")]
+    LateTurn,
+    #[error("the VM is still starting and will go on; send it again in a minute")]
+    StillStarting,
+    #[error("the VM ended while this waited; send it again to start a new one")]
+    Ended,
     #[error("caller disconnected")]
     HungUp,
+    #[error("precondition_failed")]
+    Preconditions(Vec<crate::preconditions::Failure>),
+    #[error("the VM did not start ({0}); send it again, and tell the operator if it fails twice")]
+    Boot(&'static str),
+    #[error("{0}, so the command may have run; look before you send it again")]
+    Unknown(String),
+    #[error("jails are not configured")]
+    Unavailable,
     #[error("invalid jail response or configuration")]
     Protocol,
     #[error("invalid projected token")]
@@ -79,25 +110,151 @@ impl From<reqwest::Error> for Error {
         }
     }
 }
-#[derive(ApiResponse)]
-enum ResponseError {
-    #[oai(status = 403)]
-    Forbidden(PlainText<String>),
-    #[oai(status = 404)]
-    NotFound(PlainText<String>),
-    #[oai(status = 503)]
-    Unavailable(PlainText<String>),
-    #[oai(status = 502)]
-    Upstream(Json<ExecResult>),
+impl Error {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Invalid(_) | Self::BadName | Self::BadProfile(_) | Self::Quota(_) => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::NotRunning => StatusCode::NOT_FOUND,
+            Self::NeedsCommand | Self::Preconditions(_) => StatusCode::CONFLICT,
+            Self::LengthRequired => StatusCode::LENGTH_REQUIRED,
+            Self::BodyTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Copy(refused) => refused.status(),
+            Self::Busy | Self::Ended | Self::HungUp | Self::Unavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Self::LateTurn | Self::StillStarting => StatusCode::GATEWAY_TIMEOUT,
+            _ => StatusCode::BAD_GATEWAY,
+        }
+    }
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Invalid(_) => "invalid_request",
+            Self::BadName => "bad_name",
+            Self::BadProfile(_) => "bad_profile",
+            Self::Quota(_) => "quota",
+            Self::NotRunning => "not_running",
+            Self::NeedsCommand => "needs_command",
+            Self::LengthRequired => "length_required",
+            Self::BodyTooLarge(_) => "request_too_large",
+            Self::Copy(refused) => refused.reason(),
+            Self::Busy => "too_many_waiting",
+            Self::LateTurn => "still_busy",
+            Self::StillStarting => "still_starting",
+            Self::Ended => "vm_ended",
+            Self::HungUp => "cancelled",
+            Self::Preconditions(_) => "precondition_failed",
+            Self::Boot(_) => "boot_failure",
+            Self::Unavailable => "unavailable",
+            _ => "runner_failed",
+        }
+    }
+    fn not_executed(self) -> NotExecuted {
+        let mut result = NotExecuted {
+            reason: self.reason().into(),
+            message: Some(self.to_string()),
+            ..NotExecuted::default()
+        };
+        match self {
+            Self::Quota(full) => {
+                result.sessions_in_use = full.sessions_in_use;
+                result.max_sessions = full.max_sessions;
+            }
+            Self::Copy(files::Refused::FileTooLarge { bytes, max_bytes }) => {
+                result.bytes = Some(bytes);
+                result.max_bytes = Some(max_bytes);
+            }
+            Self::Preconditions(failures) => {
+                result.message = None;
+                result.preconditions = Some(failures);
+            }
+            _ => {}
+        }
+        result
+    }
 }
-impl From<Error> for ResponseError {
+#[derive(Default, Object, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[oai(rename_all = "camelCase")]
+pub(crate) struct NotExecuted {
+    reason: String,
+    #[oai(skip_serializing_if_is_none)]
+    message: Option<String>,
+    #[serde(skip)]
+    #[oai(skip_serializing_if_is_none)]
+    preconditions: Option<Vec<crate::preconditions::Failure>>,
+    #[serde(default)]
+    #[oai(default, skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+    #[oai(skip_serializing_if_is_none)]
+    sessions_in_use: Option<u64>,
+    #[oai(skip_serializing_if_is_none)]
+    max_sessions: Option<u32>,
+    #[oai(skip_serializing_if_is_none)]
+    bytes: Option<u64>,
+    #[oai(skip_serializing_if_is_none)]
+    max_bytes: Option<u64>,
+}
+#[derive(Object)]
+struct Unknown {
+    message: String,
+}
+#[derive(Union)]
+#[oai(discriminator_name = "outcome", rename_all = "snake_case")]
+enum VmRefusal {
+    NotExecuted(NotExecuted),
+    Unknown(Unknown),
+}
+impl From<Error> for VmRefusal {
     fn from(error: Error) -> Self {
-        let body = PlainText(error.to_string());
         match error {
-            Error::NotFound => Self::NotFound(body),
-            Error::Forbidden => Self::Forbidden(body),
-            Error::Unavailable | Error::Busy | Error::HungUp => Self::Unavailable(body),
-            _ => Self::Upstream(Json(refused(&error.to_string()))),
+            Error::Unknown(_) => Self::Unknown(Unknown {
+                message: error.to_string(),
+            }),
+            error => Self::NotExecuted(error.not_executed()),
+        }
+    }
+}
+// Every refusal but the 400 and 401 that a route's own response carries.
+#[derive(ApiResponse)]
+enum Refused {
+    #[oai(status = 403)]
+    Forbidden(Json<Box<VmRefusal>>),
+    #[oai(status = 404)]
+    NotFound(Json<Box<VmRefusal>>),
+    #[oai(status = 409)]
+    Conflict(Json<Box<VmRefusal>>),
+    #[oai(status = 411)]
+    LengthRequired(Json<Box<VmRefusal>>),
+    #[oai(status = 413)]
+    TooLarge(Json<Box<VmRefusal>>),
+    #[oai(status = 501)]
+    TooOld(Json<Box<VmRefusal>>),
+    #[oai(status = 502)]
+    Upstream(Json<Box<VmRefusal>>),
+    #[oai(status = 503)]
+    Unavailable(Json<Box<VmRefusal>>),
+    #[oai(status = 504)]
+    Late(Json<Box<VmRefusal>>),
+    #[oai(status = 507)]
+    Full(Json<Box<VmRefusal>>),
+}
+impl From<Error> for Refused {
+    fn from(error: Error) -> Self {
+        let status = error.status();
+        let body = Json(Box::new(error.into()));
+        match status {
+            StatusCode::FORBIDDEN => Self::Forbidden(body),
+            StatusCode::NOT_FOUND => Self::NotFound(body),
+            StatusCode::CONFLICT => Self::Conflict(body),
+            StatusCode::LENGTH_REQUIRED => Self::LengthRequired(body),
+            StatusCode::PAYLOAD_TOO_LARGE => Self::TooLarge(body),
+            StatusCode::NOT_IMPLEMENTED => Self::TooOld(body),
+            StatusCode::SERVICE_UNAVAILABLE => Self::Unavailable(body),
+            StatusCode::GATEWAY_TIMEOUT => Self::Late(body),
+            StatusCode::INSUFFICIENT_STORAGE => Self::Full(body),
+            _ => Self::Upstream(body),
         }
     }
 }
@@ -108,7 +265,7 @@ pub(crate) struct Exec {
     argv: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stdin: Option<String>,
-    #[oai(validator(minimum(value = "1000"), maximum(value = "25000")))]
+    #[oai(validator(minimum(value = "1000"), maximum(value = "240000")))]
     deadline_ms: u32,
 }
 #[derive(Object, Deserialize)]
@@ -119,89 +276,39 @@ struct Executed {
     stdout: String,
     stderr: String,
     truncated: bool,
-}
-#[derive(Object, Deserialize)]
-struct ExecRefused {
-    reason: String,
-    #[serde(skip)]
-    #[oai(skip_serializing_if_is_none)]
-    preconditions: Option<Vec<crate::preconditions::Failure>>,
-    #[serde(default)]
-    truncated: bool,
+    timed_out: bool,
 }
 #[derive(Union, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 #[oai(discriminator_name = "outcome", rename_all = "snake_case")]
 enum ExecResult {
     Executed(Executed),
-    NotExecuted(ExecRefused),
+    NotExecuted(NotExecuted),
 }
-fn record_exec_result(result: &ExecResult) {
-    let span = tracing::Span::current();
-    match result {
-        ExecResult::Executed(value) => {
-            span.record("vm_runner.exec.outcome", "completed");
-            span.record("vm_runner.exec.truncated", value.truncated);
-        }
-        ExecResult::NotExecuted(value) => {
-            span.record("vm_runner.exec.outcome", "not-executed");
-            span.record("vm_runner.exec.truncated", value.truncated);
-        }
+impl ExecResult {
+    fn record(&self) {
+        let span = tracing::Span::current();
+        let (outcome, truncated) = match self {
+            Self::Executed(value) => ("completed", value.truncated),
+            Self::NotExecuted(value) if value.reason == "cancelled" => ("cancelled", false),
+            Self::NotExecuted(value) => ("not-executed", value.truncated),
+        };
+        span.record("vm_runner.exec.outcome", outcome);
+        span.record("vm_runner.exec.truncated", truncated);
     }
 }
-#[derive(Object, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[oai(rename_all = "camelCase")]
-struct Pending {
-    outcome: Unknown,
-    job_id: String,
-}
-#[derive(poem_openapi::Enum, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[oai(rename = "ControllerUnknown", rename_all = "snake_case")]
-enum Unknown {
-    Unknown,
-}
-#[derive(Object, Deserialize)]
-#[oai(rename = "ControllerRunning")]
-struct Running {
-    state: RunningState,
-}
-#[derive(poem_openapi::Enum, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[oai(rename_all = "snake_case")]
-enum RunningState {
-    Running,
-}
-#[derive(Union, Deserialize)]
-#[serde(untagged)]
-enum JobStatus {
-    Running(Running),
-    Complete(ExecResult),
-}
 #[derive(ApiResponse)]
-#[oai(bad_request_handler = "bad_request")]
+#[oai(bad_request_handler = "invalid_exec")]
 enum ExecResponse {
     #[oai(status = 200)]
     Complete(Json<ExecResult>),
-    #[oai(status = 202)]
-    Pending(Json<Pending>),
+    #[oai(status = 400)]
+    Invalid(Json<Box<VmRefusal>>),
     #[oai(status = 401)]
     Unauthorized(Json<crate::Refusal>),
-    #[oai(status = 400)]
-    Invalid(Json<ExecResult>),
-    #[oai(status = 413)]
-    TooLarge(Json<ExecResult>),
 }
-fn refused(reason: &str) -> ExecResult {
-    ExecResult::NotExecuted(ExecRefused {
-        reason: reason.into(),
-        preconditions: None,
-        truncated: false,
-    })
-}
-fn bad_request(_: poem::Error) -> ExecResponse {
-    ExecResponse::Invalid(Json(refused("invalid exec request")))
+fn invalid_exec(error: poem::Error) -> ExecResponse {
+    ExecResponse::Invalid(Json(Box::new(Error::Invalid(error.to_string()).into())))
 }
 fn millis(duration: Duration) -> i64 {
     duration.as_millis().min(i64::MAX as u128) as i64
@@ -209,46 +316,7 @@ fn millis(duration: Duration) -> i64 {
 pub(crate) const BODY_LIMIT: usize = 1_048_576 - 64;
 pub(crate) fn oversized() -> poem::Response {
     use poem::IntoResponse;
-    ExecResponse::TooLarge(Json(refused("request body too large"))).into_response()
-}
-#[derive(ApiResponse)]
-#[oai(bad_request_handler = "bad_job_request")]
-enum JobResponse {
-    #[oai(status = 200)]
-    Ok(
-        Json<JobStatus>,
-        #[oai(header = "Preference-Applied")] Option<String>,
-    ),
-    #[oai(status = 400)]
-    Invalid(PlainText<String>),
-    #[oai(status = 401)]
-    Unauthorized(Json<crate::Refusal>),
-}
-#[derive(Object, Deserialize)]
-pub(crate) struct Cancellation {
-    pub(crate) state: CancellationState,
-}
-#[derive(poem_openapi::Enum, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[oai(rename_all = "snake_case")]
-pub(crate) enum CancellationState {
-    Cancelled,
-    Finished,
-}
-#[derive(ApiResponse)]
-enum CancelResponse {
-    #[oai(status = 200)]
-    Ok(Json<Cancellation>),
-    #[oai(status = 401)]
-    Unauthorized(Json<crate::Refusal>),
-}
-fn bad_job_request(_: poem::Error) -> JobResponse {
-    JobResponse::Invalid(PlainText("invalid Prefer wait".into()))
-}
-#[derive(Clone)]
-pub(super) struct Job {
-    pub(super) session: String,
-    jail_id: String,
+    Refused::from(Error::BodyTooLarge(BODY_LIMIT as u64)).into_response()
 }
 fn cap(result: &mut ExecResult) {
     fn text(value: &mut String) -> bool {
@@ -275,25 +343,30 @@ pub(super) async fn json<T: serde::de::DeserializeOwned>(
     }
     Ok(serde_json::from_slice(&bytes)?)
 }
-fn checked(response: reqwest::Response, status: u16) -> Result<reqwest::Response, Error> {
-    if response.status().as_u16() != status {
-        return Err(Error::Status(response.status().as_u16()));
+
+// What a request asks of a VM, which decides whether it may start one.
+#[derive(Clone, Copy)]
+pub(super) enum Use {
+    Command,
+    CopyIn,
+    CopyOut,
+}
+impl Use {
+    pub(super) fn may_start(self, profile: &Profile) -> Result<(), Error> {
+        match self {
+            Self::CopyOut => Err(Error::NotRunning),
+            Self::CopyIn if !profile.preconditions.is_empty() => Err(Error::NeedsCommand),
+            Self::Command | Self::CopyIn => Ok(()),
+        }
     }
-    Ok(response)
 }
-fn job_url(mut jail: url::Url, id: &str) -> Result<url::Url, Error> {
-    jail.path_segments_mut()
-        .map_err(|()| Error::Protocol)?
-        .pop_if_empty()
-        .extend(["jobs", id]);
-    Ok(jail)
+// A VM that has one of these is in use; its idle time counts from the drop of the last.
+pub(super) struct InUse {
+    controller: Arc<Controller>,
+    pub(super) key: String,
+    pub(super) line: Arc<line::Line>,
 }
-struct InFlight<'a> {
-    controller: &'a Controller,
-    key: String,
-    session: Session,
-}
-impl Drop for InFlight<'_> {
+impl Drop for InUse {
     fn drop(&mut self) {
         if let Ok(mut sessions) = self.controller.sessions.lock()
             && let Some(stored) = sessions.get_mut(&self.key)
@@ -303,49 +376,45 @@ impl Drop for InFlight<'_> {
         }
     }
 }
+// One request's hold on its VM and how long it may take.
+struct Request<'a> {
+    vm: Arc<InUse>,
+    purpose: Use,
+    caller: &'a Caller,
+    ends: Instant,
+    admitted: &'a Admitted,
+}
 impl Controller {
-    fn enter(&self, subject: &str, id: &str) -> Result<InFlight<'_>, Error> {
+    pub(super) fn claim(
+        self: &Arc<Self>,
+        subject: &str,
+        vm: &str,
+        purpose: Use,
+    ) -> Result<InUse, Error> {
         let mut sessions = self.sessions.lock().expect("session registry poisoned");
-        let (key, stored) = sessions
-            .iter_mut()
-            .find(|(_, s)| !s.is_retiring() && s.is_owned_by(subject) && s.body.session_id == id)
-            .ok_or(Error::NotFound)?;
+        let key = self.find_or_reserve(&mut sessions, subject, vm, purpose)?;
+        let stored = sessions.get_mut(&key).ok_or(Error::Ended)?;
         stored.in_flight += 1;
-        Ok(InFlight {
-            controller: self,
-            key: key.clone(),
-            session: stored.clone(),
+        tracing::Span::current().record("vm_runner.session_id", &stored.body.session_id);
+        Ok(InUse {
+            controller: Arc::clone(self),
+            line: Arc::clone(&stored.line),
+            key,
         })
-    }
-    fn forget_job(&self, key: &str, id: &str) {
-        if let Some(stored) = self
-            .sessions
-            .lock()
-            .expect("session registry poisoned")
-            .get_mut(key)
-            .filter(|s| !s.is_retiring())
-        {
-            stored.unread.remove(id);
-            stored.active = now();
-        }
-        self.jobs.lock().expect("job registry poisoned").remove(id);
     }
     pub(super) async fn request(
         &self,
         method: reqwest::Method,
         url: url::Url,
+        timeout: Duration,
     ) -> Result<reqwest::RequestBuilder, Error> {
-        let jails = self
-            .config
-            .jails
-            .as_ref()
-            .ok_or(Error::Boot("jail unavailable"))?;
+        let jails = self.config.jails.as_ref().ok_or(Error::Unavailable)?;
         let bytes = super::pods::read(&jails.token_file).await?;
         let token = std::str::from_utf8(&bytes)?.trim();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .build()?;
         let mut request = client.request(method, url).bearer_auth(token);
         let mut headers = std::collections::HashMap::new();
@@ -358,428 +427,219 @@ impl Controller {
         }
         Ok(request)
     }
-    pub(super) async fn send(
-        &self,
-        method: reqwest::Method,
-        url: url::Url,
-        exec: Option<(&Exec, Option<&HeaderValue>)>,
-    ) -> Result<reqwest::Response, Error> {
-        let mut request = self.request(method, url).await?;
-        if let Some((exec, push)) = exec {
-            request = request.json(exec);
-            if let Some(push) = push {
-                request = request.header(push::HEADER, push);
-            }
-        }
-        Ok(request.send().await?)
-    }
-    async fn submit(
-        &self,
-        subject: &str,
-        id: &str,
-        exec: &Exec,
+    // The start has its own worker, so it goes on when this request leaves it, and the next one
+    // finds one VM, not two.
+    async fn ready(
+        self: &Arc<Self>,
+        request: &Request<'_>,
         headers: &hyper::HeaderMap,
-        caller: &Caller,
-        admission_wait: Duration,
-    ) -> Result<ExecResponse, Error> {
-        let push = headers.get(push::HEADER);
-        let abandoned = || {
-            tracing::Span::current().record("vm_runner.exec.outcome", "cancelled");
-            Ok(ExecResponse::Complete(Json(refused("cancelled"))))
-        };
-        let queued = std::time::Instant::now();
-        let in_flight = self.enter(subject, id);
-        let entered = match &in_flight {
-            Ok(vm) => vm.session.line.command(caller).await,
-            Err(_not_found) => Err(Error::NotFound),
-        };
-        tracing::Span::current().record(
-            "vm_runner.exec.lane_wait_ms",
-            millis(admission_wait + queued.elapsed()),
-        );
-        let (turn, starting) = match entered {
-            Ok(entered) => entered,
-            Err(Error::HungUp) => return abandoned(),
-            Err(Error::Busy) => {
-                let result = refused("lane_full");
-                record_exec_result(&result);
-                return Ok(ExecResponse::Complete(Json(result)));
-            }
-            Err(error) => return Err(error),
-        };
+        starting: Starting,
+    ) -> Result<url::Url, Error> {
         // The start ahead may have booted or retired this VM since the caller joined its line.
-        let (key, session) = self.session(subject, id)?;
-        // The VM's line serializes this check and dispatch, so its 64 hold. Commands on different
-        // VMs can pass the 1024 together, by at most one each.
-        let full = {
-            let jobs = self.jobs.lock().expect("job registry poisoned");
-            jobs.len() >= 1024 || jobs.values().filter(|job| job.session == id).count() >= 64
-        };
-        if full {
-            let span = tracing::Span::current();
-            span.record("vm_runner.exec.outcome", "not-executed");
-            span.record("vm_runner.exec.truncated", false);
-            return Ok(ExecResponse::Complete(Json(refused("job_capacity"))));
-        }
+        let session = self.current(&request.vm.key)?;
         let cold = session.pod.is_none();
-        let boot_start = std::time::Instant::now();
-        let boot = self.boot_with(&key, &session, headers, starting);
-        tokio::pin!(boot);
-        let (boot_result, turn) = tokio::select! {
+        if cold {
+            let profile = self.config.profiles.get(&session.body.profile);
+            request
+                .purpose
+                .may_start(profile.ok_or(Error::Boot("profile unavailable"))?)?;
+        }
+        let controller = Arc::clone(self);
+        let vm = Arc::clone(&request.vm);
+        let permit = Arc::clone(&request.admitted.permit);
+        let headers = headers.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let span = tracing::Span::current();
+        let began = Instant::now();
+        let start = tokio::task::spawn_blocking(move || {
+            // Shutdown waits for the permit, and the VM is in use until the start is over.
+            let _held = permit;
+            tracing::dispatcher::with_default(&dispatch, || {
+                runtime.block_on(
+                    controller
+                        .boot_with(&vm.key, &session, &headers, starting)
+                        .instrument(span),
+                )
+            })
+        });
+        let started = tokio::select! {
             biased;
-            result = &mut boot => (result, Some(turn)),
-            // This request's worker finishes the start, so the next command finds one VM, not two.
-            () = caller.disconnected() => {
-                drop(turn);
-                drop(in_flight);
-                (boot.await, None)
-            }
+            started = start => started.map_err(std::io::Error::other)?,
+            () = request.caller.disconnected() => Err(Error::HungUp),
+            () = sleep_until(request.ends) => Err(Error::StillStarting),
         };
         tracing::Span::current().record(
             "vm_runner.exec.boot_wait_ms",
-            if cold {
-                millis(boot_start.elapsed())
-            } else {
-                0
-            },
+            if cold { millis(began.elapsed()) } else { 0 },
         );
-        if let Err(error) = boot_result {
-            let result = match error {
-                Error::Preconditions(failures) => ExecResult::NotExecuted(ExecRefused {
-                    reason: "precondition_failed".into(),
-                    truncated: false,
-                    preconditions: Some(failures),
-                }),
-                Error::Boot(_) => {
-                    tracing::warn!(name: "vm_runner.exec.not_started", target: crate::config::Category::VmExec.target(), {
-                        telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
-                        cause = %error,
-                    }, "exec not started");
-                    refused("boot_failure")
-                }
-                other => return Err(other),
-            };
-            record_exec_result(&result);
-            return Ok(ExecResponse::Complete(Json(result)));
-        }
-        let (key, session) = self.session(subject, id)?;
-        let Some(_turn) = turn else {
-            return abandoned();
-        };
-        let dispatched = async {
-            let address = self.target(&key, &session).await?;
-            let response = self
-                .send(
-                    reqwest::Method::POST,
-                    address.join("exec")?,
-                    Some((exec, push)),
-                )
-                .await?;
-            Ok::<_, Error>((address, response))
-        };
-        let (address, response) = tokio::select! {
+        started?;
+        tokio::select! {
             biased;
-            // Ahead of the hang-up: a 202 that has arrived names a job that only a DELETE can end.
-            dispatched = dispatched => dispatched?,
-            // Closing the connection makes the jail end a command whose job ID it has not returned.
-            () = session.line.retired() => return Err(Error::NotFound),
-            () = caller.disconnected() => return abandoned(),
-        };
-        if response.status().as_u16() == 202 {
-            let pending: Pending = json(response).await?;
-            if pending.job_id.is_empty() || pending.job_id.len() > 128 {
-                return Err(Error::Protocol);
-            }
-            if caller.hung_up() {
-                let url = job_url(address, &pending.job_id)?;
-                checked(self.send(reqwest::Method::DELETE, url, None).await?, 200)?;
-                return abandoned();
-            }
-            let job_id = uuid::Uuid::now_v7().to_string();
-            let mut sessions = self.sessions.lock().expect("session registry poisoned");
-            let stored = sessions
-                .get_mut(&key)
-                .filter(|s| !s.is_retiring())
-                .ok_or(Error::NotFound)?;
-            stored.unread.insert(job_id.clone());
-            self.jobs.lock().expect("job registry poisoned").insert(
-                job_id.clone(),
-                Job {
-                    session: id.into(),
-                    jail_id: pending.job_id,
-                },
-            );
-            tracing::Span::current().record("vm_runner.exec.outcome", "pending");
-            Ok(ExecResponse::Pending(Json(Pending {
-                outcome: Unknown::Unknown,
-                job_id,
-            })))
-        } else {
-            let mut result = json(checked(response, 200)?).await?;
-            self.session(subject, id)?;
-            cap(&mut result);
-            record_exec_result(&result);
-            Ok(ExecResponse::Complete(Json(result)))
+            () = request.caller.disconnected() => Err(Error::HungUp),
+            () = request.vm.line.retired() => Err(Error::Ended),
+            address = self.target(&request.vm.key) => address,
         }
     }
-    async fn read_turn(&self, subject: &str, id: &str, caller: &Caller) -> Result<Turn, Error> {
-        self.session(subject, id)?.1.line.read(caller).await
-    }
-    async fn job_turn(
-        &self,
+    async fn exec(
+        self: &Arc<Self>,
         subject: &str,
-        id: &str,
-        wait: Option<JobWait>,
-        caller: &Caller,
-    ) -> Result<Turn, Error> {
-        let session = self
-            .jobs
-            .lock()
-            .expect("job registry poisoned")
-            .get(id)
-            .map(|job| job.session.clone())
-            .ok_or(Error::NotFound)?;
-        let line = self.session(subject, &session)?.1.line;
-        match wait {
-            Some(_) => line.wait(caller).await,
-            None => line.read(caller).await,
+        vm: &str,
+        mut exec: Exec,
+        request: &poem::Request,
+    ) -> Result<ExecResult, Error> {
+        let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
+        let admitted = request.data::<Admitted>().ok_or(Error::Protocol)?;
+        let request_headers = request.headers();
+        let request = Request {
+            vm: Arc::new(self.claim(subject, vm, Use::Command)?),
+            purpose: Use::Command,
+            caller,
+            ends: admitted.arrived + Duration::from_millis(exec.deadline_ms.into()),
+            admitted,
+        };
+        let line = &request.vm.line;
+        let entered = timeout_at(request.ends, line.command(caller)).await;
+        tracing::Span::current().record(
+            "vm_runner.exec.lane_wait_ms",
+            millis(admitted.arrived.elapsed()),
+        );
+        let (_turn, starting) = match entered {
+            Ok(entered) => entered?,
+            Err(_elapsed) if line.is_starting() => return Err(Error::StillStarting),
+            Err(_elapsed) => return Err(Error::LateTurn),
+        };
+        let address = self.ready(&request, request_headers, starting).await?;
+        // The command has what the start left of its limit, and the answer a little longer to come back.
+        let left = request.ends.saturating_duration_since(Instant::now());
+        exec.deadline_ms = u32::try_from(left.as_millis())?;
+        if exec.deadline_ms == 0 {
+            return Err(Error::StillStarting);
         }
-    }
-    async fn owned_job(&self, subject: &str, id: &str) -> Result<(String, Job, url::Url), Error> {
-        let job = self
-            .jobs
-            .lock()
-            .expect("job registry poisoned")
-            .get(id)
-            .cloned()
-            .ok_or(Error::NotFound)?;
-        let (key, session) = self.session(subject, &job.session)?;
-        self.touch(&key)?;
-        let pod = self
-            .pods
-            .get_opt(session.pod.as_ref().ok_or(Error::NotFound)?)
-            .await?;
-        let pod = match pod {
-            Some(pod) if !terminal_pod(&pod) => pod,
-            terminal => {
-                let mut sessions = self.sessions.lock().expect("session registry poisoned");
-                if let Some(stored) = sessions.get_mut(&key).filter(|s| !s.is_retiring()) {
-                    stored.retire(EndReason::Terminal);
-                    stored.pod_end = terminal.as_ref().map(PodEnd::from_pod).unwrap_or_default();
-                    stored.pod_read = true;
+        let mut command = self
+            .request(
+                reqwest::Method::POST,
+                address.join("exec")?,
+                left + Duration::from_secs(15),
+            )
+            .await?
+            .json(&exec);
+        if let Some(push) = request_headers.get(push::HEADER) {
+            command = command.header(push::HEADER, push);
+        }
+        let answered = async {
+            let response = command.send().await.map_err(|error| {
+                let connect = error.is_connect();
+                let error = Error::from(error);
+                if connect {
+                    error
+                } else {
+                    Error::Unknown(error.to_string())
                 }
-                self.drop_retired_jobs(&sessions);
-                return Err(Error::NotFound);
+            })?;
+            match response.status().as_u16() {
+                200 => json(response)
+                    .await
+                    .map_err(|error| Error::Unknown(error.to_string())),
+                502 => Err(Error::Unknown("the VM stopped answering".into())),
+                status => Err(Error::Status(status)),
             }
         };
-        let address = self.address(&pod)?.ok_or(Error::Boot("jail not ready"))?;
-        let url = job_url(address, &job.jail_id)?;
-        Ok((key, job, url))
-    }
-    async fn cancel(&self, subject: &str, id: &str) -> Result<CancelResponse, Error> {
-        let (key, _job, url) = self.owned_job(subject, id).await?;
-        let response = self.send(reqwest::Method::DELETE, url, None).await?;
-        if response.status().as_u16() == 404 {
-            self.forget_job(&key, id);
-            return Err(Error::NotFound);
-        }
-        let cancellation: Cancellation = json(checked(response, 200)?).await?;
-        let state = match cancellation.state {
-            CancellationState::Cancelled => {
-                self.forget_job(&key, id);
-                "cancelled"
-            }
-            // The command ended before the cancel, and the VM still holds its result to read.
-            CancellationState::Finished => {
-                self.touch(&key)?;
-                "completed"
-            }
+        let mut result = tokio::select! {
+            biased;
+            answered = answered => answered?,
+            // Closing the connection makes the jail end the command.
+            () = line.retired() => return Err(Error::Unknown("the VM was closed".into())),
+            () = caller.disconnected() => return Err(Error::HungUp),
         };
-        tracing::Span::current().record("vm_runner.job.state", state);
-        Ok(CancelResponse::Ok(Json(cancellation)))
-    }
-    async fn job(
-        &self,
-        subject: &str,
-        id: &str,
-        wait: Option<JobWait>,
-    ) -> Result<JobResponse, Error> {
-        let (key, job, url) = self.owned_job(subject, id).await?;
-        let mut request = self.request(reqwest::Method::GET, url).await?;
-        let mut expected_preference = None;
-        if let Some(wait) = wait {
-            let remaining = wait
-                .deadline
-                .saturating_duration_since(tokio::time::Instant::now());
-            let budget = remaining.saturating_sub(Duration::from_secs(1));
-            let forwarded_seconds = u64::from(wait.requested_seconds).min(budget.as_secs());
-            if forwarded_seconds == 0 {
-                return Err(Error::Http {
-                    timeout: true,
-                    connect: false,
-                });
-            }
-            let preference = format!("wait={forwarded_seconds}");
-            expected_preference = Some(preference.clone());
-            request = request.header("Prefer", preference).timeout(remaining);
-        }
-        let response = request.send().await?;
-        let acknowledged = expected_preference.is_some_and(|expected| {
-            response
-                .headers()
-                .get("Preference-Applied")
-                .is_some_and(|value| value == expected.as_str())
-        });
-        let applied = wait.filter(|_| acknowledged).map(JobWait::applied);
-        if response.status().as_u16() == 404 {
-            self.forget_job(&key, id);
-            tracing::Span::current().record("vm_runner.job.state", "not_found");
-            return Err(Error::NotFound);
-        }
-        if response.status().as_u16() == 202 {
-            let _: Pending = json(response).await?;
-            self.session(subject, &job.session)?;
-            tracing::Span::current().record("vm_runner.job.state", "unknown");
-            self.forget_job(&key, id);
-            return Ok(JobResponse::Ok(
-                Json(JobStatus::Complete(refused("unknown"))),
-                applied,
-            ));
-        }
-        let mut status = json(checked(response, 200)?).await?;
-        self.session(subject, &job.session)?;
-        match &mut status {
-            JobStatus::Complete(result) => {
-                self.forget_job(&key, id);
-                cap(result);
-                tracing::Span::current().record("vm_runner.job.state", "completed");
-            }
-            JobStatus::Running(_) => {
-                tracing::Span::current().record("vm_runner.job.state", "running");
-            }
-        }
-        Ok(JobResponse::Ok(Json(status), applied))
+        cap(&mut result);
+        Ok(result)
     }
 }
 pub(crate) struct Api;
-fn controller(state: &crate::State) -> Result<&Arc<Controller>, ResponseError> {
-    state
-        .controller
-        .as_ref()
-        .ok_or_else(|| ResponseError::Unavailable(PlainText("jails are not configured".into())))
+fn controller(state: &crate::State) -> Result<&Arc<Controller>, Error> {
+    state.controller.as_ref().ok_or(Error::Unavailable)
+}
+fn failed(error: &Error) {
+    let span = tracing::Span::current();
+    let outcome = match error {
+        Error::Unknown(_) => "unknown",
+        error if error.status() == StatusCode::BAD_REQUEST => "not-executed",
+        _ => "failed",
+    };
+    span.record("vm_runner.exec.outcome", outcome);
+    span.record("error", tracing::field::display(error));
 }
 #[OpenApi]
 impl Api {
-    #[oai(path = "/v1/sessions/:id/exec", method = "post")]
+    #[oai(path = "/v1/sessions/:vm/exec", method = "post")]
     async fn exec(
         &self,
         request: &poem::Request,
         state: poem::web::Data<&Arc<crate::State>>,
-        id: Path<String>,
+        vm: Path<String>,
         #[oai(name = "x-dekopon-egress-push")] _push: Header<Option<String>>,
         #[oai(name = "x-dekopon-vm-precondition")] _preconditions: Header<Option<String>>,
         body: Json<Exec>,
-    ) -> Result<ExecResponse, ResponseError> {
+    ) -> Result<ExecResponse, Refused> {
         let subject = match state.authenticate(request).await {
             Ok(s) => s,
             Err(r) => return Ok(ExecResponse::Unauthorized(Json(r))),
         };
         if body.argv.first().is_none_or(String::is_empty) {
-            return Ok(ExecResponse::Invalid(Json(refused("invalid exec request"))));
+            let error = Error::Invalid("argv must start with the program to run".into());
+            return Ok(ExecResponse::Invalid(Json(Box::new(error.into()))));
         }
         if let Err(error) = push::Push::decode(request.headers()) {
-            return Ok(ExecResponse::Invalid(Json(refused(&error.to_string()))));
+            let error = Error::Invalid(error.to_string());
+            return Ok(ExecResponse::Invalid(Json(Box::new(error.into()))));
         }
+        let controller = controller(&state)?;
         let span = tracing::info_span!(
             target: crate::config::Category::VmExec.target(), "vm_runner.exec",
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
-            vm_runner.session_id = crate::egress::cut(&id.0),
+            vm_runner.session_id = tracing::field::Empty,
             vm_runner.exec.lane_wait_ms = tracing::field::Empty,
             vm_runner.exec.boot_wait_ms = tracing::field::Empty,
             vm_runner.exec.outcome = tracing::field::Empty,
             vm_runner.exec.truncated = tracing::field::Empty,
             error = tracing::field::Empty
         );
-        let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
-        let crate::AdmissionWait(admission_wait) = *request
-            .data::<crate::AdmissionWait>()
-            .ok_or(Error::Protocol)?;
-        let result = controller(&state)?
-            .submit(
-                &subject,
-                &id,
-                &body,
-                request.headers(),
-                caller,
-                admission_wait,
-            )
-            .instrument(span.clone())
-            .await;
-        if let Err(e) = &result {
-            span.record("vm_runner.exec.outcome", "failed");
-            span.record("error", tracing::field::display(e));
+        async {
+            let result = match controller.exec(&subject, &vm, body.0, request).await {
+                Ok(result) => result,
+                Err(error) => match error {
+                    // The request was sound and its command did not run, which is a result.
+                    Error::Busy
+                    | Error::LateTurn
+                    | Error::StillStarting
+                    | Error::Ended
+                    | Error::HungUp
+                    | Error::Preconditions(_)
+                    | Error::Boot(_) => {
+                        if let Error::Boot(_) = &error {
+                            tracing::warn!(name: "vm_runner.exec.not_started", target: crate::config::Category::VmExec.target(), {
+                                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
+                                cause = %error,
+                            }, "exec not started");
+                        }
+                        ExecResult::NotExecuted(error.not_executed())
+                    }
+                    error if error.status() == StatusCode::BAD_REQUEST => {
+                        failed(&error);
+                        return Ok(ExecResponse::Invalid(Json(Box::new(error.into()))));
+                    }
+                    error => {
+                        failed(&error);
+                        return Err(error.into());
+                    }
+                },
+            };
+            result.record();
+            Ok(ExecResponse::Complete(Json(result)))
         }
-        Ok(result?)
-    }
-    #[oai(path = "/v1/jobs/:jobId", method = "get")]
-    async fn job(
-        &self,
-        request: &poem::Request,
-        state: poem::web::Data<&Arc<crate::State>>,
-        #[oai(name = "jobId")] job_id: Path<String>,
-        #[oai(name = "Prefer")] _prefer: Header<Option<String>>,
-    ) -> Result<JobResponse, ResponseError> {
-        let subject = match state.authenticate(request).await {
-            Ok(s) => s,
-            Err(r) => return Ok(JobResponse::Unauthorized(Json(r))),
-        };
-        let wait = request.extensions().get::<JobWait>().copied();
-        let span = tracing::info_span!(target: crate::config::Category::VmExec.target(), "vm_runner.job.get",
-            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
-            vm_runner.job.wait_ms = wait.map_or(0, |wait| wait.requested_seconds * 1000),
-            vm_runner.job.state = "failed");
-        let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
-        let controller = controller(&state)?;
-        let result = async {
-            let _turn = controller.job_turn(&subject, &job_id, wait, caller).await?;
-            controller.job(&subject, &job_id, wait).await
-        }
-        .instrument(span.clone())
-        .await;
-        if let Err(Error::NotFound) = &result {
-            span.record("vm_runner.job.state", "not_found");
-        }
-        Ok(result?)
-    }
-    #[oai(path = "/v1/jobs/:jobId", method = "delete")]
-    async fn cancel_job(
-        &self,
-        request: &poem::Request,
-        state: poem::web::Data<&Arc<crate::State>>,
-        #[oai(name = "jobId")] job_id: Path<String>,
-    ) -> Result<CancelResponse, ResponseError> {
-        let subject = match state.authenticate(request).await {
-            Ok(s) => s,
-            Err(r) => return Ok(CancelResponse::Unauthorized(Json(r))),
-        };
-        let span = tracing::info_span!(target: crate::config::Category::VmExec.target(), "vm_runner.job.cancel",
-            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
-            vm_runner.job.state = "failed",
-            error = tracing::field::Empty);
-        let result = controller(&state)?
-            .cancel(&subject, &job_id)
-            .instrument(span.clone())
-            .await;
-        match &result {
-            Ok(_) => {}
-            Err(Error::NotFound) => {
-                span.record("vm_runner.job.state", "not_found");
-            }
-            Err(error) => {
-                span.record("error", tracing::field::display(error));
-            }
-        }
-        Ok(result?)
+        .instrument(span)
+        .await
     }
 }
 #[cfg(test)]

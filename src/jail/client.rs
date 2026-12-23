@@ -1,16 +1,13 @@
-use crate::guest::{self, Request};
-use serde::de::DeserializeOwned;
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+use crate::guest::{
+    self, Request,
+    files::{Copy, CopyReply},
 };
+use serde::{Serialize, de::DeserializeOwned};
+use std::{path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
-
-const LEGACY_EXEC_DEADLINE_MS: u32 = 600_000;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -20,33 +17,36 @@ pub(super) enum Error {
     Frame(#[from] guest::Error),
     #[error("invalid guest response")]
     Reply(#[from] serde_json::Error),
+    #[error("the guest answered a copy out of turn")]
+    Copy,
     #[error("invalid vsock handshake")]
     Handshake,
     #[error("guest exchange deadline")]
     Deadline,
     #[error("guest did not confirm the required precondition files")]
     Preconditions(crate::preconditions::Unconfirmed),
-    #[error("unexpected guest exec deadline probe response")]
-    ExecDeadlineProbe,
 }
+pub(super) type Connection = BufReader<UnixStream>;
 pub(super) struct Guest {
     path: PathBuf,
-    exec_deadline_ms: AtomicU32,
 }
 impl Guest {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            exec_deadline_ms: AtomicU32::new(LEGACY_EXEC_DEADLINE_MS),
+        Self { path }
+    }
+    async fn ask<T: DeserializeOwned>(
+        &self,
+        request: &impl Serialize,
+    ) -> Result<(T, Connection), Error> {
+        let mut stream = BufReader::new(UnixStream::connect(&self.path).await?);
+        stream.write_all(b"CONNECT 1024\n").await?;
+        let mut hello = Vec::new();
+        (&mut stream).take(64).read_until(b'\n', &mut hello).await?;
+        if !hello.starts_with(b"OK ") || !hello.ends_with(b"\n") {
+            return Err(Error::Handshake);
         }
-    }
-    pub(super) fn exec_deadline_ms(&self) -> u32 {
-        self.exec_deadline_ms.load(Ordering::Relaxed)
-    }
-    // The guest agent that raised the exec deadline is also the first to end an exec whose
-    // connection closes. An older one runs it to its deadline.
-    pub(super) fn ends_closed_execs(&self) -> bool {
-        self.exec_deadline_ms() > LEGACY_EXEC_DEADLINE_MS
+        guest::write_frame(&mut stream, request).await?;
+        Ok((reply(&mut stream).await?, stream))
     }
     #[expect(
         clippy::map_err_ignore,
@@ -57,21 +57,13 @@ impl Guest {
         request: &Request,
         deadline: Duration,
     ) -> Result<T, Error> {
-        tokio::time::timeout(deadline, async {
-            let mut stream = BufReader::new(UnixStream::connect(&self.path).await?);
-            stream.write_all(b"CONNECT 1024\n").await?;
-            let mut hello = Vec::new();
-            (&mut stream).take(64).read_until(b'\n', &mut hello).await?;
-            if !hello.starts_with(b"OK ") || !hello.ends_with(b"\n") {
-                return Err(Error::Handshake);
-            }
-            guest::write_frame(&mut stream, request).await?;
-            Ok(serde_json::from_slice(
-                &guest::read_frame(&mut stream).await?,
-            )?)
-        })
-        .await
-        .map_err(|_| Error::Deadline)?
+        tokio::time::timeout(deadline, self.ask(request))
+            .await
+            .map_err(|_| Error::Deadline)?
+            .map(|(reply, _closed)| reply)
+    }
+    pub(super) async fn copy(&self, copy: &Copy) -> Result<(CopyReply, Connection), Error> {
+        self.ask(copy).await
     }
     #[expect(
         clippy::map_err_ignore,
@@ -101,35 +93,12 @@ impl Guest {
                     break;
                 }
             }
-            self.probe_exec_deadline().await
+            Ok(())
         })
         .await
         .map_err(|_| Error::Deadline)?
     }
-    async fn probe_exec_deadline(&self) -> Result<(), Error> {
-        #[derive(serde::Deserialize)]
-        #[serde(
-            tag = "outcome",
-            rename_all = "snake_case",
-            rename_all_fields = "camelCase"
-        )]
-        enum Probe {
-            Executed { exit_code: i32 },
-            NotExecuted { reason: String },
-        }
-        let request = Request::Exec {
-            argv: vec!["/bin/true".into()],
-            stdin: None,
-            deadline_ms: guest::EXEC_DEADLINE_MS,
-            env: None,
-            cwd: None,
-        };
-        let deadline_ms = match self.call(&request, Duration::from_secs(5)).await? {
-            Probe::Executed { exit_code: 0 } => guest::EXEC_DEADLINE_MS,
-            Probe::NotExecuted { reason } if reason == "invalid_exec" => LEGACY_EXEC_DEADLINE_MS,
-            _ => return Err(Error::ExecDeadlineProbe),
-        };
-        self.exec_deadline_ms.store(deadline_ms, Ordering::Relaxed);
-        Ok(())
-    }
+}
+pub(super) async fn reply<T: DeserializeOwned>(stream: &mut Connection) -> Result<T, Error> {
+    Ok(serde_json::from_slice(&guest::read_frame(stream).await?)?)
 }

@@ -8,10 +8,7 @@ use kube::{
     Api, Client,
     api::{DeleteParams, ListParams},
 };
-use poem_openapi::{
-    ApiResponse, Object,
-    payload::{Json, PlainText},
-};
+use poem_openapi::Object;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -31,26 +28,23 @@ const CLOSE_POLL: Duration = Duration::from_millis(250);
 const CLOSE_GRACE_SECONDS: u32 = 1;
 // The API server cancels a create's context after at most 34 s, but etcd can still apply it after that.
 const CREATE_HOLD: Duration = Duration::from_secs(90);
-#[derive(Object)]
-#[oai(deny_unknown_fields)]
-pub(crate) struct Create {
-    profile: String,
-    name: Option<String>,
-}
-#[derive(Clone, Object)]
-#[oai(rename_all = "camelCase")]
-pub(crate) struct SessionBody {
+#[derive(Clone)]
+struct SessionBody {
     session_id: String,
     name: String,
     profile: String,
     shape: String,
     state: SessionState,
 }
-#[derive(Clone, Copy, poem_openapi::Enum)]
-#[oai(rename_all = "snake_case")]
+#[derive(Clone, Copy)]
 enum SessionState {
     Pending,
     Ready,
+}
+#[derive(Object)]
+pub(crate) struct Listed {
+    sessions: Vec<ListedSession>,
+    budget: budget::BudgetUse,
 }
 #[derive(Clone, Copy, poem_openapi::Enum)]
 #[oai(rename_all = "snake_case")]
@@ -61,7 +55,7 @@ enum ListedState {
 }
 #[derive(Object)]
 #[oai(rename_all = "camelCase")]
-pub(crate) struct ListedSession {
+struct ListedSession {
     session_id: String,
     name: String,
     profile: String,
@@ -74,79 +68,6 @@ pub(crate) struct ListedSession {
     idle_seconds: u64,
     ends_in_seconds: u64,
 }
-#[derive(Object)]
-#[oai(rename_all = "camelCase")]
-pub(crate) struct NotExecuted {
-    outcome: NotExecutedOutcome,
-    reason: Failure,
-    #[oai(skip_serializing_if_is_none)]
-    sessions_in_use: Option<u64>,
-    #[oai(skip_serializing_if_is_none)]
-    max_sessions: Option<u32>,
-    #[oai(skip_serializing_if_is_none)]
-    message: Option<String>,
-}
-#[derive(poem_openapi::Enum)]
-#[oai(rename_all = "snake_case")]
-enum NotExecutedOutcome {
-    NotExecuted,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, poem_openapi::Enum)]
-#[oai(rename_all = "snake_case")]
-enum Failure {
-    Quota,
-    BadProfile,
-    BadName,
-}
-#[derive(Object)]
-pub(crate) struct Conflict {
-    error: ConflictCode,
-}
-#[derive(poem_openapi::Enum)]
-#[oai(rename_all = "snake_case")]
-enum ConflictCode {
-    SessionProfileConflict,
-}
-macro_rules! created {
-    ($session:literal) => {
-        pub(crate) const SESSION_HEADER: &str = $session;
-        #[derive(ApiResponse)]
-        pub(crate) enum Created {
-            #[oai(status = 201)]
-            New(Json<SessionBody>, #[oai(header = $session)] String),
-            #[oai(status = 200)]
-            Existing(Json<SessionBody>, #[oai(header = $session)] String),
-            #[oai(status = 409)]
-            Conflict(Json<Conflict>),
-            #[oai(status = 400)]
-            Refused(Json<NotExecuted>),
-            #[oai(status = 401)]
-            Unauthorized(Json<crate::Refusal>),
-            #[oai(status = 503)]
-            Unavailable(PlainText<&'static str>),
-        }
-    };
-}
-created!("x-dekopon-vm-session");
-impl Created {
-    fn new(body: SessionBody) -> Self {
-        let id = body.session_id.clone();
-        Self::New(Json(body), id)
-    }
-    fn existing(body: SessionBody) -> Self {
-        let id = body.session_id.clone();
-        Self::Existing(Json(body), id)
-    }
-    fn refused(reason: Failure) -> Self {
-        Self::Refused(Json(NotExecuted {
-            outcome: NotExecutedOutcome::NotExecuted,
-            reason,
-            sessions_in_use: None,
-            max_sessions: None,
-            message: None,
-        }))
-    }
-}
 #[derive(Clone)]
 struct Session {
     body: SessionBody,
@@ -156,8 +77,6 @@ struct Session {
     created: u64,
     active: u64,
     in_flight: usize,
-    // Controller job IDs whose end no caller has read.
-    unread: HashSet<String>,
     lifetime: Lifetime,
     pod: Option<String>,
     retiring: Option<EndReason>,
@@ -166,13 +85,6 @@ struct Session {
     pod_read: bool,
     line: Arc<line::Line>,
     held_until: Option<tokio::time::Instant>,
-}
-// Ordered by what closing the VM would lose.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Work {
-    None,
-    Unread,
-    Running,
 }
 #[derive(Clone, Copy, Default)]
 struct Lifetime {
@@ -323,7 +235,6 @@ impl Session {
             created: now,
             active: now,
             in_flight: 0,
-            unread: HashSet::new(),
             lifetime,
             pod: None,
             retiring: None,
@@ -337,17 +248,14 @@ impl Session {
     fn is_owned_by(&self, subject: &str) -> bool {
         self.subject.as_deref() == Some(subject)
     }
-    fn work(&self) -> Work {
-        if self.in_flight > 0 {
-            Work::Running
-        } else if self.unread.is_empty() {
-            Work::None
-        } else {
-            Work::Unread
-        }
+    fn is_named(&self, subject: &str, profile: &str, name: &str) -> bool {
+        self.is_owned_by(subject) && self.body.profile == profile && self.body.name == name
+    }
+    fn in_use(&self) -> bool {
+        self.in_flight > 0
     }
     fn last_used(&self, now: u64) -> u64 {
-        if self.in_flight > 0 {
+        if self.in_use() {
             now
         } else {
             self.active.min(now)
@@ -397,7 +305,6 @@ pub(crate) struct Controller {
     sessions: Mutex<HashMap<String, Session>>,
     secrets: Api<Secret>,
     jail_port: u16,
-    jobs: Mutex<HashMap<String, proxy::Job>>,
     pub(super) flights: line::Flights,
 }
 pub(super) fn now() -> u64 {
@@ -474,7 +381,11 @@ impl Controller {
             let mut session = pods::recover(&config, &pod, &name);
             if !session.is_retiring()
                 && (!ids.insert(session.body.session_id.clone())
-                    || !names.insert((session.subject.clone(), session.body.name.clone())))
+                    || !names.insert((
+                        session.subject.clone(),
+                        session.body.profile.clone(),
+                        session.body.name.clone(),
+                    )))
             {
                 session.retire(EndReason::Duplicate);
             }
@@ -518,71 +429,53 @@ impl Controller {
             sessions: Mutex::new(sessions),
             secrets,
             jail_port: 8080,
-            jobs: Mutex::new(HashMap::new()),
             flights: line::Flights::new(),
         })
     }
-    pub(crate) fn create(&self, subject: &str, request: Create) -> poem::Result<Created> {
-        let name = request.name.as_deref().unwrap_or("default");
-        if !valid_name(name) {
-            return Ok(Created::refused(Failure::BadName));
+    fn find_or_reserve(
+        &self,
+        sessions: &mut HashMap<String, Session>,
+        subject: &str,
+        vm: &str,
+        purpose: proxy::Use,
+    ) -> Result<String, proxy::Error> {
+        let (profile_name, name) = vm
+            .split_once('.')
+            .filter(|(_, name)| valid_name(name))
+            .ok_or(proxy::Error::BadName)?;
+        let live = sessions
+            .iter()
+            .find(|(_, s)| !s.is_retiring() && s.is_named(subject, profile_name, name));
+        if let Some((key, _)) = live {
+            return Ok(key.clone());
         }
-        let mut sessions = self.sessions.lock().expect("session registry poisoned");
-        if let Some(existing) = sessions
-            .values_mut()
-            .find(|s| !s.is_retiring() && s.is_owned_by(subject) && s.body.name == name)
-        {
-            return Ok(if existing.body.profile == request.profile {
-                existing.active = now();
-                Created::existing(existing.body.clone())
-            } else {
-                Created::Conflict(Json(Conflict {
-                    error: ConflictCode::SessionProfileConflict,
-                }))
-            });
-        }
-        let Some((_, profile)) = self
+        let bad_profile = || proxy::Error::BadProfile(profile_name.into());
+        let profile = self
             .config
             .profiles
-            .0
-            .iter()
-            .find(|(n, _)| n == &request.profile)
-        else {
-            return Ok(Created::refused(Failure::BadProfile));
-        };
-        let body = SessionBody {
-            session_id: uuid::Uuid::now_v7().to_string(),
-            name: name.into(),
-            profile: request.profile,
-            shape: profile.shape.clone(),
-            state: SessionState::Pending,
-        };
-        let Some((_, shape)) = self
+            .get(profile_name)
+            .ok_or_else(bad_profile)?;
+        let shape = self
             .config
             .shapes
-            .0
-            .iter()
-            .find(|(name, _)| name == &body.shape)
-        else {
-            return Ok(Created::refused(Failure::BadProfile));
-        };
+            .get(&profile.shape)
+            .ok_or_else(bad_profile)?;
+        purpose.may_start(profile)?;
         let claim = budget::Claim {
             budget: &self.config.budget,
             subject,
             memory: shape.pod_memory(),
         };
-        if let Some(refusal) = claim.refusal(sessions.values()) {
-            return Ok(Created::Refused(Json(refusal)));
+        if let Some(full) = claim.refusal(sessions.values()) {
+            return Err(proxy::Error::Quota(full));
         }
-        sessions.insert(
-            body.session_id.clone(),
-            Session::reserved(
-                body.clone(),
-                Some(subject.into()),
-                claim.memory,
-                profile.into(),
-            ),
-        );
+        let body = SessionBody {
+            session_id: uuid::Uuid::now_v7().to_string(),
+            name: name.into(),
+            profile: profile_name.into(),
+            shape: profile.shape.clone(),
+            state: SessionState::Pending,
+        };
         tracing::info!(name: "vm_runner.session.started", target: crate::config::Category::VmLifecycle.target(), {
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
             vm_runner.session_id = %body.session_id,
@@ -592,14 +485,17 @@ impl Controller {
             vm_runner.shape.vcpu.count = i64::from(shape.vcpus.get()),
             vm_runner.shape.memory.bytes = i64::from(shape.memory.get()) * 1_048_576,
         }, "session started");
-        Ok(Created::new(body))
+        let key = body.session_id.clone();
+        sessions.insert(
+            key.clone(),
+            Session::reserved(body, Some(subject.into()), claim.memory, profile.into()),
+        );
+        Ok(key)
     }
-    pub(crate) fn list(&self, subject: &str) -> Vec<ListedSession> {
+    pub(crate) fn list(&self, subject: &str) -> Listed {
         let now = now();
-        let mut listed: Vec<_> = self
-            .sessions
-            .lock()
-            .expect("session registry poisoned")
+        let sessions = self.sessions.lock().expect("session registry poisoned");
+        let mut listed: Vec<_> = sessions
             .values()
             .filter(|s| s.is_owned_by(subject))
             .map(|s| ListedSession {
@@ -619,19 +515,21 @@ impl Controller {
             })
             .collect();
         listed.sort_by(|a, b| {
-            a.name
-                .cmp(&b.name)
-                .then_with(|| a.session_id.cmp(&b.session_id))
+            (&a.profile, &a.name, &a.session_id).cmp(&(&b.profile, &b.name, &b.session_id))
         });
-        listed
+        Listed {
+            sessions: listed,
+            budget: budget::BudgetUse::of(&self.config.budget, subject, sessions.values()),
+        }
     }
 
-    pub(crate) async fn close(&self, subject: &str, id: &str) -> Result<(), CloseError> {
+    pub(crate) async fn close(&self, subject: &str, vm: &str) -> Result<(), CloseError> {
+        let (profile, name) = vm.split_once('.').ok_or(CloseError::Unknown)?;
         let matched = {
             let mut sessions = self.sessions.lock().expect("session registry poisoned");
             let matched: Vec<_> = sessions
                 .iter_mut()
-                .filter(|(_, s)| s.is_owned_by(subject) && s.body.session_id == id)
+                .filter(|(_, s)| s.is_named(subject, profile, name))
                 .map(|(key, s)| {
                     s.retire(EndReason::Closed);
                     (key.clone(), Arc::clone(&s.line))
@@ -640,7 +538,6 @@ impl Controller {
             if matched.is_empty() {
                 return Err(CloseError::Unknown);
             }
-            self.drop_retired_jobs(&sessions);
             matched
         };
 
@@ -674,7 +571,7 @@ impl Controller {
             Ok(Err(error)) => {
                 tracing::warn!(name: "vm_runner.close.failed", target: crate::config::Category::VmLifecycle.target(), {
                     telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
-                    vm_runner.session_id = %id,
+                    vm_runner.profile = %profile,
                     %error,
                 }, "pod cleanup failed; retrying next tick");
                 Err(CloseError::Upstream)
@@ -722,22 +619,11 @@ impl Controller {
             vm_runner.session.live.count = i64::try_from(count).unwrap_or(i64::MAX),
         }, "telemetry healthy");
     }
-    fn drop_retired_jobs(&self, sessions: &HashMap<String, Session>) {
-        let live: HashSet<_> = sessions
-            .values()
-            .filter(|session| !session.is_retiring())
-            .map(|session| session.body.session_id.as_str())
-            .collect();
-        self.jobs
-            .lock()
-            .expect("job registry poisoned")
-            .retain(|_, job| live.contains(job.session.as_str()));
-    }
     fn retiring_sessions(&self, now: u64) -> Vec<Expired> {
-        // Mark under the same mutex used by create. Network I/O never owns admission
+        // Mark under the same mutex a claim takes. Network I/O never owns admission
         // or the registry lock; retiring entries hold their budget, but cannot be returned.
         let mut sessions = self.sessions.lock().expect("session registry poisoned");
-        let expired = sessions
+        sessions
             .iter_mut()
             .filter_map(|(key, s)| {
                 let was_retiring = s.is_retiring();
@@ -760,9 +646,7 @@ impl Controller {
                     grace: reason.grace(),
                 })
             })
-            .collect();
-        self.drop_retired_jobs(&sessions);
-        expired
+            .collect()
     }
     pub(crate) async fn reap(&self, now: u64) {
         for Expired {

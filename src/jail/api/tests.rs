@@ -1,22 +1,15 @@
 use super::*;
 use futures_util::FutureExt as _;
-mod cancel;
 mod login;
-mod wait;
+mod stack;
 use crate::jail::client::Error as GuestError;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const CONTROLLER: &str = "system:serviceaccount:test:controller";
 
-pub(super) struct ProgressReadHook {
-    pub(super) waiting: tokio::sync::oneshot::Sender<()>,
-    pub(super) observed: tokio::sync::oneshot::Sender<()>,
-    pub(super) resume: tokio::sync::oneshot::Receiver<()>,
-}
-
 #[test]
-fn guest_exec_fields_are_recorded_but_not_returned_to_controller() {
+fn guest_measurements_are_recorded_and_only_the_time_limit_is_returned_to_the_controller() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::prelude::*;
     for (frame, expected) in [
@@ -61,9 +54,10 @@ fn guest_exec_fields_are_recorded_but_not_returned_to_controller() {
                     response.exit_code,
                     response.stdout.as_str(),
                     response.stderr.as_str(),
-                    response.truncated
+                    response.truncated,
+                    response.timed_out
                 ),
-                (0, "ok", "", false)
+                (0, "ok", "", false, expected.is_some())
             );
         });
         provider.force_flush().unwrap();
@@ -92,8 +86,8 @@ fn guest_exec_fields_are_recorded_but_not_returned_to_controller() {
             expected.is_some()
         );
         assert_eq!(
-            field("vm_runner.guest.timed_out").is_some(),
-            expected.is_some()
+            field("vm_runner.guest.timed_out"),
+            Some(expected.is_some().to_string())
         );
     }
 }
@@ -112,7 +106,7 @@ async fn jail_refuses_a_c4_valid_non_controller_token_as_unknown_subject() {
         claims["sub"].as_str().unwrap()
     );
     let dir = tempfile::tempdir().unwrap();
-    let (endpoint, requests, state) = endpoint(
+    let (endpoint, requests, _state) = endpoint(
         fixture.config.auth,
         CONTROLLER.into(),
         Arc::new(Guest::new(dir.path().join("absent.sock"))),
@@ -130,7 +124,6 @@ async fn jail_refuses_a_c4_valid_non_controller_token_as_unknown_subject() {
     response
         .assert_json(json!({"error":"unauthorized","reason":"unknown_subject"}))
         .await;
-    assert!(state.jobs.lock().unwrap().entries.is_empty());
     requests.drain().await.unwrap();
 }
 
@@ -146,97 +139,20 @@ async fn request(
     (stream, value)
 }
 
-async fn ready_guest(
-    guest: &Guest,
-    listener: &tokio::net::UnixListener,
-    probe_reply: serde_json::Value,
-) -> Result<(), GuestError> {
+async fn ready_guest(guest: &Guest, listener: &tokio::net::UnixListener) {
     let peer = async {
-        let exchanges = [
-            (json!({"op":"ping"}), json!({"ok":true})),
-            (
-                json!({"op":"exec","argv":["/bin/true"],"deadlineMs":1_200_000,"stdin":null,"env":null,"cwd":null}),
-                probe_reply,
-            ),
-        ];
-        for (expected, reply) in exchanges {
-            let (mut stream, value) = request(listener.accept().await.unwrap().0).await;
-            assert_eq!(value, expected);
-            guest::write_frame(&mut stream, &reply).await.unwrap();
-        }
+        let (mut stream, value) = request(listener.accept().await.unwrap().0).await;
+        assert_eq!(value, json!({"op":"ping"}));
+        guest::write_frame(&mut stream, &json!({"ok":true}))
+            .await
+            .unwrap();
     };
     let (ready, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(guest.ready_with(&[]), peer)
     })
     .await
-    .expect("guest must complete ping and the exec deadline probe");
-    ready
-}
-
-#[tokio::test]
-async fn boot_ready_logs_the_guest_exec_ceiling_selected_by_the_probe() {
-    use opentelemetry::logs::AnyValue;
-    use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-    use opentelemetry_sdk::logs::{InMemoryLogExporter, SdkLoggerProvider};
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let exporter = InMemoryLogExporter::default();
-    let provider = SdkLoggerProvider::builder()
-        .with_simple_exporter(exporter.clone())
-        .build();
-    let dispatch = tracing::Dispatch::new(
-        tracing_subscriber::registry().with(OpenTelemetryTracingBridge::new(&provider)),
-    );
-
-    for reply in [
-        json!({"outcome":"executed","exitCode":0}),
-        json!({"outcome":"not_executed","reason":"invalid_exec"}),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("guest.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let guest = Guest::new(path);
-        ready_guest(&guest, &listener, reply).await.unwrap();
-        tracing::dispatcher::with_default(&dispatch, || super::super::log_jail_ready(&guest, None));
-    }
-    let logs = exporter.get_emitted_logs().unwrap();
-    let deadlines: Vec<_> = logs
-        .iter()
-        .filter(|log| log.record.event_name() == Some("vm_runner.boot.ready"))
-        .map(|log| {
-            log.record
-                .attributes_iter()
-                .find(|(key, _)| key.as_str() == "vm_runner.guest.exec_deadline_ms")
-                .map(|(_, value)| value)
-        })
-        .collect();
-    assert_eq!(
-        deadlines,
-        [
-            Some(&AnyValue::Int(1_200_000)),
-            Some(&AnyValue::Int(600_000))
-        ]
-    );
-    provider.shutdown().unwrap();
-}
-
-#[tokio::test]
-async fn unexpected_exec_deadline_probe_replies_fail_readiness_and_keep_the_legacy_ceiling() {
-    for reply in [
-        json!({"outcome":"not_executed","reason":"spawn_failed"}),
-        json!({"outcome":"executed","exitCode":1}),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("guest.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let guest = Guest::new(path);
-        let result = ready_guest(&guest, &listener, reply.clone()).await;
-        assert!(
-            matches!(result, Err(GuestError::ExecDeadlineProbe)),
-            "{reply}: {result:?}"
-        );
-        assert_eq!(guest.exec_deadline_ms(), 600_000, "{reply}");
-    }
+    .expect("one ping makes the guest ready");
+    ready.unwrap();
 }
 
 #[tokio::test]
@@ -266,13 +182,7 @@ async fn healthz_returns_503_until_the_guest_is_ready() {
         .await;
     starting.assert_status(StatusCode::SERVICE_UNAVAILABLE);
     starting.assert_text("starting").await;
-    ready_guest(
-        &guest,
-        &listener,
-        json!({"outcome":"executed","exitCode":0}),
-    )
-    .await
-    .unwrap();
+    ready_guest(&guest, &listener).await;
     state.mark_ready();
     let ready = client
         .get("/healthz")
@@ -285,7 +195,7 @@ async fn healthz_returns_503_until_the_guest_is_ready() {
 }
 
 #[tokio::test]
-async fn guest_streams_and_reason_are_capped_at_64_kib_with_truncated_in_exec_and_jobs() {
+async fn guest_streams_and_reason_are_capped_at_64_kib_with_truncated() {
     let fixture = crate::tests::Fixture::new().await;
     let mut claims = fixture.claims();
     claims["sub"] = json!(CONTROLLER);
@@ -294,7 +204,7 @@ async fn guest_streams_and_reason_are_capped_at_64_kib_with_truncated_in_exec_an
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("guest.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
-    let (endpoint, requests, state) = endpoint(
+    let (endpoint, requests, _state) = endpoint(
         fixture.config.auth,
         CONTROLLER.into(),
         Arc::new(Guest::new(path)),
@@ -307,7 +217,7 @@ async fn guest_streams_and_reason_are_capped_at_64_kib_with_truncated_in_exec_an
     let cases = [
         (
             json!({"outcome":"executed","exitCode":0,"stdout":multibyte,"stderr":"s".repeat(65537),"truncated":false}),
-            json!({"outcome":"executed","exitCode":0,"stdout":"x".repeat(65535),"stderr":"s".repeat(65536),"truncated":true}),
+            json!({"outcome":"executed","exitCode":0,"stdout":"x".repeat(65535),"stderr":"s".repeat(65536),"truncated":true,"timedOut":false}),
         ),
         (
             json!({"outcome":"not_executed","reason":multibyte}),
@@ -327,22 +237,13 @@ async fn guest_streams_and_reason_are_capped_at_64_kib_with_truncated_in_exec_an
         };
         let (response, ()) = tokio::join!(call, peer);
         response.assert_status_is_ok();
-        response.assert_json(expected.clone()).await;
-        state.drain().await.unwrap();
-        let id = state.jobs.lock().unwrap().entries.back().unwrap().id;
-        client
-            .get(format!("/jobs/{id}"))
-            .header("Authorization", &token)
-            .send()
-            .await
-            .assert_json(expected)
-            .await;
+        response.assert_json(expected).await;
     }
     requests.drain().await.unwrap();
 }
 
 #[tokio::test]
-async fn job_reads_and_cancels_answer_while_all_exec_admission_capacity_is_saturated() {
+async fn health_and_copies_answer_while_all_exec_admission_capacity_is_saturated() {
     let fixture = crate::tests::Fixture::new().await;
     let mut claims = fixture.claims();
     claims["sub"] = json!(CONTROLLER);
@@ -361,7 +262,7 @@ async fn job_reads_and_cancels_answer_while_all_exec_admission_capacity_is_satur
     .unwrap();
     state.mark_ready();
     let client = Arc::new(poem::test::TestClient::new(endpoint));
-    let mut posts = JoinSet::new();
+    let mut posts = tokio::task::JoinSet::new();
     for _ in 0..16 {
         let client = Arc::clone(&client);
         let token = token.clone();
@@ -380,14 +281,20 @@ async fn job_reads_and_cancels_answer_while_all_exec_admission_capacity_is_satur
         assert_eq!(value["op"], "exec");
         streams.push(stream);
     }
-    let id = state.jobs.lock().unwrap().entries[0].id;
     tokio::select! {
         () = async {
             client.get("/healthz").header("Authorization", &token).send().await.assert_status_is_ok();
-            client.get(format!("/jobs/{id}")).header("Authorization", &token).send().await.assert_json(json!({"state":"running"})).await;
-            client.delete(format!("/jobs/{}", uuid::Uuid::now_v7())).header("Authorization", &token).send().await.assert_status(StatusCode::NOT_FOUND);
+            let copy = client.get("/files").query("path", &"..").query("maxBytes", &9).header("Authorization", &token).send();
+            let guest = async {
+                let (mut stream, value) = request(listener.accept().await.unwrap().0).await;
+                assert_eq!(value, json!({"op":"files.read","path":"..","maxBytes":9}));
+                guest::write_frame(&mut stream, &json!({"outcome":"directory","entries":[{"name":"jail","type":"directory","bytes":4096}]})).await.unwrap();
+            };
+            let (listed, ()) = tokio::join!(copy, guest);
+            listed.assert_status_is_ok();
+            listed.assert_json(json!({"entries":[{"name":"jail","type":"directory","bytes":4096}]})).await;
         } => (),
-        result = posts.join_next() => panic!("a read or cancel queued behind exec: {:?}", result.unwrap().unwrap().0.status()),
+        result = posts.join_next() => panic!("a copy queued behind exec: {:?}", result.unwrap().unwrap().0.status()),
     }
     for mut stream in streams {
         guest::write_frame(
@@ -400,25 +307,11 @@ async fn job_reads_and_cancels_answer_while_all_exec_admission_capacity_is_satur
     while let Some(result) = posts.join_next().await {
         result.unwrap().assert_status_is_ok();
     }
-    state.drain().await.unwrap();
     requests.drain().await.unwrap();
 }
 
 #[tokio::test]
-async fn jail_auth_deadline_job_and_later_result_use_one_guest_execution() {
-    assert_exec_delivered_once(1_200_000, json!({"outcome":"executed","exitCode":0})).await;
-}
-
-#[tokio::test]
-async fn the_jail_sends_the_first_job_to_an_older_guest_once_at_its_supported_deadline() {
-    assert_exec_delivered_once(
-        600_000,
-        json!({"outcome":"not_executed","reason":"invalid_exec"}),
-    )
-    .await;
-}
-
-async fn assert_exec_delivered_once(deadline_ms: u32, probe_reply: serde_json::Value) {
+async fn a_command_reaches_the_guest_once_with_the_deadline_it_was_sent_with() {
     let fixture = crate::tests::Fixture::new().await;
     let wrong_audience = fixture.token(&fixture.claims(), "ec");
     let mut claims = fixture.claims();
@@ -429,18 +322,7 @@ async fn assert_exec_delivered_once(deadline_ms: u32, probe_reply: serde_json::V
     let path = dir.path().join("guest.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let guest = Arc::new(Guest::new(path));
-    ready_guest(&guest, &listener, probe_reply).await.unwrap();
-    let (started, receive_started) = tokio::sync::oneshot::channel();
-    let (release, released) = tokio::sync::oneshot::channel();
-    let peer = tokio::spawn(async move {
-        let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
-        assert_eq!(frame["argv"], json!(["echo", "ok"]));
-        assert_eq!(frame["deadlineMs"], deadline_ms);
-        started.send(()).unwrap();
-        released.await.unwrap();
-        guest::write_frame(&mut stream, &json!({"outcome":"executed","exitCode":0,"stdout":"ok","stderr":"","truncated":false,"durationMs":1})).await.unwrap();
-        listener
-    });
+    ready_guest(&guest, &listener).await;
     let (endpoint, requests, state) = endpoint(
         fixture.config.auth,
         CONTROLLER.into(),
@@ -450,71 +332,44 @@ async fn assert_exec_delivered_once(deadline_ms: u32, probe_reply: serde_json::V
     .await
     .unwrap();
     state.mark_ready();
-    let client = Arc::new(poem::test::TestClient::new(endpoint));
-    tokio::time::pause();
+    let client = poem::test::TestClient::new(endpoint);
+    let post = |token: &str, deadline_ms: u32| {
+        client
+            .post("/exec")
+            .header("Authorization", format!("Bearer {token}"))
+            .body_json(&json!({"argv":["echo","ok"],"deadlineMs":deadline_ms}))
+            .send()
+    };
     client
         .get("/healthz")
         .send()
         .await
         .assert_status(StatusCode::UNAUTHORIZED);
-    client
-        .post("/exec")
-        .header("Authorization", format!("Bearer {wrong_audience}"))
-        .body_json(&json!({"argv":["echo"],"deadlineMs":1}))
-        .send()
+    post(&wrong_audience, 1)
         .await
         .assert_json(json!({"error":"unauthorized","reason":"audience"}))
         .await;
-    client
-        .get("/healthz")
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
+    post(&token, 240_001)
         .await
-        .assert_status_is_ok();
-    let request_client = Arc::clone(&client);
-    let auth = format!("Bearer {token}");
-    let post_auth = auth.clone();
-    let request = tokio::spawn(async move {
-        request_client
-            .post("/exec")
-            .header("Authorization", post_auth)
-            .body_json(&json!({"argv":["echo","ok"],"deadlineMs":25}))
-            .send()
-            .await
-    });
-    receive_started.await.unwrap();
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let response = request.await.unwrap();
-    response.assert_status(StatusCode::ACCEPTED);
-    let pending: serde_json::Value = response.0.into_body().into_json().await.unwrap();
-    assert_eq!(pending["outcome"], "unknown");
-    tokio::time::advance(Duration::from_millis(u64::from(deadline_ms) - 1000)).await;
-    let path = format!("/jobs/{}", pending["jobId"].as_str().unwrap());
-    client
-        .get(&path)
-        .header("Authorization", &auth)
-        .send()
-        .await
-        .assert_json(json!({"state":"running"}))
+        .assert_status(StatusCode::BAD_REQUEST);
+    let peer = async {
+        let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
+        assert_eq!(
+            frame,
+            json!({"op":"exec","argv":["echo","ok"],"deadlineMs":240_000,"stdin":null,"env":null,"cwd":null})
+        );
+        guest::write_frame(&mut stream, &json!({"outcome":"executed","exitCode":-9,"stdout":"ok","stderr":"","truncated":false,"durationMs":1,"timedOut":true})).await.unwrap();
+    };
+    let (response, ()) = tokio::join!(post(&token, 240_000), peer);
+    response
+        .assert_json(json!({"outcome":"executed","exitCode":-9,"stdout":"ok","stderr":"","truncated":false,"timedOut":true}))
         .await;
-    release.send(()).unwrap();
-    let listener = peer.await.unwrap();
-    state.drain().await.unwrap();
     assert!(listener.accept().now_or_never().is_none());
-    client
-        .get(&path)
-        .header("Authorization", &auth)
-        .send()
-        .await
-        .assert_json(
-            json!({"outcome":"executed","exitCode":0,"stdout":"ok","stderr":"","truncated":false}),
-        )
-        .await;
     requests.drain().await.unwrap();
 }
 
 #[tokio::test]
-async fn shutdown_reports_submitted_exec_as_unknown_and_refuses_new_exec() {
+async fn shutdown_ends_a_running_exec_without_an_answer_and_refuses_new_ones() {
     let mut fixture = crate::tests::Fixture::new().await;
     let mut claims = fixture.claims();
     claims["aud"] = json!(["vm-runner-jail"]);
@@ -540,7 +395,7 @@ async fn shutdown_reports_submitted_exec_as_unknown_and_refuses_new_exec() {
         let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
         assert_eq!(frame["op"], "exec");
         assert_eq!(frame["argv"], input["argv"]);
-        state.stop().unwrap();
+        state.stop();
         assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
     };
     let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -548,120 +403,17 @@ async fn shutdown_reports_submitted_exec_as_unknown_and_refuses_new_exec() {
     })
     .await
     .expect("shutdown must end the wait before the response deadline");
-    response.assert_status(StatusCode::ACCEPTED);
-    let pending: serde_json::Value = response.0.into_body().into_json().await.unwrap();
-    assert_eq!(pending["outcome"], "unknown");
-    assert!(uuid::Uuid::parse_str(pending["jobId"].as_str().unwrap()).is_ok());
+    response.assert_status(StatusCode::BAD_GATEWAY);
 
     client
         .post("/exec")
         .body_json(&input)
         .send()
         .await
-        .assert_status(StatusCode::SERVICE_UNAVAILABLE);
-    state.drain().await.unwrap();
+        .assert_status(StatusCode::BAD_GATEWAY);
     assert!(listener.accept().now_or_never().is_none());
     requests.drain().await.unwrap();
     fixture.tasks.shutdown().await;
-}
-
-#[tokio::test]
-async fn session_shutdown_drops_the_job_and_reaps_its_guest_process_without_resending() {
-    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
-
-    let mut auth = crate::tests::Fixture::new().await;
-    let mut claims = auth.claims();
-    claims["aud"] = json!(["vm-runner-jail"]);
-    claims["sub"] = json!(CONTROLLER);
-    let token = auth.token(&claims, "ec");
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("guest.sock");
-    let marker = dir.path().join("pid");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let guest = Arc::new(Guest::new(socket));
-    ready_guest(
-        &guest,
-        &listener,
-        json!({"outcome":"executed","exitCode":0}),
-    )
-    .await
-    .unwrap();
-    let (endpoint, requests, state) = endpoint(
-        auth.config.auth.clone(),
-        CONTROLLER.into(),
-        guest,
-        Logins::new(Vec::new()),
-    )
-    .await
-    .unwrap();
-    let client = poem::test::TestClient::new(endpoint)
-        .default_header("Authorization", format!("Bearer {token}"));
-    let argv = json!([
-        "/bin/sh",
-        "-c",
-        r#"printf '%s' "$$" > "$1"; exec sleep 20"#,
-        "job",
-        marker
-    ]);
-    let peer = async {
-        let (mut relay, frame) = request(listener.accept().await.unwrap().0).await;
-        assert_eq!(
-            frame,
-            json!({"op":"exec","argv":argv,"deadlineMs":1_200_000,"stdin":null,"env":null,"cwd":null})
-        );
-        let (mut forward, stream) = tokio::io::duplex(4096);
-        guest::write_frame(&mut forward, &frame).await.unwrap();
-        let (handled, transferred) = tokio::join!(
-            guest::tests::serve_one(stream),
-            tokio::io::copy_bidirectional(&mut relay, &mut forward)
-        );
-        handled.unwrap();
-        assert_eq!(transferred.unwrap(), (0, 0));
-    };
-    let shutdown = async {
-        let response = client
-            .post("/exec")
-            .body_json(&json!({"argv":argv,"deadlineMs":0}))
-            .send()
-            .await;
-        response.assert_status(StatusCode::ACCEPTED);
-        let pending: serde_json::Value = response.0.into_body().into_json().await.unwrap();
-        let path = format!("/jobs/{}", pending["jobId"].as_str().unwrap());
-        let pid = loop {
-            if let Ok(text) = tokio::fs::read_to_string(&marker).await
-                && let Ok(pid) = text.parse()
-            {
-                break Pid::from_raw(pid);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        assert_eq!(kill(pid, None), Ok(()));
-        client
-            .get(&path)
-            .send()
-            .await
-            .assert_json(json!({"state":"running"}))
-            .await;
-
-        state.stop().unwrap();
-        state.drain().await.unwrap();
-        assert!(state.jobs.lock().unwrap().entries.is_empty());
-        client
-            .get(path)
-            .send()
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
-        pid
-    };
-    let ((), pid) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(peer, shutdown)
-    })
-    .await
-    .expect("retirement should close the exchange and reap the child promptly");
-    assert_eq!(kill(pid, None), Err(Errno::ESRCH));
-    assert!(listener.accept().now_or_never().is_none());
-    requests.drain().await.unwrap();
-    auth.tasks.shutdown().await;
 }
 
 #[tokio::test]
@@ -706,7 +458,7 @@ async fn the_jail_api_keeps_named_browser_pages_independent_until_session_delete
         "Authorization",
         format!("Bearer {}", auth.token(&auth.claims(), "ec")),
     );
-    let session = format!("/v1/sessions/{}", fixture.session());
+    let session = "/v1/sessions/travel.default";
     let browse = std::env::var("VM_RUNNER_BROWSE_SMOKE").unwrap();
     let profile = format!("BROWSE_PROFILE={}/profile", dir.path().display());
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -746,7 +498,7 @@ async fn the_jail_api_keeps_named_browser_pages_independent_until_session_delete
             .into_iter()
             .chain(args.iter().copied())
             .collect();
-        let body = json!({"argv":argv,"deadlineMs":25000});
+        let body = json!({"argv":argv,"deadlineMs":240_000});
         let call = client
             .post(format!("{session}/exec"))
             .header("x-dekopon-vm-subject", "guest:forged")
@@ -754,12 +506,7 @@ async fn the_jail_api_keeps_named_browser_pages_independent_until_session_delete
             .send();
         let peer = async {
             let (mut relay, frame) = request(listener.accept().await.unwrap().0).await;
-            assert_eq!(
-                frame,
-                json!({
-                    "op":"exec","argv":argv,"deadlineMs":600_000,"stdin":null,"env":null,"cwd":null
-                })
-            );
+            assert_eq!(frame["argv"], json!(argv));
             let (mut forward, stream) = tokio::io::duplex(4096);
             guest::write_frame(&mut forward, &frame).await.unwrap();
             let (handled, transferred) = tokio::join!(
@@ -804,54 +551,11 @@ async fn the_jail_api_keeps_named_browser_pages_independent_until_session_delete
         .get("/v1/sessions")
         .send()
         .await
-        .assert_json(json!([]))
+        .assert_json(json!({"sessions":[],"budget":{"memoryMiB":2304,"memoryInUseMiB":0,"sessionsInUse":0,"maxSessions":2}}))
         .await;
     requests.drain().await.unwrap();
-    state.drain().await.unwrap();
     fixture.tasks.shutdown().await;
     auth.tasks.shutdown().await;
-}
-
-#[tokio::test]
-async fn job_capacity_refuses_active_work_and_evicts_only_non_running_records() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut jobs = Jobs::default();
-    let mut senders = Vec::new();
-    for _ in 0..JOB_CAP {
-        let (sender, progress) = watch::channel(Progress::Running);
-        senders.push(sender);
-        jobs.entries.push_back(Job {
-            id: uuid::Uuid::now_v7(),
-            progress,
-            cancel: Arc::new(Notify::new()),
-        });
-    }
-    let evicted = jobs.entries[0].id;
-    let retained = jobs.entries[1].id;
-    let state = State {
-        logins: Logins::new(Vec::new()),
-        guest: Arc::new(Guest::new(dir.path().join("absent.sock"))),
-        ready: Arc::new(AtomicBool::new(false)),
-        jobs: Mutex::new(jobs),
-        stopping: watch::channel(false).0,
-        transfers: Arc::new(tokio::sync::Semaphore::new(4)),
-        progress_read_hook: Mutex::new(None),
-    };
-    let input = || ExecInput {
-        argv: vec!["true".into()],
-        stdin: None,
-        deadline_ms: 0,
-    };
-    assert!(state.submit(input(), None).unwrap().is_none());
-    senders[0].send_replace(Progress::Unknown);
-    let Job { id, progress, .. } = state.submit(input(), None).unwrap().unwrap();
-    state.drain().await.unwrap();
-    assert!(matches!(*progress.borrow(), Progress::Unknown));
-    let jobs = state.jobs.lock().unwrap();
-    assert_eq!(jobs.entries.len(), JOB_CAP);
-    assert!(!jobs.entries.iter().any(|job| job.id == evicted));
-    assert!(jobs.entries.iter().any(|job| job.id == retained));
-    assert!(jobs.entries.iter().any(|job| job.id == id));
 }
 
 #[tokio::test]

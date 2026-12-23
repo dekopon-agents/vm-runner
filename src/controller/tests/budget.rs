@@ -27,7 +27,11 @@ fn vm(subject: &str, name: &str, memory: u64, idle: u64) -> Session {
     session.created -= idle;
     session
 }
-fn refusal(budget: &crate::config::Budget, memory: u64, vms: &[Session]) -> Option<NotExecuted> {
+fn refusal(
+    budget: &crate::config::Budget,
+    memory: u64,
+    vms: &[Session],
+) -> Option<crate::controller::budget::Full> {
     Claim {
         budget,
         subject: SUBJECT_VALUE,
@@ -36,7 +40,7 @@ fn refusal(budget: &crate::config::Budget, memory: u64, vms: &[Session]) -> Opti
     .refusal(vms)
 }
 fn message(budget: &crate::config::Budget, memory: u64, vms: &[Session]) -> String {
-    refusal(budget, memory, vms).unwrap().message.unwrap()
+    refusal(budget, memory, vms).unwrap().message
 }
 
 #[tokio::test]
@@ -51,20 +55,18 @@ async fn a_third_caller_is_refused_at_once_with_both_numbers_and_starts_once_a_v
         format!("Bearer {}", fixture.token(&claims, "ec"))
     });
     let (controller, _mock) = setup(vec![]).await;
-    let client = session_client(fixture.config, Arc::new(controller)).await;
-    let start = |caller: usize| {
-        client
-            .post("/v1/sessions")
-            .header("Authorization", &callers[caller])
-            .body_json(&json!({"profile":"travel"}))
-            .send()
-    };
-    let first = start(0).await;
-    first.assert_status(StatusCode::CREATED);
-    start(1).await.assert_status(StatusCode::CREATED);
+    let controller = Arc::new(controller);
+    let client = session_client(fixture.config, Arc::clone(&controller)).await;
+    controller.create(subjects[0], VM).unwrap();
+    let second = controller.create(subjects[1], VM).unwrap();
 
     let asked = std::time::Instant::now();
-    let refused = start(2).await;
+    let refused = client
+        .post(format!("/v1/sessions/{VM}/exec"))
+        .header("Authorization", &callers[2])
+        .body_json(&json!({"argv":["true"],"deadlineMs":1000}))
+        .send()
+        .await;
     assert!(asked.elapsed() < Duration::from_secs(1));
     refused.assert_status(StatusCode::BAD_REQUEST);
     refused
@@ -84,16 +86,15 @@ async fn a_third_caller_is_refused_at_once_with_both_numbers_and_starts_once_a_v
             "memoryMiB":2304, "memoryInUseMiB":2304, "sessionsInUse":0, "maxSessions":2
         }}))
         .await;
-    start(1).await.assert_status(StatusCode::OK);
+    assert_eq!(controller.create(subjects[1], VM).unwrap(), second);
 
-    let id = first.0.headers()[SESSION_HEADER].to_str().unwrap();
     client
-        .delete(format!("/v1/sessions/{id}"))
+        .delete(format!("/v1/sessions/{VM}"))
         .header("Authorization", &callers[0])
         .send()
         .await
         .assert_status(StatusCode::NO_CONTENT);
-    start(2).await.assert_status(StatusCode::CREATED);
+    controller.create(subjects[2], VM).unwrap();
     fixture.tasks.shutdown().await;
 }
 
@@ -101,24 +102,16 @@ async fn a_third_caller_is_refused_at_once_with_both_numbers_and_starts_once_a_v
 async fn of_starts_racing_for_the_last_place_exactly_one_wins() {
     for _ in 0..100 {
         let (controller, _mock) = setup(vec![]).await;
-        assert!(matches!(
-            controller.create(OTHER, create("travel", None)).unwrap(),
-            Created::New(..)
-        ));
+        controller.create(OTHER, VM).unwrap();
         let together = std::sync::Barrier::new(4);
         let won = std::thread::scope(|scope| {
-            let racers: Vec<_> = ["a", "b", "c", "d"]
+            let racers: Vec<_> = ["travel.a", "travel.b", "travel.c", "travel.d"]
                 .into_iter()
                 .map(|name| {
                     let (controller, together) = (&controller, &together);
                     scope.spawn(move || {
                         together.wait();
-                        matches!(
-                            controller
-                                .create(SUBJECT_VALUE, create("travel", Some(name)))
-                                .unwrap(),
-                            Created::New(..)
-                        )
+                        controller.create(SUBJECT_VALUE, name).is_ok()
                     })
                 })
                 .collect();
@@ -176,7 +169,7 @@ fn a_refusal_names_the_callers_own_vms_what_to_close_and_when_room_comes_without
             ],
         ),
         "This machine's VMs may use 2304 MiB and 2304 are in use; this one needs 1152. Yours: \
-         buyer, idle 12 min. Close buyer, or expect room in about 18 min if idle VMs stay idle."
+         travel.buyer, idle 12 min. Close travel.buyer, or expect room in about 18 min if idle VMs stay idle."
     );
     let mut busy = vm(SUBJECT_VALUE, "scout", 1152, 0);
     busy.in_flight = 1;
@@ -192,8 +185,8 @@ fn a_refusal_names_the_callers_own_vms_what_to_close_and_when_room_comes_without
                 vm(OTHER, "secret-name", 1152, minutes(29)),
             ],
         ),
-        "Your limit is 2 VMs at once and you have 2. Yours: buyer, idle 12 min; scout, running a \
-         command. Close buyer, or expect room in about 18 min if idle VMs stay idle."
+        "Your limit is 2 VMs at once and you have 2. Yours: travel.buyer, idle 12 min; \
+         travel.scout, running a command or a copy. Close travel.buyer, or expect room in about 18 min if idle VMs stay idle."
     );
 }
 
@@ -205,12 +198,11 @@ fn a_refusal_only_suggests_closing_vms_that_would_make_room() {
     let big = vm(SUBJECT_VALUE, "big", 1152, 300);
     let single = message(&machine, 1152, &[small("small", 600), big, theirs(512)]);
     assert!(
-        single.contains(" Close big, or expect room in about 25 min"),
+        single.contains(" Close travel.big, or expect room in about 25 min"),
         "{single}"
     );
     let mut working = vm(SUBJECT_VALUE, "working", 1152, 0);
-    working.unread.insert("job".into());
-    working.active -= 1200;
+    working.in_flight = 1;
     let spared = message(
         &machine,
         1152,
@@ -218,7 +210,7 @@ fn a_refusal_only_suggests_closing_vms_that_would_make_room() {
     );
     assert!(
         spared.contains(
-            "working, idle 20 min, may be running a command. Close one and two, or expect"
+            "travel.working, running a command or a copy. Close travel.one and travel.two, or expect"
         ),
         "{spared}"
     );
@@ -227,36 +219,19 @@ fn a_refusal_only_suggests_closing_vms_that_would_make_room() {
     let costly = message(&machine, 1152, &[working, theirs_too]);
     assert!(
         costly.ends_with(
-            "Close working, which may end a running command, or expect room in 10 min at the earliest."
+            "Close travel.working, which ends what it is running, or expect room in 30 min at the earliest."
         ),
         "{costly}"
     );
-    let mut open = vm(SUBJECT_VALUE, "open", 640, 0);
-    open.in_flight = 1;
-    let mut unread = small("unread", 60);
-    unread.unread.insert("job".into());
-    let least = message(
-        &machine,
-        1152,
-        &[open, unread, small("one", 0), theirs(384)],
-    );
-    assert!(
-        least.contains(
-            "Yours: one, idle 0 s; unread, idle 1 min, may be running a command; open, running a \
-             command. Close one and unread, which may end a running command, or expect"
-        ),
-        "{least}"
-    );
-    let mut enough = vm(SUBJECT_VALUE, "enough", 1152, 0);
-    enough.unread.insert("job".into());
-    let needed = message(&machine, 1152, &[small("one", 600), enough, theirs(512)]);
-    assert!(needed.contains(" Close enough, which may"), "{needed}");
     let pair = message(
         &machine,
         1152,
         &[small("one", 600), small("two", 300), theirs(1024)],
     );
-    assert!(pair.contains(" Close one and two, or expect"), "{pair}");
+    assert!(
+        pair.contains(" Close travel.one and travel.two, or expect"),
+        "{pair}"
+    );
     let hopeless = message(&machine, 1152, &[small("one", 600), theirs(1600)]);
     assert!(
         hopeless.contains(" Closing them would not make room. Expect room in about 30 min"),
@@ -267,8 +242,9 @@ fn a_refusal_only_suggests_closing_vms_that_would_make_room() {
     held.held_until = Some(tokio::time::Instant::now() + CREATE_HOLD);
     let closing = message(&machine, 2304, &[held]);
     assert!(
-        closing
-            .ends_with("Yours: late, closing. Expect room in about 2 min if idle VMs stay idle."),
+        closing.ends_with(
+            "Yours: travel.late, closing. Expect room in about 2 min if idle VMs stay idle."
+        ),
         "{closing}"
     );
 }
@@ -282,18 +258,19 @@ fn a_refusal_suggests_closing_nothing_that_vms_already_closing_make_unneeded() {
     let settled = message(&person, 1152, &[buyer.clone(), scout.clone()]);
     assert!(
         settled.ends_with(
-            "Yours: scout, idle 3 min; buyer, closing. Expect room in about 1 min if idle VMs stay idle."
+            "Yours: travel.scout, idle 3 min; travel.buyer, closing. Expect room in about 1 min if idle VMs stay idle."
         ),
         "{settled}"
     );
     let both = message(&budget(2304, 9), 2304, &[buyer, scout]);
-    assert!(both.contains(" Close scout, or expect"), "{both}");
+    assert!(both.contains(" Close travel.scout, or expect"), "{both}");
 }
 
 #[test]
 fn another_callers_work_changes_the_wait_only_when_the_wait_depends_on_it() {
-    let mut theirs = vm(OTHER, "theirs", 1152, 1200);
-    theirs.unread.insert("job".into());
+    let mut theirs = vm(OTHER, "theirs", 1152, 0);
+    theirs.in_flight = 1;
+    theirs.created -= 6600;
     let vms = [
         theirs,
         vm(SUBJECT_VALUE, "one", 1152, 600),
@@ -390,7 +367,7 @@ async fn a_labelled_pod_this_runner_cannot_adopt_is_closed_at_start_and_counts_u
             json!({"memoryMiB":2304,"memoryInUseMiB":2048,"sessionsInUse":u8::from(owned),"maxSessions":2}),
             "{pointer}"
         );
-        let listed = controller.list(SUBJECT_VALUE);
+        let listed = controller.list(SUBJECT_VALUE).sessions;
         assert_eq!(listed.len(), usize::from(owned), "{pointer}");
         assert!(listed.iter().all(|vm| matches!(
             (vm.state, vm.reason),
@@ -398,15 +375,12 @@ async fn a_labelled_pod_this_runner_cannot_adopt_is_closed_at_start_and_counts_u
         )));
         const NEXT: &str = "system:serviceaccount:next:default";
         assert!(matches!(
-            controller.create(NEXT, create("travel", None)).unwrap(),
-            Created::Refused(_)
+            controller.create(NEXT, VM),
+            Err(proxy::Error::Quota(_))
         ));
         tokio::join!(controller.reap(now()), gone(&mut mock, "GET", POD_PATH));
         assert!(controller.sessions.lock().unwrap().is_empty(), "{pointer}");
-        assert!(matches!(
-            controller.create(NEXT, create("travel", None)).unwrap(),
-            Created::New(..)
-        ));
+        controller.create(NEXT, VM).unwrap();
     }
 }
 
@@ -462,18 +436,13 @@ async fn a_listed_vm_ends_exactly_when_its_entry_says() {
         (1700, 100, 100, EndReason::MaxSeconds),
     ] {
         let (controller, _mock) = setup(vec![]).await;
-        assert!(matches!(
-            controller
-                .create(SUBJECT_VALUE, create("travel", None))
-                .unwrap(),
-            Created::New(..)
-        ));
+        controller.create(SUBJECT_VALUE, VM).unwrap();
         let at = now();
         for vm in controller.sessions.lock().unwrap().values_mut() {
             vm.created = at - age;
             vm.active = at - idle;
         }
-        let listed = &controller.list(SUBJECT_VALUE)[0];
+        let listed = &controller.list(SUBJECT_VALUE).sessions[0];
         let late = listed.age_seconds - age;
         assert!(late < 5);
         assert_eq!(listed.memory, 1152);
@@ -485,14 +454,6 @@ async fn a_listed_vm_ends_exactly_when_its_entry_says() {
         let ended = sessions.values().next().unwrap().retiring.unwrap();
         assert_eq!(ended.label(), reason.label());
     }
-}
-
-#[test]
-fn the_example_profile_keeps_an_unread_command_of_the_longest_deadline() {
-    let config: Config =
-        serde_yaml_ng::from_str(include_str!("../../../examples/vm-runner.yaml")).unwrap();
-    assert_eq!(config.profiles.0[0].1.idle_seconds, 1800);
-    assert!(config.conflicts().is_empty());
 }
 
 #[test]

@@ -413,6 +413,9 @@ pub(crate) struct Jails {
     // Controller-only scheduling setting; do not copy into the strict jail config.
     #[serde(default, skip_serializing)]
     pub cpu_request_milli: Option<NonZeroU32>,
+    // The largest file a copy may carry, in or out. The jail gets it with each copy, not in its config.
+    #[serde(default = "max_file", rename = "maxFileMiB", skip_serializing)]
+    pub max_file_mib: NonZeroU32,
     #[serde(default = "fetch_timeout")]
     pub fetch_timeout_seconds: u64,
     #[serde(default = "thirty_seconds")]
@@ -431,6 +434,9 @@ pub(crate) struct Models {
     /// Written by the controller into each jail's config; ignored in the controller's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+}
+fn max_file() -> NonZeroU32 {
+    const { NonZeroU32::new(64).expect("nonzero default") }
 }
 fn fetch_timeout() -> u64 {
     15 * 60
@@ -474,6 +480,8 @@ pub enum Conflict {
     Duplicate(String),
     #[error("unknown shape in profile: {0}")]
     Shape(String),
+    #[error("a profile's name must not be empty or hold a dot or a slash: {0:?}")]
+    ProfileName(String),
     #[error("empty allow list: {0}")]
     EmptyAllow(String),
     #[error(
@@ -590,6 +598,10 @@ impl Config {
             }
         }
         for (name, profile) in &self.profiles.0 {
+            // It is the first part of a VM's `{profile}.{name}` in a request's path.
+            if name.is_empty() || name.contains(['.', '/']) {
+                errors.push(Conflict::ProfileName(name.clone()));
+            }
             let mut seen = HashSet::new();
             for (key, requirement) in &profile.preconditions.0 {
                 if !seen.insert(key) {

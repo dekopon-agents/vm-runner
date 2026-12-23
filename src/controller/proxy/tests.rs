@@ -16,6 +16,7 @@ pub(super) const SUBJECT: &str = "system:serviceaccount:dekopon:default";
 type Captures = Arc<Mutex<Vec<Value>>>;
 pub(crate) struct Fixture {
     pub(super) controller: Arc<Controller>,
+    kube: Client,
     pub(crate) tasks: tokio::task::JoinSet<()>,
     pub(super) artifact_list: Arc<Mutex<String>>,
     _files: tempfile::TempDir,
@@ -63,6 +64,7 @@ impl Fixture {
         tokio::fs::write(&token_file, &token).await.unwrap();
         let mut config: Config =
             serde_yaml_ng::from_str(include_str!("../../../examples/vm-runner.yaml")).unwrap();
+        config.profiles.0[0].1.idle_seconds = 300;
         config.jails = Some(serde_json::from_value(json!({"namespace":"jails","image":format!("runner@sha256:{}", "a".repeat(64)),"imageCacheHostPath":"/var/cache/images","controllerAudience":"vm-runner-jail","controllerSubject":"system:serviceaccount:runner:controller","tokenFile":token_file})).unwrap());
         if let Some((_, _, auth)) = &jail {
             config.auth = auth.clone();
@@ -155,7 +157,10 @@ impl Fixture {
                             }
                             secret
                         }
-                        "GET" if name == "pods" => json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]}),
+                        "GET" if name == "pods" => {
+                            let items: Vec<_> = cluster.lock().unwrap().values().cloned().collect();
+                            json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":items})
+                        }
                         _ => {
                             if method == "GET" {
                                 let delay = read_delay.load(Ordering::SeqCst);
@@ -311,12 +316,14 @@ impl Fixture {
             }
         });
         }
-        let mut controller = Controller::new(Arc::new(config), Client::new(service, "jails"))
+        let kube = Client::new(service, "jails");
+        let mut controller = Controller::new(Arc::new(config), kube.clone())
             .await
             .unwrap();
         controller.jail_port = port;
         Self {
             controller: Arc::new(controller),
+            kube,
             tasks,
             _files: files,
             captured,
@@ -338,6 +345,13 @@ impl Fixture {
             wait_for_jobs,
             stall_job_body,
         }
+    }
+    async fn restart(&mut self) {
+        let mut restarted = Controller::new(Arc::clone(&self.controller.config), self.kube.clone())
+            .await
+            .unwrap();
+        restarted.jail_port = self.controller.jail_port;
+        self.controller = Arc::new(restarted);
     }
     pub(crate) async fn api_endpoint(
         &self,
@@ -484,6 +498,7 @@ async fn pod_spec_golden_has_0400_credentials_readonly_root_60s_grace_console_li
         assert_eq!(c["securityContext"]["allowPrivilegeEscalation"], false);
         assert_eq!(c["securityContext"]["readOnlyRootFilesystem"], true);
         assert_eq!(pod["spec"]["terminationGracePeriodSeconds"], 60);
+        assert_eq!(pod["spec"]["activeDeadlineSeconds"], 1800);
         for volume in pod["spec"]["volumes"].as_array().unwrap() {
             for kind in ["secret", "projected", "configMap"] {
                 if let Some(source) = volume.get(kind) {

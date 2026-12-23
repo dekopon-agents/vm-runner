@@ -57,7 +57,7 @@ profiles:
     idleSeconds: 60
     maxSeconds: 120
     egress: {{allow: [http://localhost], dns: runner}}
-quotas: {{default: {{maxSessions: 1}}, subjects: {{}}}}
+budget: {{memoryMiB: 1152, perCaller: {{running: 1}}}}
 telemetry:
   otlp: {{protocol: http, endpoint: 'http://{endpoint}/v1/traces'}}
 "#)).unwrap();

@@ -83,7 +83,7 @@ def emit(binary, directory, endpoint, protocol, authorization, upstream):
             "browser": "headless", "idleSeconds": 60, "maxSeconds": 60,
             "egress": {"allow": [f"http://127.0.0.1:{upstream.server_port}"], "allowPrivate": ["127.0.0.0/8"], "dns": "runner"},
         }},
-        "quotas": {"default": {"maxSessions": 1}, "subjects": {}},
+        "budget": {"memoryMiB": 256, "perCaller": {"running": 1}},
         "telemetry": {"otlp": {
             "protocol": protocol, "endpoint": endpoint, "headersFile": str(headers),
         }},

@@ -263,7 +263,7 @@ async fn terminal_pod_while_waiting_for_health_stops_without_exec() {
 }
 
 #[tokio::test]
-async fn terminal_unknown_is_terminal_and_polling_does_not_count_as_activity() {
+async fn a_running_answer_and_a_terminal_one_each_restart_the_idle_clock() {
     let mut f = Fixture::new().await;
     let id = f.session();
     let ExecResponse::Pending(Json(pending)) =
@@ -287,6 +287,15 @@ async fn terminal_unknown_is_terminal_and_polling_does_not_count_as_activity() {
             .unwrap(),
         JobResponse::Ok(Json(JobStatus::Running(_)), _)
     ));
+    let restarted = |f: &Fixture| f.controller.sessions.lock().unwrap()[&id].active >= active + 301;
+    assert!(restarted(&f));
+    f.controller
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .active = active;
     let JobResponse::Ok(Json(JobStatus::Complete(ExecResult::NotExecuted(unknown))), _) = f
         .controller
         .job(SUBJECT, &pending.job_id, None)
@@ -296,6 +305,7 @@ async fn terminal_unknown_is_terminal_and_polling_does_not_count_as_activity() {
         panic!("terminal unknown")
     };
     assert_eq!(unknown.reason, "unknown");
+    assert!(restarted(&f));
     assert!(
         !f.controller
             .jobs
@@ -307,9 +317,10 @@ async fn terminal_unknown_is_terminal_and_polling_does_not_count_as_activity() {
         f.controller.job(SUBJECT, &pending.job_id, None).await,
         Err(Error::NotFound)
     ));
-    assert_eq!(f.controller.sessions.lock().unwrap()[&id].active, active);
     assert_eq!(f.patches.load(Ordering::SeqCst), patches);
     f.controller.reap(now()).await;
+    assert!(!f.controller.sessions.lock().unwrap()[&id].is_retiring());
+    f.controller.reap(now() + 301).await;
     assert!(f.controller.sessions.lock().unwrap()[&id].is_retiring());
     f.tasks.shutdown().await;
 }

@@ -162,6 +162,8 @@ fn idle_and_max_below_sixty_are_reported_with_other_conflicts() {
         (60, 60, false),
         (0, 0, true),
         (60, 59, true),
+        (60, 2_147_483_647, false),
+        (60, 2_147_483_648, true),
     ] {
         let mut config: Config =
             serde_yaml_ng::from_str(include_str!("../../examples/vm-runner.yaml")).unwrap();

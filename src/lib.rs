@@ -15,7 +15,7 @@ pub mod telemetry;
 mod tls;
 pub(crate) const ROLLUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 use auth::{Authenticator, Reason};
-use config::{Config, Quota};
+use config::Config;
 use opentelemetry::{propagation::TextMapPropagator, trace::TraceContextExt};
 use poem::{Endpoint, EndpointExt, IntoResponse, Request};
 use poem_openapi::{
@@ -30,7 +30,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 #[derive(Object)]
 struct Identity {
     subject: String,
-    quota: Quota,
+    budget: controller::budget::BudgetUse,
 }
 #[derive(Object, serde::Serialize)]
 pub(crate) struct Refusal {
@@ -161,15 +161,11 @@ impl Api {
     ) -> Whoami {
         match state.authenticate(request).await {
             Ok(subject) => {
-                let quota = state
-                    .config
-                    .quotas
-                    .subjects
-                    .0
-                    .iter()
-                    .find(|(s, _)| s == &subject)
-                    .map_or(state.config.quotas.default, |(_, q)| *q);
-                Whoami::Ok(Json(Identity { subject, quota }))
+                let budget = state.controller.as_ref().map_or_else(
+                    || controller::budget::BudgetUse::none(&state.config.budget),
+                    |controller| controller.budget_use(&subject),
+                );
+                Whoami::Ok(Json(Identity { subject, budget }))
             }
             Err(refusal) => Whoami::Unauthorized(Json(refusal)),
         }

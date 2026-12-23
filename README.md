@@ -12,7 +12,7 @@ cargo run --locked --bin vm-runnerd -- serve --config examples/vm-runner.yaml
 
 Before serving, configure the issuer URL, optional CA/token files and exact service-account
 subjects in the example config. `/healthz` is public; `/v1/whoami` requires a bearer JWT and
-returns its subject and session quota. Optional `telemetry.otlp` selects `grpc` or `http`
+returns its subject and the [budget](#budget) in use. Optional `telemetry.otlp` selects `grpc` or `http`
 with an endpoint and optional `caBundleFile` and `headersFile` (`key: value` per line).
 For `protocol: http`, the endpoint must end in `/v1/traces`.
 Without telemetry configuration, tracing goes only to stdout JSON logs.
@@ -51,22 +51,38 @@ its session registry from pod labels and annotations in `jails.namespace`.
 create/delete there only to the controller service account (apart from trusted cluster
 administrators). Rebuild checks the subject annotation against its SHA-256 subject-hash
 label (first 16 hex characters), the subject allowlist, configured profile and jail image.
-Inconsistent or foreign pods are ignored; duplicate subject/name pods keep the oldest
-`creationTimestamp`, and the rest are deleted.
+Duplicate subject/name pods keep the oldest `creationTimestamp`, and the rest are deleted. Any other
+pod with the `vm-runner/session` label that fails a check, such as one an earlier version left, is
+closed at start and counts against the budget until it is gone; its `vm_runner.session.ended` log
+says which check failed. A pod without that label is left alone. Pods are listed once, at start. One
+that lands later, from a create the previous runner sent just before it stopped, is not counted. It
+cannot boot without its config Secret, which nobody made, and Kubernetes ends it at its deadline.
+Stop the old runner before starting the new one (`strategy: Recreate`): neither counts the VMs the
+other starts, and a new one with another jail image closes the old one's.
 Authenticated `POST /v1/sessions {"profile":"travel","name":"default"}` reserves a lazy
 session (201), or returns the same subject/name session (200); both name its `sessionId` in an
 `x-dekopon-vm-session` response header too. Names are lowercase
 alphanumeric with internal/trailing hyphens, at most 63 characters; omitted names are
 `default`. Changing the profile for an existing name returns `409 session_profile_conflict`.
-Admission applies the authenticated subject's `maxSessions` quota. Every ten seconds the
+A new session must fit the [budget](#budget). Every ten seconds the
 reaper deletes pods and reservations exceeding the profile's idle or maximum lifetime.
-Both lifetimes must be at least 60 seconds. Terminating pods still consume quota until
+Both lifetimes must be at least 60 seconds, and at most the 2147483647 that Kubernetes allows a pod.
+Idle time counts from the last request for that session:
+a command sent or answered, a job read or cancelled, create-or-get, or an artifact listed or
+fetched. A session with an `exec` request still open is not idle. A job that nobody reads does not
+keep its session, so keep `idleSeconds` above the 1200 s a command may run: at less, a session can
+end while its command still runs. After a restart, job IDs are forgotten, and idle time counts from
+the last command sent or artifact asked for, the times written to the pod. Each pod also carries
+`activeDeadlineSeconds`, the profile's `maxSeconds`, so Kubernetes ends it if no runner does. An
+adopted pod keeps the deadline it was created with if that is the shorter.
+Terminating pods still count against the budget until
 Kubernetes confirms they are gone, but never satisfy create-or-get. Kubernetes cleanup
 errors are logged and retried without blocking API admission; connect/read timeouts are
 5/15 seconds.
 `GET /v1/sessions` lists the authenticated subject's reservations as
-`{sessionId, name, profile, state}`, with a `reason` for a `down` session.
-A quota refusal includes `sessionsInUse` and `maxSessions`.
+`{sessionId, name, profile, state, memoryMiB, ageSeconds, idleSeconds, endsInSeconds}`, with a
+`reason` for a `down` session. `endsInSeconds` is when the session ends if nobody uses it again; the
+reaper acts on it within ten seconds. For a `down` session it is 0, or what is left of the 90-second hold described below.
 `DELETE /v1/sessions/{id}` closes an owned session with a one-second pod grace
 period and returns 204 once Kubernetes confirms the pod is gone. A reserved
 session without a pod closes immediately. Missing or foreign IDs return 404
@@ -77,6 +93,40 @@ commands: it ends the running one and those in line, which answer 404, and a sta
 answers `not_executed` with reason `boot_failure`. The close waits for a command in one case only: a
 pod create still in flight, so that the pod it makes is deleted too. Without `jails`, session requests
 return 503.
+
+### Budget
+
+```yaml
+budget:
+  memoryMiB: 2304 # all VMs on this machine
+  perCaller: { running: 2 }
+```
+
+`memoryMiB` bounds every VM together, whoever started it. Each takes its shape's `memoryMiB` plus
+128, so 2304 holds two of 1024 or three of 512. `perCaller.running` bounds one subject's sessions.
+Reservations, starting VMs and closing ones all count; a pod found at start counts by its own memory
+limit, or as the whole machine if it has none. A profile that could never fit is a configuration
+conflict. `budget` replaces `quotas`, and a file that still has `quotas` is refused at start.
+
+A session that does not fit is refused at once, never queued: 400 with `outcome: not_executed`,
+`reason: quota` and a `message`. `sessionsInUse` and `maxSessions` come with it when the caller's own
+limit is reached. The message gives the limit and its use, the caller's own VMs with their idle times,
+which of them to close if that would make room, and when room is expected otherwise. A VM with an
+`exec` request open is "running a command". One with a job not yet read to its end "may be running a
+command", even if a cancel said it had finished: its result goes with the VM. Either is suggested for
+closing only when the caller's idle VMs would not make room, and the message then says that closing
+may end a running command. Nothing is suggested when VMs already closing will make room. Room that
+waits for a VM with a command is given as "at the earliest". Other callers appear only in totals.
+
+```json
+{"outcome":"not_executed","reason":"quota","message":"This machine's VMs may use 2304 MiB and 2304 are in use; this one needs 1152. Yours: buyer, idle 12 min. Close buyer, or expect room in about 18 min if idle VMs stay idle."}
+```
+
+`GET /v1/whoami` returns
+`{"subject":"…","budget":{"memoryMiB":2304,"memoryInUseMiB":1152,"sessionsInUse":1,"maxSessions":2}}`:
+the machine's memory and the caller's own sessions.
+
+### Jails
 
 Configure `jails` for both controller and jail roles; `controllerSubject` is required and
 names the controller's service account, not a C4 caller from `auth.subjects`:
@@ -128,7 +178,7 @@ image with this route; otherwise the cancel is a 502 and the command runs on.
 A caller that disconnects or half-closes before `exec` answers also ends its command, or keeps it
 from being dispatched after a start, which itself goes on. Disconnecting from a job read cancels nothing. If the connection
 breaks while the 202 is on its way or later, the job can run to its deadline or the session's end.
-Retirement drops all jobs for the session. Polling never refreshes session activity. Terminal boot failure retires
+Retirement drops all jobs for the session. Terminal boot failure retires
 the reservation and returns 200 `not_executed` with reason `boot_failure`; a failed pod,
 owner reference or config Secret create after the pod name is recorded, and a recorded pod
 Kubernetes reports not found, are boot failures. Other transport, health and Kubernetes errors
@@ -136,15 +186,15 @@ return 502 `not_executed` without destroying it.
 The pod create is sent once, without the Kubernetes client's automatic retry, so its status is
 that one attempt's answer. A pod create that fails with anything but a 400, 401, 403, 404 or
 422 (a timeout, a 5xx, a 429 or a 409) may still commit, so the session's registry entry, with
-its pod name and one quota slot, stays held for 90 s whatever the immediate cleanup sees. The API server cancels a create
+its pod name and its share of the budget, stays held for 90 s whatever the immediate cleanup sees. The API server cancels a create
 after at most 34 s, but etcd can still apply it after that. The reaper deletes a pod that lands
-late and frees the entry only after the hold. The session name is not held: a subject with spare
-quota can start a same-name session at once, and with `maxSessions: 1` it cannot start any during
-the hold. `DELETE /v1/sessions/{id}` during the hold returns 204 but releases no quota, and the
+late and frees the entry only after the hold. The session name is not held: a subject with room in the
+budget can start a same-name session at once, and with `running: 1` it cannot start any during
+the hold. `DELETE /v1/sessions/{id}` during the hold returns 204 but frees no budget, and the
 session stays `down` with reason `boot_failure` until the reaper frees it. The hold lives in
-controller memory: a restart during it lets rebuild adopt a late pod in place of a live
-same-name session.
-Terminating pods retain quota until confirmed gone. Jail and profile images require SHA-256 pins.
+controller memory. After a restart, a pod already there is adopted or closed, and one that lands
+later is not counted and ends at its deadline, as described above.
+Terminating pods count against the budget until confirmed gone. Jail and profile images require SHA-256 pins.
 
 ### Boot preconditions
 

@@ -19,6 +19,8 @@ struct Jail {
     ran: Mutex<Vec<String>>,
     // The first request for each of these paths waits for the read gate; later ones answer at once.
     hold_first: Mutex<HashSet<&'static str>>,
+    // Once set, a job answers its result, and a cancel says it had finished.
+    job_done: std::sync::atomic::AtomicBool,
 }
 struct Stack {
     f: Fixture,
@@ -48,7 +50,9 @@ impl Stack {
                     return "ok".into_response();
                 }
                 if request.method() == poem::http::Method::DELETE {
-                    return poem::web::Json(json!({"state":"cancelled"})).into_response();
+                    let done = jail.job_done.load(Ordering::SeqCst);
+                    let state = if done { "finished" } else { "cancelled" };
+                    return poem::web::Json(json!({"state":state})).into_response();
                 }
                 let held = jail.hold_first.lock().unwrap().take(path.as_str());
                 if held.is_some() {
@@ -75,6 +79,10 @@ impl Stack {
                         .header("sha256", "a".repeat(64))
                         .header("Content-Length", 6)
                         .body("abcdef"),
+                    _ if jail.job_done.load(Ordering::SeqCst) => poem::web::Json(
+                        json!({"outcome":"executed","exitCode":0,"stdout":JOB,"stderr":"","truncated":false}),
+                    )
+                    .into_response(),
                     _ => poem::web::Json(json!({"state":"running"})).into_response(),
                 }
             }
@@ -533,5 +541,227 @@ async fn a_full_read_line_refuses_with_a_way_on_and_a_hung_up_reader_gives_up_it
     for read in waiting {
         answer(read).await.assert_status_is_ok();
     }
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_vm_is_never_idle_while_a_command_runs_and_its_idle_time_counts_from_the_answer() {
+    let s = Stack::new().await;
+    let id = s.f.session();
+    let age = |seconds: u64| {
+        let mut sessions = s.f.controller.sessions.lock().unwrap();
+        sessions.get_mut(&id).unwrap().active = now() - seconds;
+    };
+    let idle = || s.f.controller.list(SUBJECT)[0].idle_seconds;
+    let running = s.command(&id, HELD);
+    until(|| s.ran() == [HELD]).await;
+    age(301);
+    s.f.controller.reap(now()).await;
+    assert_eq!(idle(), 0);
+    s.gate.add_permits(1);
+    executed(running, HELD).await;
+    assert!(idle() < 5);
+
+    s.f.controller.reap(now() + 301).await;
+    assert!(s.f.controller.session(SUBJECT, &id).is_err());
+    s.stop().await;
+}
+
+fn listed(s: &Stack, name: &str) -> (u64, u64) {
+    let listed = s.f.controller.list(SUBJECT);
+    let vm = listed.iter().find(|vm| vm.name == name).unwrap();
+    (vm.idle_seconds, vm.ends_in_seconds)
+}
+fn age(s: &Stack, id: &str, seconds: u64) {
+    let mut sessions = s.f.controller.sessions.lock().unwrap();
+    sessions.get_mut(id).unwrap().active = now() - seconds;
+}
+fn third_refused(s: &Stack) -> String {
+    let created = s.f.controller.create(
+        SUBJECT,
+        Create {
+            profile: "travel".into(),
+            name: Some("third".into()),
+        },
+    );
+    let Created::Refused(Json(refused)) = created.unwrap() else {
+        panic!("a third VM must be refused")
+    };
+    refused.message.unwrap()
+}
+fn is_live(s: &Stack, id: &str) -> bool {
+    s.f.controller.session(SUBJECT, id).is_ok()
+}
+
+#[tokio::test]
+async fn an_unread_job_does_not_keep_its_vm_and_its_vm_is_suggested_for_closing_last() {
+    let s = Stack::new().await;
+    let (scout, buyer) = (
+        s.f.named_session(Some("scout")),
+        s.f.named_session(Some("buyer")),
+    );
+    executed(s.command(&scout, "quick"), "quick").await;
+    let job = s.job(&buyer).await;
+    let refused = || third_refused(&s);
+    age(&s, &scout, 125);
+    age(&s, &buyer, 185);
+    let (idle, ends) = listed(&s, "buyer");
+    assert!((185..190).contains(&idle));
+    assert_eq!(idle + ends, 300);
+    let message = refused();
+    assert!(
+        message.contains(
+            "Yours: scout, idle 2 min; buyer, idle 3 min, may be running a command. Close scout, or"
+        ),
+        "{message}"
+    );
+
+    s.jail.job_done.store(true, Ordering::SeqCst);
+    answer(s.get(format!("/v1/jobs/{job}"), ""))
+        .await
+        .assert_status_is_ok();
+    age(&s, &buyer, 185);
+    let message = refused();
+    assert!(
+        message.contains("Yours: buyer, idle 3 min; scout, idle 2 min. Close buyer, or"),
+        "{message}"
+    );
+
+    s.jail.job_done.store(false, Ordering::SeqCst);
+    s.job(&buyer).await;
+    age(&s, &buyer, 301);
+    s.f.controller.reap(now()).await;
+    assert!(!is_live(&s, &buyer));
+    assert!(is_live(&s, &scout));
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancel_that_comes_after_the_command_ended_leaves_its_vm_suggested_last_until_the_read() {
+    let s = Stack::new().await;
+    let (scout, buyer) = (
+        s.f.named_session(Some("scout")),
+        s.f.named_session(Some("buyer")),
+    );
+    executed(s.command(&scout, "quick"), "quick").await;
+    let job = format!("/v1/jobs/{}", s.job(&buyer).await);
+    s.jail.job_done.store(true, Ordering::SeqCst);
+    age(&s, &buyer, 200);
+    let cancel = answer(s.delete(job.clone())).await;
+    cancel.assert_status_is_ok();
+    cancel.assert_json(json!({"state":"finished"})).await;
+    assert!(listed(&s, "buyer").0 < 5);
+
+    age(&s, &scout, 125);
+    age(&s, &buyer, 185);
+    let unread = third_refused(&s);
+    assert!(
+        unread.contains("buyer, idle 3 min, may be running a command. Close scout, or"),
+        "{unread}"
+    );
+    answer(s.get(job, "")).await.assert_status_is_ok();
+    age(&s, &buyer, 185);
+    let read = third_refused(&s);
+    assert!(
+        read.contains("Yours: buyer, idle 3 min; scout, idle 2 min. Close buyer, or"),
+        "{read}"
+    );
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_vm_whose_caller_hung_up_during_its_start_is_idle_from_the_hang_up() {
+    let s = Stack::new().await;
+    let id = s.f.session();
+    let line = s.line(&id);
+    s.f.unplaced
+        .lock()
+        .unwrap()
+        .insert(format!("vm-runner-{id}"));
+    let gone = s.command(&id, "gone");
+    until(|| s.f.captured.lock().unwrap().len() == 2).await;
+    age(&s, &id, 200);
+    let open = listed(&s, "default").0;
+    gone.abort();
+    until(|| line.is_free()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let hung_up = listed(&s, "default").0;
+    age(&s, &id, 200);
+    let (later, starting) = (listed(&s, "default").0, line.is_starting());
+    s.f.unplaced.lock().unwrap().clear();
+    until(|| !line.is_starting()).await;
+    assert!(starting && open == 0 && hung_up < 5);
+    assert!((200..205).contains(&later), "{later}");
+    assert!((200..210).contains(&listed(&s, "default").0));
+    assert!(s.ran().is_empty());
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn every_request_for_a_vm_restarts_its_idle_time_even_one_that_fails() {
+    let s = Stack::new().await;
+    let id = s.f.session();
+    let (first, second) = (s.job(&id).await, s.job(&id).await);
+    let job = format!("/v1/jobs/{first}");
+    let artifacts = format!("/v1/sessions/{id}/artifacts");
+    let idle = || listed(&s, "default").0;
+
+    s.f.kube_status.store(503, Ordering::SeqCst);
+    age(&s, &id, 200);
+    answer(s.get(job.clone(), ""))
+        .await
+        .assert_status(StatusCode::BAD_GATEWAY);
+    assert!(idle() < 5);
+    s.f.kube_status.store(200, Ordering::SeqCst);
+    for path in [job, artifacts.clone(), format!("{artifacts}/file")] {
+        age(&s, &id, 200);
+        answer(s.get(path.clone(), "")).await.assert_status_is_ok();
+        assert!(idle() < 5, "{path}");
+    }
+    for job in [first, second] {
+        age(&s, &id, 200);
+        answer(s.delete(format!("/v1/jobs/{job}")))
+            .await
+            .assert_status_is_ok();
+        assert!(idle() < 5);
+    }
+    assert!(
+        s.f.controller.sessions.lock().unwrap()[&id]
+            .unread
+            .is_empty()
+    );
+    age(&s, &id, 200);
+    let again = Create {
+        profile: "travel".into(),
+        name: None,
+    };
+    assert!(matches!(
+        s.f.controller.create(SUBJECT, again).unwrap(),
+        Created::Existing(..)
+    ));
+    assert!(idle() < 5);
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn after_a_restart_job_ids_are_forgotten_and_idle_time_counts_from_the_last_command_sent() {
+    let mut s = Stack::new().await;
+    let id = s.f.session();
+    let job = s.job(&id).await;
+    for pod in s.f.pods.lock().unwrap().values_mut() {
+        let sent = &mut pod["metadata"]["annotations"][ACTIVE];
+        assert!(now() - sent.as_str().unwrap().parse::<u64>().unwrap() < 5);
+        *sent = json!((now() - 200).to_string());
+    }
+    s.f.restart().await;
+    assert!(matches!(
+        s.f.controller.job(SUBJECT, &job, None).await,
+        Err(Error::NotFound)
+    ));
+    let (idle, ends) = listed(&s, "default");
+    assert!((200..205).contains(&idle));
+    assert_eq!(idle + ends, 300);
+    s.f.controller.reap(now() + 101).await;
+    assert!(!is_live(&s, &id));
     s.stop().await;
 }

@@ -1,5 +1,6 @@
-use crate::config::Config;
+use crate::config::{Config, Profile};
 use k8s_openapi::api::core::v1::{Pod, Secret};
+pub(crate) mod budget;
 pub(crate) mod line;
 mod pods;
 pub(crate) mod proxy;
@@ -67,6 +68,11 @@ pub(crate) struct ListedSession {
     state: ListedState,
     #[oai(skip_serializing_if_is_none)]
     reason: Option<EndReason>,
+    #[oai(rename = "memoryMiB")]
+    memory: u64,
+    age_seconds: u64,
+    idle_seconds: u64,
+    ends_in_seconds: u64,
 }
 #[derive(Object)]
 #[oai(rename_all = "camelCase")]
@@ -77,6 +83,8 @@ pub(crate) struct NotExecuted {
     sessions_in_use: Option<u64>,
     #[oai(skip_serializing_if_is_none)]
     max_sessions: Option<u32>,
+    #[oai(skip_serializing_if_is_none)]
+    message: Option<String>,
 }
 #[derive(poem_openapi::Enum)]
 #[oai(rename_all = "snake_case")]
@@ -135,30 +143,49 @@ impl Created {
             reason,
             sessions_in_use: None,
             max_sessions: None,
-        }))
-    }
-    fn quota(sessions_in_use: usize, max_sessions: u32) -> Self {
-        Self::Refused(Json(NotExecuted {
-            outcome: NotExecutedOutcome::NotExecuted,
-            reason: Failure::Quota,
-            sessions_in_use: Some(sessions_in_use as u64),
-            max_sessions: Some(max_sessions),
+            message: None,
         }))
     }
 }
 #[derive(Clone)]
 struct Session {
     body: SessionBody,
-    subject: String,
+    // None when a pod left by another runner does not say whose it was.
+    subject: Option<String>,
+    memory: u64,
     created: u64,
     active: u64,
+    in_flight: usize,
+    // Controller job IDs whose end no caller has read.
+    unread: HashSet<String>,
+    lifetime: Lifetime,
     pod: Option<String>,
     retiring: Option<EndReason>,
-    boot_cause: Option<&'static str>,
+    cause: Option<&'static str>,
     pod_end: PodEnd,
     pod_read: bool,
     line: Arc<line::Line>,
     held_until: Option<tokio::time::Instant>,
+}
+// Ordered by what closing the VM would lose.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Work {
+    None,
+    Unread,
+    Running,
+}
+#[derive(Clone, Copy, Default)]
+struct Lifetime {
+    idle: u64,
+    max: u64,
+}
+impl From<&Profile> for Lifetime {
+    fn from(profile: &Profile) -> Self {
+        Self {
+            idle: profile.idle_seconds,
+            max: profile.max_seconds,
+        }
+    }
 }
 pub(crate) enum CloseError {
     Unknown,
@@ -267,7 +294,7 @@ impl EndRecord {
         tracing::info!(name: "vm_runner.session.ended", target: crate::config::Category::VmLifecycle.target(), {
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
             vm_runner.session_id = %session.body.session_id,
-            vm_runner.subject = %session.subject,
+            vm_runner.subject = session.subject.as_deref(),
             vm_runner.profile = %session.body.profile,
             vm_runner.shape = %session.body.shape,
             vm_runner.session.end_reason = self.reason.label(),
@@ -277,11 +304,83 @@ impl EndRecord {
             k8s.pod.phase = session.pod_end.phase.as_deref(),
             vm_runner.jail.terminated_reason = session.pod_end.terminated_reason.as_deref(),
             vm_runner.jail.exit_code = session.pod_end.exit_code.map(i64::from),
-            error = session.boot_cause,
+            error = session.cause,
         }, "session ended");
     }
 }
 impl Session {
+    fn reserved(
+        body: SessionBody,
+        subject: Option<String>,
+        memory: u64,
+        lifetime: Lifetime,
+    ) -> Self {
+        let now = now();
+        Self {
+            body,
+            subject,
+            memory,
+            created: now,
+            active: now,
+            in_flight: 0,
+            unread: HashSet::new(),
+            lifetime,
+            pod: None,
+            retiring: None,
+            cause: None,
+            pod_end: PodEnd::default(),
+            pod_read: false,
+            line: line::Line::new(),
+            held_until: None,
+        }
+    }
+    fn is_owned_by(&self, subject: &str) -> bool {
+        self.subject.as_deref() == Some(subject)
+    }
+    fn work(&self) -> Work {
+        if self.in_flight > 0 {
+            Work::Running
+        } else if self.unread.is_empty() {
+            Work::None
+        } else {
+            Work::Unread
+        }
+    }
+    fn last_used(&self, now: u64) -> u64 {
+        if self.in_flight > 0 {
+            now
+        } else {
+            self.active.min(now)
+        }
+    }
+    fn idle(&self, now: u64) -> u64 {
+        now.saturating_sub(self.last_used(now))
+    }
+    fn idles_out_at(&self, now: u64) -> u64 {
+        self.last_used(now).saturating_add(self.lifetime.idle)
+    }
+    fn times_out_at(&self) -> u64 {
+        self.created.saturating_add(self.lifetime.max)
+    }
+    fn due(&self, now: u64) -> Option<EndReason> {
+        if now >= self.times_out_at() {
+            Some(EndReason::MaxSeconds)
+        } else if now >= self.idles_out_at(now) {
+            Some(EndReason::Idle)
+        } else {
+            None
+        }
+    }
+    fn ends_at(&self, now: u64) -> u64 {
+        if self.is_retiring() {
+            let held = self.held_until.map_or(Duration::ZERO, |until| {
+                until.saturating_duration_since(tokio::time::Instant::now())
+            });
+            now.saturating_add(held.as_secs())
+        } else {
+            self.idles_out_at(now).min(self.times_out_at())
+        }
+    }
     fn is_retiring(&self) -> bool {
         self.retiring.is_some()
     }
@@ -294,7 +393,7 @@ pub(crate) struct Controller {
     config: Arc<Config>,
     pods: Api<Pod>,
     creates: Api<Pod>,
-    // Rebuilt entries use pod names as keys, so even duplicate session IDs count toward quota.
+    // Rebuilt entries use pod names as keys, so even duplicate session IDs count toward the budget.
     sessions: Mutex<HashMap<String, Session>>,
     secrets: Api<Secret>,
     jail_port: u16,
@@ -369,61 +468,16 @@ impl Controller {
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
         for pod in listed {
-            let labels = pod.metadata.labels.as_ref();
-            let annotations = pod.metadata.annotations.as_ref();
-            let fields = labels.zip(annotations).and_then(|(l, a)| {
-                Some((
-                    l.get(SESSION)?,
-                    l.get(PROFILE)?,
-                    a.get(SUBJECT)?,
-                    a.get(NAME)?,
-                    a.get(CREATED)?.parse::<u64>().ok()?,
-                    a.get(ACTIVE)?.parse::<u64>().ok()?,
-                ))
-            });
-            let recovered = fields.and_then(|(id, profile, subject, name, created, active)| {
-                let (_, selected) = config.profiles.0.iter().find(|(n, _)| n == profile)?;
-                if !valid_name(name)
-                    || !config.auth.subjects.contains(subject)
-                    || labels?.get(SUBJECT_HASH)? != &subject_hash(subject)
-                    || !matches!(pod.spec.as_ref()?.containers.as_slice(), [container]
-                        if container.image.as_deref() == config.jails.as_ref().map(|j| j.image.as_str()))
-                    || pod.metadata.creation_timestamp.is_none()
-                    || !uuid::Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 7)
-                {
-                    return None;
-                }
-                Some(Session {
-                    body: SessionBody {
-                        session_id: id.clone(),
-                        name: name.clone(),
-                        profile: profile.clone(),
-                        shape: selected.shape.clone(),
-                        state: SessionState::Pending,
-                    },
-                    subject: subject.clone(),
-                    created: created.min(now()),
-                    active: active.min(now()),
-                    pod: Some(pod.metadata.name.clone()?),
-                    line: line::Line::new(),
-                    held_until: None,
-                    boot_cause: None,
-                    pod_end: PodEnd::default(),
-                    pod_read: false,
-                    retiring: terminal_pod(&pod).then_some(EndReason::Terminal),
-                })
-            });
-            // Foreign/inconsistent pods are not ours to adopt or delete.
-            let Some(mut session) = recovered else {
+            let Some(name) = pod.metadata.name.clone() else {
                 continue;
             };
+            let mut session = pods::recover(&config, &pod, &name);
             if !session.is_retiring()
                 && (!ids.insert(session.body.session_id.clone())
                     || !names.insert((session.subject.clone(), session.body.name.clone())))
             {
                 session.retire(EndReason::Duplicate);
             }
-            let name = session.pod.as_ref().expect("recovered pod has a name");
             // The list is the pre-cleanup observation even for pods already deleting.
             if session.is_retiring() {
                 session.pod_end = PodEnd::from_pod(&pod);
@@ -434,7 +488,7 @@ impl Controller {
                 .filter(|_| pod.metadata.deletion_timestamp.is_none())
             {
                 // The listed pod is already a read of its status; no extra GET is needed.
-                match delete_pod(&pods, name, None).await {
+                match delete_pod(&pods, &name, reason.grace()).await {
                     Ok(true) => {
                         EndRecord {
                             session,
@@ -455,7 +509,7 @@ impl Controller {
                     }
                 }
             }
-            sessions.insert(name.clone(), session);
+            sessions.insert(name, session);
         }
         Ok(Self {
             config,
@@ -476,7 +530,7 @@ impl Controller {
         let mut sessions = self.sessions.lock().expect("session registry poisoned");
         if let Some(existing) = sessions
             .values_mut()
-            .find(|s| !s.is_retiring() && s.subject == subject && s.body.name == name)
+            .find(|s| !s.is_retiring() && s.is_owned_by(subject) && s.body.name == name)
         {
             return Ok(if existing.body.profile == request.profile {
                 existing.active = now();
@@ -496,18 +550,6 @@ impl Controller {
         else {
             return Ok(Created::refused(Failure::BadProfile));
         };
-        let quota = self
-            .config
-            .quotas
-            .subjects
-            .0
-            .iter()
-            .find(|(s, _)| s == subject)
-            .map_or(self.config.quotas.default, |(_, q)| *q);
-        let sessions_in_use = sessions.values().filter(|s| s.subject == subject).count();
-        if sessions_in_use >= quota.max_sessions as usize {
-            return Ok(Created::quota(sessions_in_use, quota.max_sessions));
-        }
         let body = SessionBody {
             session_id: uuid::Uuid::now_v7().to_string(),
             name: name.into(),
@@ -524,21 +566,22 @@ impl Controller {
         else {
             return Ok(Created::refused(Failure::BadProfile));
         };
+        let claim = budget::Claim {
+            budget: &self.config.budget,
+            subject,
+            memory: shape.pod_memory(),
+        };
+        if let Some(refusal) = claim.refusal(sessions.values()) {
+            return Ok(Created::Refused(Json(refusal)));
+        }
         sessions.insert(
             body.session_id.clone(),
-            Session {
-                body: body.clone(),
-                subject: subject.into(),
-                created: now(),
-                active: now(),
-                pod: None,
-                retiring: None,
-                boot_cause: None,
-                pod_end: PodEnd::default(),
-                pod_read: false,
-                line: line::Line::new(),
-                held_until: None,
-            },
+            Session::reserved(
+                body.clone(),
+                Some(subject.into()),
+                claim.memory,
+                profile.into(),
+            ),
         );
         tracing::info!(name: "vm_runner.session.started", target: crate::config::Category::VmLifecycle.target(), {
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
@@ -552,12 +595,13 @@ impl Controller {
         Ok(Created::new(body))
     }
     pub(crate) fn list(&self, subject: &str) -> Vec<ListedSession> {
+        let now = now();
         let mut listed: Vec<_> = self
             .sessions
             .lock()
             .expect("session registry poisoned")
             .values()
-            .filter(|s| s.subject == subject)
+            .filter(|s| s.is_owned_by(subject))
             .map(|s| ListedSession {
                 session_id: s.body.session_id.clone(),
                 name: s.body.name.clone(),
@@ -568,6 +612,10 @@ impl Controller {
                     (None, SessionState::Ready) => ListedState::Ready,
                 },
                 reason: s.retiring,
+                memory: s.memory,
+                age_seconds: now.saturating_sub(s.created),
+                idle_seconds: s.idle(now),
+                ends_in_seconds: s.ends_at(now).saturating_sub(now),
             })
             .collect();
         listed.sort_by(|a, b| {
@@ -583,7 +631,7 @@ impl Controller {
             let mut sessions = self.sessions.lock().expect("session registry poisoned");
             let matched: Vec<_> = sessions
                 .iter_mut()
-                .filter(|(_, s)| s.subject == subject && s.body.session_id == id)
+                .filter(|(_, s)| s.is_owned_by(subject) && s.body.session_id == id)
                 .map(|(key, s)| {
                     s.retire(EndReason::Closed);
                     (key.clone(), Arc::clone(&s.line))
@@ -687,29 +735,13 @@ impl Controller {
     }
     fn retiring_sessions(&self, now: u64) -> Vec<Expired> {
         // Mark under the same mutex used by create. Network I/O never owns admission
-        // or the registry lock; retiring entries reserve quota, but cannot be returned.
+        // or the registry lock; retiring entries hold their budget, but cannot be returned.
         let mut sessions = self.sessions.lock().expect("session registry poisoned");
         let expired = sessions
             .iter_mut()
             .filter_map(|(key, s)| {
                 let was_retiring = s.is_retiring();
-                if !was_retiring
-                    && let Some(reason) = self
-                        .config
-                        .profiles
-                        .0
-                        .iter()
-                        .find(|(n, _)| n == &s.body.profile)
-                        .and_then(|(_, p)| {
-                            if now.saturating_sub(s.created) >= p.max_seconds {
-                                Some(EndReason::MaxSeconds)
-                            } else if now.saturating_sub(s.active) >= p.idle_seconds {
-                                Some(EndReason::Idle)
-                            } else {
-                                None
-                            }
-                        })
-                {
+                if !was_retiring && let Some(reason) = s.due(now) {
                     s.retire(reason);
                 }
                 let reason = s.retiring?;
@@ -786,7 +818,7 @@ async fn delete_pod(pods: &Api<Pod>, name: &str, grace: Option<u32>) -> Result<b
         ..DeleteParams::default()
     };
     match pods.delete(name, &params).await {
-        // A successful DELETE only starts termination; quota is held until GET returns 404.
+        // A successful DELETE only starts termination; the budget is held until GET returns 404.
         Ok(_) => Ok(false),
         Err(kube::Error::Api(error)) if error.code == 404 => Ok(true),
         Err(error) => Err(error),

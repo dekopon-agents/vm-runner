@@ -268,8 +268,10 @@ async fn session_route_authenticates_and_names_the_session_in_a_header_only_on_c
         config,
         controller: Some(Arc::new(controller.unwrap())),
     };
-    let execution = Arc::clone(&state.controller.as_ref().unwrap().execution);
-    let busy = execution.acquire().await.unwrap();
+    let flights = &state.controller.as_ref().unwrap().flights;
+    let work = flights.admission(&poem::http::Method::POST);
+    let every = u32::try_from(work.available_permits()).unwrap();
+    let busy = work.acquire_many(every).await.unwrap();
     let client = TestClient::new(endpoint(
         Arc::new(state),
         Arc::new(tokio::sync::Semaphore::new(1)),

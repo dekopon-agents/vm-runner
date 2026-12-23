@@ -72,7 +72,10 @@ period and returns 204 once Kubernetes confirms the pod is gone. A reserved
 session without a pod closes immediately. Missing or foreign IDs return 404
 `unknown_session`. Kubernetes request failures return 502 `session_delete_failed`.
 If cleanup exceeds 20 seconds, the API returns 504 `session_delete_timeout`.
-The reaper retries cleanup after either error. Without `jails`, session requests
+The reaper retries cleanup after either error. A close does not queue behind the session's
+commands: it ends the running one and those in line, which answer 404, and a start, whose command
+answers `not_executed` with reason `boot_failure`. If that start's pod create is still in flight,
+the close waits for it, so the pod it makes is deleted too. Without `jails`, session requests
 return 503.
 
 Configure `jails` for both controller and jail roles; `controllerSubject` is required and
@@ -99,7 +102,18 @@ each configured profile shape's `vcpus * 1000`. Memory request and limit remain
 reserved pod on first use, then proxies C7. It returns a terminal result (200), or an opaque
 controller job ID (202) for `GET /v1/jobs/{jobId}`. Sessions and jobs are subject-scoped;
 stdout/stderr are capped at 64 KiB each. The job map is capped at 64 per session and 1024
-globally; a full map refuses exec before dispatch. `deadlineMs` must be 1000–25000.
+globally; a full map refuses exec before dispatch. Commands dispatched at the same moment on
+different sessions can pass the 1024 by one each. `deadlineMs` must be 1000–25000.
+
+Each session has its own line for commands, so one that is starting or busy delays no other. A
+command waits for the one ahead of it in the same session. Eight can wait; the next is refused at
+once with 200 `not_executed` and reason `lane_full`: send it again when an earlier one has
+answered. A caller that disconnects gives up its place, during a start too. The start goes on, and
+the session's next command waits for it instead of beginning another. The `vm_runner.exec` span
+carries the wait as `vm_runner.exec.lane_wait_ms`, 0 when there was none: time to be admitted, time
+in line, and time spent on a start that an earlier caller left. It does not count a command that
+waits in the guest behind a job still running after its 202.
+
 `GET /v1/jobs/{jobId}` accepts `Prefer: wait=N` for 1–25 integer seconds and reports honoured waits with `Preference-Applied: wait=N`; omit the wait preference for an immediate read.
 A jail's terminal unknown job returns 200 `not_executed` with reason `unknown`. Every
 terminal job read, executed, `not_executed` or `unknown`, removes the controller handle, and a
@@ -112,7 +126,7 @@ its result, which may be `unknown`, for `GET`. Ending a running
 command needs `guest-v0.10.0` or later, whose agent has the 1,200-second exec deadline, and a jail
 image with this route; otherwise the cancel is a 502 and the command runs on.
 A caller that disconnects or half-closes before `exec` answers also ends its command, or keeps it
-from being dispatched after a boot. Disconnecting from a job read cancels nothing. If the connection
+from being dispatched after a start, which itself goes on. Disconnecting from a job read cancels nothing. If the connection
 breaks while the 202 is on its way or later, the job can run to its deadline or the session's end.
 Retirement drops all jobs for the session. Polling never refreshes session activity. Terminal boot failure retires
 the reservation and returns 200 `not_executed` with reason `boot_failure`; a failed pod,
@@ -219,8 +233,8 @@ owned session. `GET /v1/sessions/{id}/artifacts/{path}` streams a file with `sha
 `Content-Length` and `Accept-Ranges: bytes` headers. Encode the entire relative path as
 one URL segment (`nested/file.txt` → `nested%2Ffile.txt`). Range is forwarded unchanged;
 C7 supplies 200/206 or 416 with `Content-Range`. Traversal is refused. Listings are capped
-at 1 MiB; one active download per controller holds its lease until body completion/drop,
-returning 503 at capacity without blocking listings or general API admission. Downloads
+at 1 MiB; one active download per session holds its lease until body completion/drop,
+returning 503 at capacity without blocking listings, other sessions or general API admission. Downloads
 reuse the 30-second C7 HTTP deadline, stream without collecting the file, and refresh
 in-memory activity as chunks pass. Artifact requests do not boot unstarted sessions.
 
@@ -233,8 +247,12 @@ fsGroup 1000. An owned Secret contains selected profile/shape/telemetry configur
 the controller token itself is never copied into the pod. Project `jails.tokenFile` with
 `controllerAudience`; it is reread on every C7 request. Jail readiness uses TCP plus an
 authenticated health check. The 60-second boot window starts at successful init completion,
-not pod creation. GETs and job cancels use a separate worker from exec/boot, leaving them and
-health/whoami/session admission responsive. Credential volumes declare mode 0400.
+not pod creation. Each session also has a line for listings, job reads and downloads up to their
+headers, separate from its commands and with the same eight places, and room for one `Prefer: wait`
+read. A read past either answers 503 and says to send it again. Job cancels and closes join no line.
+The controller holds at most 256 commands and reads and 128 cancels and closes in flight; more wait
+to be admitted, except `Prefer: wait` reads, which answer 503. Health, whoami and session create and
+list are admitted apart from all of these. Credential volumes declare mode 0400.
 The jail root filesystem is read-only; runtime files use emptyDir, with a separate 16 MiB
 console volume. Pods have a 60-second termination grace period and request
 `smarter-devices/kvm` and `smarter-devices/net_tun`.

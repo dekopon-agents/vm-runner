@@ -82,6 +82,8 @@ enum DeleteSession {
 struct Api;
 #[derive(Clone)]
 struct Subject(String);
+#[derive(Clone, Copy)]
+pub(crate) struct AdmissionWait(pub(crate) std::time::Duration);
 struct State {
     auth: Authenticator,
     config: std::sync::Arc<Config>,
@@ -331,9 +333,7 @@ impl Requests {
     pub async fn drain(self) -> Result<(), tokio::sync::AcquireError> {
         let _idle = self.admission.acquire().await?;
         if let Some(controller) = &self.controller {
-            let _executed = controller.execution.acquire().await?;
-            let _read = controller.reads.acquire().await?;
-            let _waited = controller.waits.acquire().await?;
+            controller.flights.drain().await?;
         }
         let _reaped = self.reaper_drain.acquire().await?;
         if let Ok(mut rollups) = self.rollups.lock() {
@@ -402,30 +402,23 @@ fn endpoint(
             let admission = std::sync::Arc::clone(&admission);
             async move {
                 let wait = job_wait::JobWait::prepare(&mut req, Origin::Controller)?;
-                // Slow C4 operations never own API admission. GETs have their own worker
-                // so a cold boot or long exec cannot block job/artifact reads.
+                // Slow C4 operations never own API admission. This bounds them all together; each
+                // VM's own line, joined once the caller is verified, orders them.
                 // Poem matches literal path segments before percent-decoding captured parameters.
                 let admission = match &state.controller {
-                    Some(controller) if wait.is_some() => std::sync::Arc::clone(&controller.waits),
                     Some(controller)
                         if req.uri().path().starts_with("/v1/sessions/")
                             || req.uri().path().starts_with("/v1/jobs/") =>
                     {
-                        // A job cancel must not queue behind another exec or a cold boot.
-                        std::sync::Arc::clone(
-                            if req.method() == poem::http::Method::GET
-                                || req.uri().path().starts_with("/v1/jobs/")
-                            {
-                                &controller.reads
-                            } else {
-                                &controller.execution
-                            },
-                        )
+                        controller.flights.admission(req.method())
                     }
                     _ => admission,
                 };
                 // Admit before creating the span so cancellation cannot queue an unbounded export.
+                let arrived = std::time::Instant::now();
                 let permit = job_wait::JobWait::admit(wait, admission).await?;
+                req.extensions_mut()
+                    .insert(AdmissionWait(arrived.elapsed()));
                 let (_connected, caller) = caller::Caller::connect();
                 req.extensions_mut().insert(caller);
                 let runtime = tokio::runtime::Handle::current();

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 use super::*;
 mod cancel;
+mod line;
 mod preconditions;
 mod resilience;
 mod wait;
@@ -19,6 +20,8 @@ pub(crate) struct Fixture {
     pub(super) artifact_list: Arc<Mutex<String>>,
     _files: tempfile::TempDir,
     captured: Captures,
+    pods: Arc<Mutex<HashMap<String, Value>>>,
+    unplaced: Arc<Mutex<HashSet<String>>>,
     calls: Arc<AtomicUsize>,
     create_pause: Arc<tokio::sync::Semaphore>,
     create_started: Arc<tokio::sync::Notify>,
@@ -83,64 +86,99 @@ impl Fixture {
         let read_delay = Arc::clone(&pod_read_delay);
         let pod_read_started = Arc::new(tokio::sync::Notify::new());
         let read_started = Arc::clone(&pod_read_started);
+        let pods = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+        let cluster = Arc::clone(&pods);
+        let unplaced = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let waiting_for_a_node = Arc::clone(&unplaced);
         tasks.spawn(async move {
-            let mut pod = Value::Null;
-            let mut deleted = false;
+            let mut exchanges = tokio::task::JoinSet::new();
             while let Some((request, send)) = mock.next_request().await {
-                let method = request.method().clone();
-                let uri = request.uri().clone();
-                let body = request.into_body().collect().await.unwrap().to_bytes();
-                let mut status = 200;
-                if method == "GET" && kube_code.load(Ordering::SeqCst) == 0 {
-                    send.send_error(std::io::Error::from(std::io::ErrorKind::TimedOut));
-                    continue;
-                }
-                let response = match method.as_str() {
-                    "GET" if kube_code.load(Ordering::SeqCst) != 200 => {
-                        status = u16::try_from(kube_code.load(Ordering::SeqCst)).unwrap();
+                let captures = Arc::clone(&captures);
+                let pause = Arc::clone(&pause);
+                let started = Arc::clone(&started);
+                let kube_code = Arc::clone(&kube_code);
+                let patch_count = Arc::clone(&patch_count);
+                let current_status = Arc::clone(&current_status);
+                let read_delay = Arc::clone(&read_delay);
+                let read_started = Arc::clone(&read_started);
+                let cluster = Arc::clone(&cluster);
+                let waiting_for_a_node = Arc::clone(&waiting_for_a_node);
+                exchanges.spawn(async move {
+                    let method = request.method().clone();
+                    let uri = request.uri().clone();
+                    let name = uri.path().rsplit('/').next().unwrap().to_owned();
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let mut status = 200;
+                    let code = kube_code.load(Ordering::SeqCst);
+                    if method == "GET" && code == 0 {
+                        send.send_error(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                        return;
+                    }
+                    let failed = |status: u16| {
                         let reason = if status == 404 { "NotFound" } else { "ServiceUnavailable" };
                         json!({"kind":"Status","apiVersion":"v1","code":status,"status":"Failure","reason":reason,"message":reason})
-                    }
-                    "POST" if uri.path().ends_with("/pods") => {
-                        started.notify_one();
-                        let _permit = pause.acquire().await.unwrap();
-                        pod = serde_json::from_slice(&body).unwrap();
-                        captures.lock().unwrap().push(pod.clone());
-                        pod["metadata"]["uid"] = json!("pod-uid");
-                        pod["metadata"]["resourceVersion"] = json!("10");
-                        pod["metadata"]["creationTimestamp"] = serde_json::to_value(k8s_openapi::jiff::Timestamp::now()).unwrap();
-                        pod.clone()
-                    }
-                    "POST" if uri.path().ends_with("/secrets") => {
-                        let secret: Value = serde_json::from_slice(&body).unwrap();
-                        assert_eq!(secret["metadata"]["ownerReferences"][0]["uid"], "pod-uid");
-                        captures.lock().unwrap().push(secret.clone());
-                        pod["status"] = json!({"podIP":"127.0.0.1","phase":"Running","conditions":[{"type":"Ready","status":"True"}]});
-                        secret
-                    }
-                    "GET" if uri.path().ends_with("/pods") => json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]}),
-                    "PATCH" => {
-                        patch_count.fetch_add(1, Ordering::SeqCst);
-                        let patch: Value = serde_json::from_slice(&body).unwrap();
-                        pod["metadata"]["annotations"][super::super::ACTIVE] = patch["metadata"]["annotations"][super::super::ACTIVE].clone();
-                        pod.clone()
-                    }
-                    "GET" if deleted => { status = 404; json!({"kind":"Status","apiVersion":"v1","code":404,"status":"Failure","reason":"NotFound","message":"gone"}) }
-                    "GET" => {
-                        let delay = read_delay.load(Ordering::SeqCst);
-                        if delay > 0 {
-                            read_started.notify_one();
-                            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                    };
+                    let response = match method.as_str() {
+                        "GET" if code != 200 => {
+                            status = u16::try_from(code).unwrap();
+                            failed(status)
                         }
-                        if let Some(status) = &*current_status.lock().unwrap() {
-                            pod["status"] = status.clone();
+                        "POST" if name == "pods" => {
+                            started.notify_one();
+                            let _permit = pause.acquire().await.unwrap();
+                            let mut pod: Value = serde_json::from_slice(&body).unwrap();
+                            captures.lock().unwrap().push(pod.clone());
+                            pod["metadata"]["uid"] = json!("pod-uid");
+                            pod["metadata"]["resourceVersion"] = json!("10");
+                            pod["metadata"]["creationTimestamp"] = serde_json::to_value(k8s_openapi::jiff::Timestamp::now()).unwrap();
+                            let name = pod["metadata"]["name"].as_str().unwrap().to_owned();
+                            cluster.lock().unwrap().insert(name, pod.clone());
+                            pod
                         }
-                        pod.clone()
-                    },
-                    "DELETE" => { deleted = true; pod.clone() },
-                    _ => panic!("unexpected Kubernetes method"),
-                };
-                send.send_response(hyper::Response::builder().status(status).body(kube::client::Body::from(response.to_string().into_bytes())).unwrap());
+                        "POST" if name == "secrets" => {
+                            let secret: Value = serde_json::from_slice(&body).unwrap();
+                            assert_eq!(secret["metadata"]["ownerReferences"][0]["uid"], "pod-uid");
+                            captures.lock().unwrap().push(secret.clone());
+                            if let Some(pod) = cluster.lock().unwrap().get_mut(secret["metadata"]["name"].as_str().unwrap()) {
+                                pod["status"] = json!({"podIP":"127.0.0.1","phase":"Running","conditions":[{"type":"Ready","status":"True"}]});
+                            }
+                            secret
+                        }
+                        "GET" if name == "pods" => json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]}),
+                        _ => {
+                            if method == "GET" {
+                                let delay = read_delay.load(Ordering::SeqCst);
+                                if delay > 0 {
+                                    read_started.notify_one();
+                                    tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                                }
+                            }
+                            let mut cluster = cluster.lock().unwrap();
+                            match (method.as_str(), cluster.get_mut(&name)) {
+                                (_, None) => { status = 404; failed(404) }
+                                ("GET", Some(pod)) => {
+                                    if let Some(status) = &*current_status.lock().unwrap() {
+                                        pod["status"] = status.clone();
+                                    }
+                                    let mut pod = pod.clone();
+                                    if waiting_for_a_node.lock().unwrap().contains(&name) {
+                                        pod["status"] = json!({"phase":"Pending"});
+                                    }
+                                    pod
+                                }
+                                ("PATCH", Some(pod)) => {
+                                    patch_count.fetch_add(1, Ordering::SeqCst);
+                                    let patch: Value = serde_json::from_slice(&body).unwrap();
+                                    pod["metadata"]["annotations"][super::super::ACTIVE] = patch["metadata"]["annotations"][super::super::ACTIVE].clone();
+                                    pod.clone()
+                                }
+                                ("DELETE", Some(_)) => cluster.remove(&name).unwrap(),
+                                _ => panic!("unexpected Kubernetes method"),
+                            }
+                        }
+                    };
+                    send.send_response(hyper::Response::builder().status(status).body(kube::client::Body::from(response.to_string().into_bytes())).unwrap());
+                });
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -271,6 +309,8 @@ impl Fixture {
             tasks,
             _files: files,
             captured,
+            pods,
+            unplaced,
             calls,
             create_pause,
             create_started,
@@ -309,13 +349,16 @@ impl Fixture {
         .boxed()
     }
     pub(crate) fn session(&self) -> String {
+        self.named_session(None)
+    }
+    fn named_session(&self, name: Option<&str>) -> String {
         let Created::New(Json(session), _) = self
             .controller
             .create(
                 SUBJECT,
                 Create {
                     profile: "travel".into(),
-                    name: None,
+                    name: name.map(str::to_owned),
                 },
             )
             .unwrap()
@@ -328,8 +371,15 @@ impl Fixture {
 impl Controller {
     async fn exec(&self, subject: &str, id: &str, exec: &Exec) -> Result<ExecResponse, Error> {
         let (_connected, caller) = Caller::connect();
-        self.submit(subject, id, exec, &hyper::HeaderMap::new(), &caller)
-            .await
+        self.submit(
+            subject,
+            id,
+            exec,
+            &hyper::HeaderMap::new(),
+            &caller,
+            Duration::ZERO,
+        )
+        .await
     }
 }
 fn exec() -> Exec {
@@ -655,7 +705,7 @@ async fn reap_cannot_free_quota_or_orphan_a_pod_while_create_is_in_flight() {
         assert!(f.controller.reap(u64::MAX).now_or_never().is_some());
         let sessions = f.controller.sessions.lock().unwrap();
         assert_eq!(sessions.len(), 1);
-        assert!(sessions[&id].starting && sessions[&id].is_retiring());
+        assert!(sessions[&id].line.is_starting() && sessions[&id].is_retiring());
         drop(hold);
     });
     assert!(matches!(
@@ -663,7 +713,11 @@ async fn reap_cannot_free_quota_or_orphan_a_pod_while_create_is_in_flight() {
         ExecResponse::Complete(Json(ExecResult::NotExecuted(_)))
     ));
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
-    assert!(!f.controller.sessions.lock().unwrap()[&id].starting);
+    assert!(
+        !f.controller.sessions.lock().unwrap()[&id]
+            .line
+            .is_starting()
+    );
     f.controller.reap(u64::MAX).await;
     assert!(f.controller.sessions.lock().unwrap().is_empty());
     f.tasks.shutdown().await;

@@ -1,5 +1,6 @@
 use crate::config::Config;
 use k8s_openapi::api::core::v1::{Pod, Secret};
+pub(crate) mod line;
 mod pods;
 pub(crate) mod proxy;
 use kube::{
@@ -156,7 +157,7 @@ struct Session {
     boot_cause: Option<&'static str>,
     pod_end: PodEnd,
     pod_read: bool,
-    starting: bool,
+    line: Arc<line::Line>,
     held_until: Option<tokio::time::Instant>,
 }
 pub(crate) enum CloseError {
@@ -249,6 +250,9 @@ impl EndReason {
             Self::Closed => "closed",
         }
     }
+    fn grace(self) -> Option<u32> {
+        matches!(self, Self::Closed).then_some(CLOSE_GRACE_SECONDS)
+    }
 }
 struct EndRecord {
     session: Session,
@@ -281,6 +285,10 @@ impl Session {
     fn is_retiring(&self) -> bool {
         self.retiring.is_some()
     }
+    fn retire(&mut self, reason: EndReason) {
+        self.retiring.get_or_insert(reason);
+        self.line.retire();
+    }
 }
 pub(crate) struct Controller {
     config: Arc<Config>,
@@ -291,10 +299,7 @@ pub(crate) struct Controller {
     secrets: Api<Secret>,
     jail_port: u16,
     jobs: Mutex<HashMap<String, proxy::Job>>,
-    pub(super) execution: Arc<tokio::sync::Semaphore>,
-    pub(super) reads: Arc<tokio::sync::Semaphore>,
-    pub(super) waits: Arc<tokio::sync::Semaphore>,
-    downloads: Arc<tokio::sync::Semaphore>,
+    pub(super) flights: line::Flights,
 }
 pub(super) fn now() -> u64 {
     SystemTime::now()
@@ -400,7 +405,7 @@ impl Controller {
                     created: created.min(now()),
                     active: active.min(now()),
                     pod: Some(pod.metadata.name.clone()?),
-                    starting: false,
+                    line: line::Line::new(),
                     held_until: None,
                     boot_cause: None,
                     pod_end: PodEnd::default(),
@@ -416,7 +421,7 @@ impl Controller {
                 && (!ids.insert(session.body.session_id.clone())
                     || !names.insert((session.subject.clone(), session.body.name.clone())))
             {
-                session.retiring = Some(EndReason::Duplicate);
+                session.retire(EndReason::Duplicate);
             }
             let name = session.pod.as_ref().expect("recovered pod has a name");
             // The list is the pre-cleanup observation even for pods already deleting.
@@ -460,10 +465,7 @@ impl Controller {
             secrets,
             jail_port: 8080,
             jobs: Mutex::new(HashMap::new()),
-            execution: Arc::new(tokio::sync::Semaphore::new(1)),
-            reads: Arc::new(tokio::sync::Semaphore::new(1)),
-            waits: Arc::new(tokio::sync::Semaphore::new(1)),
-            downloads: Arc::new(tokio::sync::Semaphore::new(1)),
+            flights: line::Flights::new(),
         })
     }
     pub(crate) fn create(&self, subject: &str, request: Create) -> poem::Result<Created> {
@@ -534,7 +536,7 @@ impl Controller {
                 boot_cause: None,
                 pod_end: PodEnd::default(),
                 pod_read: false,
-                starting: false,
+                line: line::Line::new(),
                 held_until: None,
             },
         );
@@ -583,8 +585,8 @@ impl Controller {
                 .iter_mut()
                 .filter(|(_, s)| s.subject == subject && s.body.session_id == id)
                 .map(|(key, s)| {
-                    s.retiring.get_or_insert(EndReason::Closed);
-                    (key.clone(), s.pod.clone())
+                    s.retire(EndReason::Closed);
+                    (key.clone(), Arc::clone(&s.line))
                 })
                 .collect();
             if matched.is_empty() {
@@ -595,7 +597,16 @@ impl Controller {
         };
 
         let cleanup = async {
-            for (key, pod) in matched {
+            for (key, line) in matched {
+                // A start can still have its pod create in flight, and freeing the entry before
+                // that settles would leave the pod with no owner.
+                line.start_settled().await;
+                let pod = self
+                    .sessions
+                    .lock()
+                    .expect("session registry poisoned")
+                    .get(&key)
+                    .and_then(|s| s.pod.clone());
                 let observed = tokio::time::Instant::now();
                 if let Some(pod) = pod
                     && let Some(current) = self.pods.get_opt(&pod).await?
@@ -682,8 +693,8 @@ impl Controller {
             .iter_mut()
             .filter_map(|(key, s)| {
                 let was_retiring = s.is_retiring();
-                if !was_retiring {
-                    s.retiring = self
+                if !was_retiring
+                    && let Some(reason) = self
                         .config
                         .profiles
                         .0
@@ -697,10 +708,12 @@ impl Controller {
                             } else {
                                 None
                             }
-                        });
+                        })
+                {
+                    s.retire(reason);
                 }
-                s.retiring?;
-                if s.starting {
+                let reason = s.retiring?;
+                if s.line.is_starting() {
                     return None;
                 }
                 Some(Expired {
@@ -712,8 +725,7 @@ impl Controller {
                     } else {
                         ReapAttempt::First
                     },
-                    grace: matches!(s.retiring, Some(EndReason::Closed))
-                        .then_some(CLOSE_GRACE_SECONDS),
+                    grace: reason.grace(),
                 })
             })
             .collect();

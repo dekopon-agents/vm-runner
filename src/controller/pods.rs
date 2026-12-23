@@ -1,5 +1,5 @@
-use super::proxy::Error;
 use super::*;
+use super::{line::Starting, proxy::Error};
 use crate::{
     config::Requirements,
     preconditions::{self, Stage},
@@ -144,20 +144,6 @@ enum Health {
     Awaiting,
 }
 
-struct Starting<'a>(&'a Controller, &'a str);
-impl Drop for Starting<'_> {
-    fn drop(&mut self) {
-        if let Some(session) = self
-            .0
-            .sessions
-            .lock()
-            .expect("session registry poisoned")
-            .get_mut(self.1)
-        {
-            session.starting = false;
-        }
-    }
-}
 impl Controller {
     pub(super) fn session(&self, subject: &str, id: &str) -> Result<(String, Session), Error> {
         self.sessions
@@ -219,7 +205,10 @@ impl Controller {
     }
     #[cfg(test)]
     pub(super) async fn boot(&self, key: &str, session: &Session) -> Result<url::Url, Error> {
-        self.boot_with(key, session, &hyper::HeaderMap::new()).await
+        let (_connected, caller) = crate::caller::Caller::connect();
+        let (_turn, starting) = session.line.command(&caller).await?;
+        self.boot_with(key, session, &hyper::HeaderMap::new(), starting)
+            .await
     }
 
     async fn deliver(
@@ -266,16 +255,9 @@ impl Controller {
         key: &str,
         session: &Session,
         headers: &hyper::HeaderMap,
+        // A reap or close may retire this entry, but cannot free it until this start has settled.
+        _starting: Starting,
     ) -> Result<url::Url, Error> {
-        self.sessions
-            .lock()
-            .expect("session registry poisoned")
-            .get_mut(key)
-            .filter(|s| !s.is_retiring())
-            .ok_or(Error::NotFound)?
-            .starting = true;
-        // A reap may retire this entry, but cannot free it while pod creation is in flight.
-        let _starting = Starting(self, key);
         let name = session
             .pod
             .clone()
@@ -348,16 +330,7 @@ impl Controller {
                 pod
             };
             let mut tick = tokio::time::interval(Duration::from_secs(1));
-            let address = loop {
-                if self
-                    .sessions
-                    .lock()
-                    .expect("session registry poisoned")
-                    .get(key)
-                    .is_none_or(|s| s.is_retiring())
-                {
-                    return Err(Error::Boot("session retiring"));
-                }
+            let healthy = async { loop {
                 let fetch_seconds = self
                     .config
                     .jails
@@ -389,7 +362,7 @@ impl Controller {
                                     if matches!(delivery, Delivery::Recovered) {
                                         preconditions::unused(headers);
                                     }
-                                    break address;
+                                    return Ok(address);
                                 }
                                 Health::Starting => {}
                                 Health::Awaiting => {
@@ -424,6 +397,11 @@ impl Controller {
                     .get_opt(&name)
                     .await?
                     .ok_or(Error::Boot("pod missing"))?;
+            } };
+            let address = tokio::select! {
+                biased;
+                () = session.line.retired() => return Err(Error::Boot("session retiring")),
+                address = healthy => address?,
             };
             if let Some(stored) = self
                 .sessions
@@ -464,14 +442,15 @@ impl Controller {
         };
         let at = now();
         let observed = tokio::time::Instant::now();
-        let registered = {
+        let (registered, grace) = {
             let mut sessions = self.sessions.lock().expect("session registry poisoned");
             let stored = sessions.get_mut(key).ok_or(Error::NotFound)?;
-            stored.retiring.get_or_insert(EndReason::BootFailure);
+            stored.retire(EndReason::BootFailure);
             stored.boot_cause = Some(cause);
             let registered = stored.pod.is_some();
+            let grace = stored.retiring.and_then(EndReason::grace);
             self.drop_retired_jobs(&sessions);
-            registered
+            (registered, grace)
         };
         if registered
             && let Ok(Some(pod)) = self.pods.get_opt(&name).await
@@ -485,7 +464,7 @@ impl Controller {
             stored.pod_read = true;
         }
         let gone = !registered
-            || match delete_pod(&self.pods, &name, None).await {
+            || match delete_pod(&self.pods, &name, grace).await {
                 Ok(gone) => gone,
                 Err(error) => {
                     tracing::warn!(name: "vm_runner.boot.cleanup_failed", target: crate::config::Category::VmLifecycle.target(), {

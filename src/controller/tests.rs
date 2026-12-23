@@ -453,7 +453,7 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
             let sessions = controller.sessions.lock().unwrap();
             let held = &sessions[&key];
             assert!(matches!(held.retiring, Some(EndReason::BootFailure)));
-            assert!(!held.starting);
+            assert!(!held.line.is_starting());
             held.held_until.unwrap()
         };
         assert!(

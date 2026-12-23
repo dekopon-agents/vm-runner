@@ -43,12 +43,14 @@ async fn empty_argv_is_400_oversize_is_413_and_deadlines_require_1000ms() {
 }
 
 #[tokio::test]
-async fn job_read_and_cancel_admission_remains_available_during_exec_boot() {
+async fn a_job_cancel_and_a_close_are_admitted_while_commands_and_reads_fill_their_bound() {
     let mut f = Fixture::new().await;
     let token = f.token(&f.claims(), "ec");
     let (controller, _mock) = controller::tests::setup(vec![]).await;
     let controller = Arc::new(controller);
-    let busy = controller.execution.acquire().await.unwrap();
+    let work = controller.flights.admission(&poem::http::Method::POST);
+    let every = u32::try_from(work.available_permits()).unwrap();
+    let busy = work.acquire_many(every).await.unwrap();
     let state = State {
         auth: Authenticator::new(f.config.auth.clone()).await.unwrap(),
         config: Arc::new(f.config),
@@ -63,8 +65,8 @@ async fn job_read_and_cancel_admission_remains_available_during_exec_boot() {
     ));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         for request in [
-            client.get("/v1/jobs/absent"),
             client.delete("/v1/jobs/absent"),
+            client.delete("/v1/sessions/absent"),
         ] {
             request
                 .header("Authorization", format!("Bearer {token}"))
@@ -74,7 +76,7 @@ async fn job_read_and_cancel_admission_remains_available_during_exec_boot() {
         }
     })
     .await
-    .expect("a job read or cancel must not wait for exec admission");
+    .expect("a cancel or close must not wait for a command or a read");
     drop(busy);
     f.tasks.shutdown().await;
 }
@@ -113,21 +115,27 @@ fn non_digest_images_are_config_conflicts_together_with_other_errors() {
 }
 
 #[tokio::test]
-async fn shutdown_waits_for_the_dedicated_job_wait_lane_to_drain() {
-    let (controller, _mock) = controller::tests::setup(vec![]).await;
-    let controller = Arc::new(controller);
-    let busy = Arc::clone(&controller.waits).acquire_owned().await.unwrap();
-    let requests = Requests {
-        admission: Arc::new(tokio::sync::Semaphore::new(1)),
-        reaper_drain: Arc::new(tokio::sync::Semaphore::new(1)),
-        controller: Some(controller),
-        rollups: Arc::new(std::sync::Mutex::new(RequestRollups::new(
-            Origin::Controller,
-        ))),
-    };
-    let drain = requests.drain();
-    tokio::pin!(drain);
-    assert!(futures_util::poll!(drain.as_mut()).is_pending());
-    drop(busy);
-    drain.await.unwrap();
+async fn shutdown_waits_for_every_session_and_job_request_in_flight() {
+    for method in [poem::http::Method::GET, poem::http::Method::DELETE] {
+        let (controller, _mock) = controller::tests::setup(vec![]).await;
+        let busy = controller
+            .flights
+            .admission(&method)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let requests = Requests {
+            admission: Arc::new(tokio::sync::Semaphore::new(1)),
+            reaper_drain: Arc::new(tokio::sync::Semaphore::new(1)),
+            controller: Some(Arc::new(controller)),
+            rollups: Arc::new(std::sync::Mutex::new(RequestRollups::new(
+                Origin::Controller,
+            ))),
+        };
+        let drain = requests.drain();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(drain.as_mut()).is_pending(), "{method}");
+        drop(busy);
+        drain.await.unwrap();
+    }
 }

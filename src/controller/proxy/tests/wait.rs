@@ -43,7 +43,9 @@ async fn an_invalid_wait_preference_is_refused_without_waiting() {
     let token = auth.token(&auth.claims(), "ec");
     let client = TestClient::new(f.api_endpoint(&auth).await)
         .default_header("Authorization", format!("Bearer {token}"));
-    let busy = f.controller.waits.acquire().await.unwrap();
+    let work = f.controller.flights.admission(&poem::http::Method::GET);
+    let every = u32::try_from(work.available_permits()).unwrap();
+    let busy = work.acquire_many(every).await.unwrap();
     for value in [
         "wait=26",
         "wait=0",
@@ -70,21 +72,38 @@ async fn an_invalid_wait_preference_is_refused_without_waiting() {
 }
 
 #[tokio::test]
-async fn wait_preferences_are_refused_when_wait_admission_is_full() {
+async fn a_second_wait_on_one_vm_is_refused_at_once_with_a_way_on() {
     let mut f = Fixture::new().await;
+    let id = f.session();
+    let ExecResponse::Pending(Json(pending)) =
+        f.controller.exec(SUBJECT, &id, &exec()).await.unwrap()
+    else {
+        panic!("pending")
+    };
     let mut auth = crate::tests::Fixture::new().await;
-    let client = TestClient::new(f.api_endpoint(&auth).await);
-    let busy = f.controller.waits.acquire().await.unwrap();
-    tokio::time::timeout(
+    let client = TestClient::new(f.api_endpoint(&auth).await).default_header(
+        "Authorization",
+        format!("Bearer {}", auth.token(&auth.claims(), "ec")),
+    );
+    let (_connected, caller) = Caller::connect();
+    let (_, session) = f.controller.session(SUBJECT, &id).unwrap();
+    let busy = session.line.wait(&caller).await.unwrap();
+    let refused = tokio::time::timeout(
         Duration::from_secs(1),
         client
-            .get("/v1/jobs/absent")
+            .get(format!("/v1/jobs/{}", pending.job_id))
             .header("Prefer", "wait=25")
             .send(),
     )
     .await
-    .unwrap()
-    .assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    .unwrap();
+    refused.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    refused
+        .assert_text(
+            "this session's line is full; send the request again when an earlier one has answered",
+        )
+        .await;
+    assert!(f.job_waits.lock().unwrap().is_empty());
     drop(busy);
     f.tasks.shutdown().await;
     auth.tasks.shutdown().await;
@@ -219,7 +238,9 @@ async fn a_header_wait_deadline_also_bounds_response_consumption() {
         StatusCode::REQUEST_TIMEOUT | StatusCode::BAD_GATEWAY
     ));
     assert!(started.elapsed() < Duration::from_secs(30));
-    assert!(f.controller.waits.try_acquire().is_ok());
+    let (_connected, caller) = Caller::connect();
+    let (_, session) = f.controller.session(SUBJECT, &id).unwrap();
+    assert!(session.line.wait(&caller).await.is_ok());
     f.tasks.shutdown().await;
     auth.tasks.shutdown().await;
 }

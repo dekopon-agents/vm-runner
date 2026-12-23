@@ -83,7 +83,7 @@ impl Controller {
             return Err(Error::Forbidden);
         }
         // HTTP admission ends at headers; the body owns this separate transfer bound until drop.
-        let permit = Arc::clone(&self.downloads)
+        let permit = Arc::clone(&session.line.downloads)
             .try_acquire_owned()
             .map_err(|_full| Error::Unavailable)?;
         let mut url = self.target(&key, &session).await?;
@@ -160,8 +160,11 @@ impl Api {
             Ok(s) => s,
             Err(r) => return Ok(ListResponse::Unauthorized(Json(r))),
         };
+        let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
+        let controller = controller(&state)?;
+        let _turn = controller.read_turn(&subject, &id, caller).await?;
         Ok(ListResponse::Files(Json(
-            controller(&state)?.artifacts(&subject, &id).await?,
+            controller.artifacts(&subject, &id).await?,
         )))
     }
     #[oai(path = "/v1/sessions/:id/artifacts/:path", method = "get")]
@@ -177,14 +180,20 @@ impl Api {
             Ok(s) => s,
             Err(r) => return Ok(Download::Unauthorized(Json(r))),
         };
-        Ok(controller(&state)?
-            .artifact(&subject, &id, &path, range.0.as_deref())
-            .instrument(tracing::info_span!(
-                target: crate::config::Category::VmExec.target(), "vm_runner.artifact.read",
-                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
-                vm_runner.session_id = crate::egress::cut(&id.0)
-            ))
-            .await?)
+        let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
+        let controller = controller(&state)?;
+        Ok(async {
+            let _turn = controller.read_turn(&subject, &id, caller).await?;
+            controller
+                .artifact(&subject, &id, &path, range.0.as_deref())
+                .await
+        }
+        .instrument(tracing::info_span!(
+            target: crate::config::Category::VmExec.target(), "vm_runner.artifact.read",
+            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
+            vm_runner.session_id = crate::egress::cut(&id.0)
+        ))
+        .await?)
     }
 }
 #[cfg(test)]

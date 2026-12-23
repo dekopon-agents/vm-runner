@@ -10,6 +10,10 @@ async fn ready(f: &Fixture) -> String {
     f.controller.boot(&key, &session).await.unwrap();
     id
 }
+fn free_downloads(f: &Fixture, id: &str) -> usize {
+    let (_, session) = f.controller.session(SUBJECT, id).unwrap();
+    session.line.downloads.available_permits()
+}
 #[tokio::test]
 async fn artifacts_require_auth_and_ownership_and_proxy_encoded_paths_ranges_and_hashes() {
     let mut f = Fixture::new().await;
@@ -124,7 +128,7 @@ async fn transfer_slot_lasts_until_body_completion_or_drop_and_rejects_excess() 
     ));
     assert_eq!(f.controller.artifacts(SUBJECT, &id).await.unwrap().len(), 1);
     drop(download);
-    assert_eq!(f.controller.downloads.available_permits(), 1);
+    assert_eq!(free_downloads(&f, &id), 1);
     let download = f
         .controller
         .artifact(SUBJECT, &id, "nested/a file%.bin", None)
@@ -157,7 +161,7 @@ async fn transfer_slot_lasts_until_body_completion_or_drop_and_rejects_excess() 
             .active,
         0
     );
-    assert_eq!(f.controller.downloads.available_permits(), 1);
+    assert_eq!(free_downloads(&f, &id), 1);
     f.tasks.shutdown().await;
 }
 #[tokio::test]
@@ -189,7 +193,7 @@ async fn metadata_bounds_and_upstream_refusals_fail_closed_without_holding_trans
             ResponseError::from(error).into_response().status().as_u16(),
             expected
         );
-        assert_eq!(f.controller.downloads.available_permits(), 1);
+        assert_eq!(free_downloads(&f, &id), 1);
     }
     *f.artifact_list.lock().unwrap() =
         json!([{"path":"../secret","bytes":0,"sha256":"a".repeat(64)}]).to_string();
@@ -232,6 +236,6 @@ async fn stalled_transfer_times_out_and_releases_its_slot() {
             .and_then(|e| e.downcast_ref::<Error>()),
         Some(Error::Http { timeout: true, .. })
     ));
-    assert_eq!(f.controller.downloads.available_permits(), 1);
+    assert_eq!(free_downloads(&f, &id), 1);
     f.tasks.shutdown().await;
 }

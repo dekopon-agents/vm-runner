@@ -1,4 +1,4 @@
-use super::*;
+use super::{line::Turn, *};
 use crate::{caller::Caller, egress::push, job_wait::JobWait};
 use poem::http::HeaderValue;
 use poem_openapi::{
@@ -21,6 +21,10 @@ pub(super) enum Error {
     Forbidden,
     #[error("artifact service unavailable")]
     Unavailable,
+    #[error("this session's line is full; send the request again when an earlier one has answered")]
+    Busy,
+    #[error("caller disconnected")]
+    HungUp,
     #[error("invalid jail response or configuration")]
     Protocol,
     #[error("invalid projected token")]
@@ -92,7 +96,7 @@ impl From<Error> for ResponseError {
         match error {
             Error::NotFound => Self::NotFound(body),
             Error::Forbidden => Self::Forbidden(body),
-            Error::Unavailable => Self::Unavailable(body),
+            Error::Unavailable | Error::Busy | Error::HungUp => Self::Unavailable(body),
             _ => Self::Upstream(Json(refused(&error.to_string()))),
         }
     }
@@ -198,6 +202,9 @@ fn refused(reason: &str) -> ExecResult {
 }
 fn bad_request(_: poem::Error) -> ExecResponse {
     ExecResponse::Invalid(Json(refused("invalid exec request")))
+}
+fn millis(duration: Duration) -> i64 {
+    duration.as_millis().min(i64::MAX as u128) as i64
 }
 pub(crate) const BODY_LIMIT: usize = 1_048_576 - 64;
 pub(crate) fn oversized() -> poem::Response {
@@ -332,8 +339,33 @@ impl Controller {
         exec: &Exec,
         headers: &hyper::HeaderMap,
         caller: &Caller,
+        admission_wait: Duration,
     ) -> Result<ExecResponse, Error> {
         let push = headers.get(push::HEADER);
+        let abandoned = || {
+            tracing::Span::current().record("vm_runner.exec.outcome", "cancelled");
+            Ok(ExecResponse::Complete(Json(refused("cancelled"))))
+        };
+        let queued = std::time::Instant::now();
+        let entered = match self.session(subject, id) {
+            Ok((_, session)) => session.line.command(caller).await,
+            Err(error) => Err(error),
+        };
+        tracing::Span::current().record(
+            "vm_runner.exec.lane_wait_ms",
+            millis(admission_wait + queued.elapsed()),
+        );
+        let (turn, starting) = match entered {
+            Ok(entered) => entered,
+            Err(Error::HungUp) => return abandoned(),
+            Err(Error::Busy) => {
+                let result = refused("lane_full");
+                record_exec_result(&result);
+                return Ok(ExecResponse::Complete(Json(result)));
+            }
+            Err(error) => return Err(error),
+        };
+        // The start ahead may have booted or retired this VM since the caller joined its line.
         let (key, session) = self.session(subject, id)?;
         if let Some(stored) = self
             .sessions
@@ -343,7 +375,8 @@ impl Controller {
         {
             stored.active = now();
         }
-        // Exec admission serializes this check and dispatch; job reads and cancels can only remove entries.
+        // The VM's line serializes this check and dispatch, so its 64 hold. Commands on different
+        // VMs can pass the 1024 together, by at most one each.
         let full = {
             let jobs = self.jobs.lock().expect("job registry poisoned");
             jobs.len() >= 1024 || jobs.values().filter(|job| job.session == id).count() >= 64
@@ -356,11 +389,21 @@ impl Controller {
         }
         let cold = session.pod.is_none();
         let boot_start = std::time::Instant::now();
-        let boot_result = self.boot_with(&key, &session, headers).await;
+        let boot = self.boot_with(&key, &session, headers, starting);
+        tokio::pin!(boot);
+        let (boot_result, turn) = tokio::select! {
+            biased;
+            result = &mut boot => (result, Some(turn)),
+            // This request's worker finishes the start, so the next command finds one VM, not two.
+            () = caller.disconnected() => {
+                drop(turn);
+                (boot.await, None)
+            }
+        };
         tracing::Span::current().record(
             "vm_runner.exec.boot_wait_ms",
             if cold {
-                boot_start.elapsed().as_millis().min(i64::MAX as u128) as i64
+                millis(boot_start.elapsed())
             } else {
                 0
             },
@@ -385,16 +428,26 @@ impl Controller {
             return Ok(ExecResponse::Complete(Json(result)));
         }
         let (key, session) = self.session(subject, id)?;
-        let address = self.target(&key, &session).await?;
-        let abandoned = || {
-            tracing::Span::current().record("vm_runner.exec.outcome", "cancelled");
-            Ok(ExecResponse::Complete(Json(refused("cancelled"))))
+        let Some(_turn) = turn else {
+            return abandoned();
         };
-        let response = tokio::select! {
+        let dispatched = async {
+            let address = self.target(&key, &session).await?;
+            let response = self
+                .send(
+                    reqwest::Method::POST,
+                    address.join("exec")?,
+                    Some((exec, push)),
+                )
+                .await?;
+            Ok::<_, Error>((address, response))
+        };
+        let (address, response) = tokio::select! {
             biased;
             // Ahead of the hang-up: a 202 that has arrived names a job that only a DELETE can end.
-            response = self.send(reqwest::Method::POST, address.join("exec")?, Some((exec, push))) => response?,
+            dispatched = dispatched => dispatched?,
             // Closing the connection makes the jail end a command whose job ID it has not returned.
+            () = session.line.retired() => return Err(Error::NotFound),
             () = caller.disconnected() => return abandoned(),
         };
         if response.status().as_u16() == 202 {
@@ -433,6 +486,29 @@ impl Controller {
             Ok(ExecResponse::Complete(Json(result)))
         }
     }
+    async fn read_turn(&self, subject: &str, id: &str, caller: &Caller) -> Result<Turn, Error> {
+        self.session(subject, id)?.1.line.read(caller).await
+    }
+    async fn job_turn(
+        &self,
+        subject: &str,
+        id: &str,
+        wait: Option<JobWait>,
+        caller: &Caller,
+    ) -> Result<Turn, Error> {
+        let session = self
+            .jobs
+            .lock()
+            .expect("job registry poisoned")
+            .get(id)
+            .map(|job| job.session.clone())
+            .ok_or(Error::NotFound)?;
+        let line = self.session(subject, &session)?.1.line;
+        match wait {
+            Some(_) => line.wait(caller).await,
+            None => line.read(caller).await,
+        }
+    }
     async fn owned_job(&self, subject: &str, id: &str) -> Result<(Job, url::Url), Error> {
         let job = self
             .jobs
@@ -451,7 +527,7 @@ impl Controller {
             terminal => {
                 let mut sessions = self.sessions.lock().expect("session registry poisoned");
                 if let Some(stored) = sessions.get_mut(&key).filter(|s| !s.is_retiring()) {
-                    stored.retiring = Some(EndReason::Terminal);
+                    stored.retire(EndReason::Terminal);
                     stored.pod_end = terminal.as_ref().map(PodEnd::from_pod).unwrap_or_default();
                     stored.pod_read = true;
                 }
@@ -577,14 +653,25 @@ impl Api {
             target: crate::config::Category::VmExec.target(), "vm_runner.exec",
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
             vm_runner.session_id = crate::egress::cut(&id.0),
+            vm_runner.exec.lane_wait_ms = tracing::field::Empty,
             vm_runner.exec.boot_wait_ms = tracing::field::Empty,
             vm_runner.exec.outcome = tracing::field::Empty,
             vm_runner.exec.truncated = tracing::field::Empty,
             error = tracing::field::Empty
         );
         let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
+        let crate::AdmissionWait(admission_wait) = *request
+            .data::<crate::AdmissionWait>()
+            .ok_or(Error::Protocol)?;
         let result = controller(&state)?
-            .submit(&subject, &id, &body, request.headers(), caller)
+            .submit(
+                &subject,
+                &id,
+                &body,
+                request.headers(),
+                caller,
+                admission_wait,
+            )
             .instrument(span.clone())
             .await;
         if let Err(e) = &result {
@@ -610,10 +697,14 @@ impl Api {
             telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
             vm_runner.job.wait_ms = wait.map_or(0, |wait| wait.requested_seconds * 1000),
             vm_runner.job.state = "failed");
-        let result = controller(&state)?
-            .job(&subject, &job_id, wait)
-            .instrument(span.clone())
-            .await;
+        let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
+        let controller = controller(&state)?;
+        let result = async {
+            let _turn = controller.job_turn(&subject, &job_id, wait, caller).await?;
+            controller.job(&subject, &job_id, wait).await
+        }
+        .instrument(span.clone())
+        .await;
         if let Err(Error::NotFound) = &result {
             span.record("vm_runner.job.state", "not_found");
         }

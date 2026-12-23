@@ -535,3 +535,33 @@ async fn a_full_read_line_refuses_with_a_way_on_and_a_hung_up_reader_gives_up_it
     }
     s.stop().await;
 }
+
+#[tokio::test]
+async fn a_vm_is_never_idle_while_a_command_runs_and_its_idle_time_counts_from_the_answer() {
+    let s = Stack::new().await;
+    let id = s.f.session();
+    let age = |seconds: u64| {
+        let mut sessions = s.f.controller.sessions.lock().unwrap();
+        sessions.get_mut(&id).unwrap().active = now() - seconds;
+    };
+    let idle = || s.f.controller.list(SUBJECT)[0].idle_seconds;
+    let running = s.command(&id, HELD);
+    until(|| s.ran() == [HELD]).await;
+    age(301);
+    s.f.controller.reap(now()).await;
+    assert_eq!(idle(), 0);
+    s.gate.add_permits(1);
+    executed(running, HELD).await;
+    assert!(idle() < 5);
+
+    let job = s.job(&id).await;
+    age(200);
+    assert!(idle() >= 200);
+    answer(s.delete(format!("/v1/jobs/{job}")))
+        .await
+        .assert_status_is_ok();
+    assert!(idle() < 5);
+    s.f.controller.reap(now() + 301).await;
+    assert!(s.f.controller.session(SUBJECT, &id).is_err());
+    s.stop().await;
+}

@@ -1,4 +1,5 @@
 use super::*;
+mod budget;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
@@ -38,7 +39,7 @@ pub(crate) fn pod() -> Value {
         "labels":{"vm-runner/session":"019591f2-439b-7000-8000-000000000001", "vm-runner/profile":"travel",
         "vm-runner/subject-hash":subject_hash("system:serviceaccount:dekopon:default")},
         "annotations":{"vm-runner/subject":"system:serviceaccount:dekopon:default", "vm-runner/name":"default", "vm-runner/created":"100", "vm-runner/active":"200"}
-    }, "spec":{"containers":[{"name":"jail", "image":"runner@sha256:abc"}]},
+    }, "spec":{"containers":[{"name":"jail", "image":"runner@sha256:abc", "resources":{"limits":{"memory":"1152Mi"}}}]},
     "status":{"phase":"Running", "podIP":"127.0.0.1"}})
 }
 async fn gone(mock: &mut Mock, method: &str, path: &str) {
@@ -417,7 +418,12 @@ async fn an_unconfirmed_pod_create_holds_its_entry_and_quota_until_a_late_create
         status(409, "AlreadyExists"),
         Some((502, json!({"message":"upstream request timeout"}))),
     ] {
-        let (controller, mut mock, _files) = cold_setup().await;
+        let (mut controller, mut mock, _files) = cold_setup().await;
+        Arc::get_mut(&mut controller.config)
+            .unwrap()
+            .budget
+            .per_caller
+            .running = std::num::NonZeroU32::MIN;
         let Created::New(Json(body), _) =
             controller.create(LIMITED, create("travel", None)).unwrap()
         else {
@@ -1110,12 +1116,28 @@ async fn quota_and_bad_profile_refusals_preserve_the_registry() {
         controller
             .create(subject, create("travel", Some("second")))
             .unwrap(),
+        Created::New(..)
+    ));
+    assert!(matches!(
+        controller
+            .create(subject, create("travel", Some("third")))
+            .unwrap(),
         Created::Refused(Json(NotExecuted {
             reason: Failure::Quota,
             ..
         }))
     ));
-    assert_eq!(controller.sessions.lock().unwrap().len(), 1);
+    assert_eq!(controller.sessions.lock().unwrap().len(), 2);
+}
+async fn without_times(listed: poem::test::TestResponse) -> Value {
+    listed.assert_status_is_ok();
+    let mut listed: Value = listed.0.into_body().into_json().await.unwrap();
+    for vm in listed.as_array_mut().unwrap() {
+        for key in ["ageSeconds", "idleSeconds", "endsInSeconds"] {
+            assert!(vm.as_object_mut().unwrap().remove(key).unwrap().is_u64());
+        }
+    }
+    listed
 }
 #[tokio::test]
 async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_waits_for_pod_absence()
@@ -1135,7 +1157,9 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
         .as_str()
         .unwrap();
     let path = format!("/v1/sessions/{id}");
-    let (controller, mut mock) = setup(vec![existing.clone()]).await;
+    let (mut controller, mut mock) = setup(vec![existing.clone()]).await;
+    Arc::get_mut(&mut controller.config).unwrap().budget.memory =
+        std::num::NonZeroU64::new(1152 * 9).unwrap();
     let client = session_client(fixture.config, Arc::new(controller)).await;
     let reserve = |authorization: &str, name: &str| {
         client
@@ -1164,13 +1188,13 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
         .header("x-dekopon-vm-subject", subject)
         .send()
         .await;
-    listed.assert_status_is_ok();
-    listed
-        .assert_json(json!([
-            {"sessionId":id,"name":"default","profile":"travel","state":"pending"},
-            {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending"}
-        ]))
-        .await;
+    assert_eq!(
+        without_times(listed).await,
+        json!([
+            {"sessionId":id,"name":"default","profile":"travel","state":"pending","memoryMiB":1152},
+            {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending","memoryMiB":1152}
+        ])
+    );
 
     for candidate in [path.as_str(), "/v1/sessions/missing"] {
         let response = client
@@ -1196,17 +1220,25 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
 
         let quota = reserve(&caller, "next").send().await;
         quota.assert_status(StatusCode::BAD_REQUEST);
-        quota.assert_json(json!({"outcome":"not_executed","reason":"quota","sessionsInUse":2,"maxSessions":2})).await;
+        let mut quota: Value = quota.0.into_body().into_json().await.unwrap();
+        let message = quota.as_object_mut().unwrap().remove("message").unwrap();
+        assert!(message.as_str().unwrap().contains("default, closing"));
+        assert_eq!(
+            quota,
+            json!({"outcome":"not_executed","reason":"quota","sessionsInUse":2,"maxSessions":2})
+        );
         let listed = client
             .get("/v1/sessions")
             .header("Authorization", &caller)
             .send()
             .await;
-        listed.assert_status_is_ok();
-        listed.assert_json(json!([
-            {"sessionId":id,"name":"default","profile":"travel","state":"down","reason":"closed"},
-            {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending"}
-        ])).await;
+        assert_eq!(
+            without_times(listed).await,
+            json!([
+                {"sessionId":id,"name":"default","profile":"travel","state":"down","reason":"closed","memoryMiB":1152},
+                {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending","memoryMiB":1152}
+            ])
+        );
 
         gone(&mut mock, "GET", POD_PATH).await;
     };
@@ -1513,41 +1545,6 @@ async fn rebuild_keeps_the_oldest_named_session_and_deletes_duplicates_in_any_li
             )
         );
         assert_eq!(controller.sessions.lock().unwrap().len(), 1);
-    }
-}
-#[tokio::test]
-async fn rebuild_ignores_inconsistent_metadata_or_foreign_images() {
-    for (pointer, value) in [
-        ("/metadata/annotations", Value::Null),
-        (
-            "/metadata/labels/vm-runner~1profile",
-            json!("removed-profile"),
-        ),
-        (
-            "/metadata/labels/vm-runner~1subject-hash",
-            json!("0000000000000000"),
-        ),
-        (
-            "/metadata/annotations/vm-runner~1subject",
-            json!("system:serviceaccount:other:default"),
-        ),
-        ("/spec/containers/0/image", json!("foreign@sha256:abc")),
-        (
-            "/spec/containers",
-            json!([
-                {"name":"jail", "image":"foreign@sha256:abc"},
-                {"name":"sidecar", "image":"runner@sha256:abc"}
-            ]),
-        ),
-    ] {
-        let mut foreign = pod();
-        *foreign.pointer_mut(pointer).unwrap() = value;
-        let (controller, mut mock) = setup(vec![foreign]).await;
-        assert!(controller.sessions.lock().unwrap().is_empty(), "{pointer}");
-        assert!(
-            mock.poll_request().is_pending(),
-            "foreign pod must not be deleted"
-        );
     }
 }
 #[test]

@@ -748,6 +748,27 @@ components:
           format: uint64
         sha256:
           type: string
+    BudgetUse:
+      type: object
+      title: BudgetUse
+      required:
+      - memoryMiB
+      - memoryInUseMiB
+      - sessionsInUse
+      - maxSessions
+      properties:
+        memoryMiB:
+          type: integer
+          format: uint64
+        memoryInUseMiB:
+          type: integer
+          format: uint64
+        sessionsInUse:
+          type: integer
+          format: uint64
+        maxSessions:
+          type: integer
+          format: uint32
     Cancellation:
       type: object
       title: Cancellation
@@ -964,12 +985,12 @@ components:
       title: Identity
       required:
       - subject
-      - quota
+      - budget
       properties:
         subject:
           type: string
-        quota:
-          $ref: '#/components/schemas/Quota'
+        budget:
+          $ref: '#/components/schemas/BudgetUse'
     JailNotExecuted:
       type: object
       title: JailNotExecuted
@@ -994,6 +1015,10 @@ components:
       - name
       - profile
       - state
+      - memoryMiB
+      - ageSeconds
+      - idleSeconds
+      - endsInSeconds
       properties:
         sessionId:
           type: string
@@ -1005,6 +1030,18 @@ components:
           $ref: '#/components/schemas/ListedState'
         reason:
           $ref: '#/components/schemas/EndReason'
+        memoryMiB:
+          type: integer
+          format: uint64
+        ageSeconds:
+          type: integer
+          format: uint64
+        idleSeconds:
+          type: integer
+          format: uint64
+        endsInSeconds:
+          type: integer
+          format: uint64
     ListedState:
       type: string
       enum:
@@ -1028,6 +1065,8 @@ components:
         maxSessions:
           type: integer
           format: uint32
+        message:
+          type: string
     NotExecutedOutcome:
       type: string
       enum:
@@ -1079,15 +1118,6 @@ components:
       enum:
       - verify
       - deliver
-    Quota:
-      type: object
-      title: Quota
-      required:
-      - maxSessions
-      properties:
-        maxSessions:
-          type: integer
-          format: uint32
     Reason:
       type: string
       enum:

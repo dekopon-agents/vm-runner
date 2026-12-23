@@ -43,7 +43,6 @@ telemetry:
   omit:
     headers: []
     queryKeys: []
-quotas:
-  default: { maxSessions: 1 }
-  subjects:
-    system:serviceaccount:dekopon:default: { maxSessions: 2 }
+budget:
+  memoryMiB: 2304 # all VMs on this machine; each takes its shape's memoryMiB + 128
+  perCaller: { running: 2 }

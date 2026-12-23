@@ -484,6 +484,7 @@ async fn pod_spec_golden_has_0400_credentials_readonly_root_60s_grace_console_li
         assert_eq!(c["securityContext"]["allowPrivilegeEscalation"], false);
         assert_eq!(c["securityContext"]["readOnlyRootFilesystem"], true);
         assert_eq!(pod["spec"]["terminationGracePeriodSeconds"], 60);
+        assert_eq!(pod["spec"]["activeDeadlineSeconds"], 1800);
         for volume in pod["spec"]["volumes"].as_array().unwrap() {
             for kind in ["secret", "projected", "configMap"] {
                 if let Some(source) = volume.get(kind) {

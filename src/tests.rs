@@ -479,7 +479,7 @@ fn openapi_has_no_xml_request_body() {
     assert!(!openapi().contains("application/xml"));
 }
 #[tokio::test]
-async fn valid_rs256_and_es256_tokens_get_subject_quota() {
+async fn valid_rs256_and_es256_tokens_get_subject_and_budget() {
     let fixture = Fixture::new().await;
     let tokens = [
         fixture.token(&fixture.claims(), "ec"),
@@ -494,7 +494,7 @@ async fn valid_rs256_and_es256_tokens_get_subject_quota() {
             .send()
             .await;
         response.assert_status_is_ok();
-        response.assert_json(json!({"subject":"system:serviceaccount:dekopon:default", "quota":{"maxSessions":2}})).await;
+        response.assert_json(json!({"subject":"system:serviceaccount:dekopon:default", "budget":{"memoryMiB":2304,"memoryInUseMiB":0,"sessionsInUse":0,"maxSessions":2}})).await;
     }
     drop(fixture.tasks);
 }

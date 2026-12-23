@@ -144,13 +144,113 @@ enum Health {
     Awaiting,
 }
 
+#[derive(Clone, Copy)]
+enum Unadoptable {
+    Metadata,
+    Image,
+    Profile,
+    SubjectHash,
+    Subject,
+}
+impl Unadoptable {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Metadata => "left by another runner: metadata incomplete",
+            Self::Image => "left by another runner: jail image differs",
+            Self::Profile => "left by another runner: profile not configured",
+            Self::SubjectHash => "left by another runner: subject does not match its hash",
+            Self::Subject => "left by another runner: subject not allowed",
+        }
+    }
+}
+
+// Kubernetes rewrites a quantity to its largest whole binary unit, so 2048Mi reads back as 2Gi.
+fn mebibytes(quantity: &str) -> Option<u64> {
+    [("Mi", 1), ("Gi", 1 << 10), ("Ti", 1 << 20)]
+        .into_iter()
+        .find_map(|(unit, scale)| {
+            let count = quantity.strip_suffix(unit)?.parse::<u64>().ok()?;
+            count.checked_mul(scale)
+        })
+}
+
+fn memory_limit(pod: &Pod) -> Option<u64> {
+    pod.spec
+        .as_ref()?
+        .containers
+        .iter()
+        .try_fold(0, |sum: u64, container| {
+            let limits = container.resources.as_ref()?.limits.as_ref()?;
+            Some(sum.saturating_add(mebibytes(&limits.get("memory")?.0)?))
+        })
+}
+
+// Every labelled pod becomes an entry, so it counts until it is gone. One this runner cannot adopt
+// starts out retired.
+pub(super) fn recover(config: &Config, pod: &Pod, pod_name: &str) -> Session {
+    let label = |key| pod.metadata.labels.as_ref().and_then(|l| l.get(key));
+    let annotation = |key| pod.metadata.annotations.as_ref().and_then(|a| a.get(key));
+    let seconds = |key| annotation(key).and_then(|value| value.parse::<u64>().ok());
+    let id = label(SESSION).cloned().unwrap_or_default();
+    let name = annotation(NAME);
+    let (created, active) = (seconds(CREATED), seconds(ACTIVE));
+    let profile = label(PROFILE).and_then(|name| config.profiles.get(name));
+    let subject =
+        annotation(SUBJECT).filter(|subject| label(SUBJECT_HASH) == Some(&subject_hash(subject)));
+    let own_image = matches!(
+        pod.spec.as_ref().map(|spec| spec.containers.as_slice()),
+        Some([container]) if container.image.as_deref()
+            == config.jails.as_ref().map(|jails| jails.image.as_str())
+    );
+    let unadoptable = if !name.is_some_and(|name| valid_name(name))
+        || created.is_none()
+        || active.is_none()
+        || annotation(SUBJECT).is_none()
+        || pod.metadata.creation_timestamp.is_none()
+        || !uuid::Uuid::parse_str(&id).is_ok_and(|id| id.get_version_num() == 7)
+    {
+        Some(Unadoptable::Metadata)
+    } else if !own_image {
+        Some(Unadoptable::Image)
+    } else if profile.is_none() {
+        Some(Unadoptable::Profile)
+    } else if let Some(subject) = subject {
+        (!config.auth.subjects.contains(subject)).then_some(Unadoptable::Subject)
+    } else {
+        Some(Unadoptable::SubjectHash)
+    };
+    let mut session = Session::reserved(
+        SessionBody {
+            session_id: id,
+            name: name.map_or(pod_name, String::as_str).into(),
+            profile: label(PROFILE).cloned().unwrap_or_default(),
+            shape: profile.map(|p| p.shape.clone()).unwrap_or_default(),
+            state: SessionState::Pending,
+        },
+        subject.cloned(),
+        // Without a limit it may take the whole machine.
+        memory_limit(pod).unwrap_or(config.budget.memory.get()),
+        profile.map(Lifetime::from).unwrap_or_default(),
+    );
+    session.created = created.map_or(session.created, |at| at.min(session.created));
+    session.active = active.map_or(session.active, |at| at.min(session.active));
+    session.pod = Some(pod_name.into());
+    session.cause = unadoptable.map(Unadoptable::label);
+    if terminal_pod(pod) {
+        session.retire(EndReason::Terminal);
+    } else if unadoptable.is_some() {
+        session.retire(EndReason::Closed);
+    }
+    session
+}
+
 impl Controller {
     pub(super) fn session(&self, subject: &str, id: &str) -> Result<(String, Session), Error> {
         self.sessions
             .lock()
             .expect("session registry poisoned")
             .iter()
-            .find(|(_, s)| !s.is_retiring() && s.subject == subject && s.body.session_id == id)
+            .find(|(_, s)| !s.is_retiring() && s.is_owned_by(subject) && s.body.session_id == id)
             .map(|(key, session)| (key.clone(), session.clone()))
             .ok_or(Error::NotFound)
     }
@@ -451,7 +551,7 @@ impl Controller {
             let mut sessions = self.sessions.lock().expect("session registry poisoned");
             let stored = sessions.get_mut(key).ok_or(Error::NotFound)?;
             stored.retire(EndReason::BootFailure);
-            stored.boot_cause = Some(cause);
+            stored.cause = Some(cause);
             let registered = stored.pod.is_some();
             let grace = stored.retiring.and_then(EndReason::grace);
             self.drop_retired_jobs(&sessions);
@@ -511,6 +611,7 @@ impl Controller {
             .find(|(n, _)| n == &profile.shape)
             .ok_or(Error::Boot("shape unavailable"))?
             .1;
+        let caller = session.subject.as_deref().ok_or(Error::Protocol)?;
         #[derive(Deserialize)]
         struct Claims {
             sub: String,
@@ -557,8 +658,7 @@ impl Controller {
             settings.remove("models");
         } else if jails.models.is_some() {
             // The guest subject is the caller's service account as `namespace:name`.
-            let subject = session
-                .subject
+            let subject = caller
                 .strip_prefix("system:serviceaccount:")
                 .ok_or(Error::Protocol)?;
             jail_config["models"]["subject"] = json!(subject);
@@ -566,13 +666,14 @@ impl Controller {
         let config = json!({"listen":"0.0.0.0:8080", "jails":jail_config, "auth":{"audience":jails.controller_audience, "subjects":[jails.controller_subject],
             "issuers":[{"issuer":claims.iss,"caFile":"/kube/ca.crt","tokenFile":"/kube/token"}]},
             "profiles":{&session.body.profile:profile}, "shapes":{&profile.shape:shape},
-            "quotas":{"default":{"maxSessions":1},"subjects":{}}, "telemetry":telemetry});
+            "budget":{"memoryMiB":shape.pod_memory(),"perCaller":{"running":1}}, "telemetry":telemetry});
         files.insert(
             "config.json".into(),
             k8s_openapi::ByteString(serde_json::to_vec(&config)?),
         );
-        let hash = subject_hash(&session.subject);
-        let compute = json!({"cpu":shape.vcpus.to_string(), "memory":format!("{}Mi", u64::from(shape.memory.get())+128)});
+        let hash = subject_hash(caller);
+        let compute =
+            json!({"cpu":shape.vcpus.to_string(), "memory":format!("{}Mi", shape.pod_memory())});
         let mut compute_requests = compute.clone();
         if let Some(cpu) = jails.cpu_request_milli {
             compute_requests["cpu"] = json!(format!("{}m", cpu.get()));
@@ -585,15 +686,15 @@ impl Controller {
         }
         let mut pod = json!({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":name,
             "labels":{SESSION:session.body.session_id, PROFILE:session.body.profile,SUBJECT_HASH:hash},
-            "annotations":{SUBJECT:session.subject, NAME:session.body.name, CREATED:session.created.to_string(), ACTIVE:now().to_string()}},
-            "spec":{"restartPolicy":"Never", "terminationGracePeriodSeconds":60, "serviceAccountName":"vm-runner-jail", "automountServiceAccountToken":false,
+            "annotations":{SUBJECT:caller, NAME:session.body.name, CREATED:session.created.to_string(), ACTIVE:now().to_string()}},
+            "spec":{"restartPolicy":"Never", "activeDeadlineSeconds":profile.max_seconds, "terminationGracePeriodSeconds":60, "serviceAccountName":"vm-runner-jail", "automountServiceAccountToken":false,
                 "securityContext":{"fsGroup":1000, "seccompProfile":{"type":"RuntimeDefault"}, "sysctls":[
                     {"name":"net.ipv4.ip_forward","value":"0"}, {"name":"net.ipv4.ip_unprivileged_port_start","value":"0"}, {"name":"net.ipv4.conf.all.rp_filter","value":"1"}, {"name":"net.ipv4.conf.default.rp_filter","value":"1"}]},
                 "initContainers":[{"name":"fetch", "image":jails.image, "args":["fetch-image","--digest",profile.image,"--cache","/images"], "resources":{"requests":compute_requests,"limits":compute},
                     "securityContext":{"runAsUser":0,"runAsGroup":1000,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},
                     "volumeMounts":[{"name":"images","mountPath":"/images"}]}],
                 "containers":[{"name":"jail","image":jails.image,"args":["jail","--config","/config/config.json","--profile",session.body.profile,"--session",session.body.session_id],
-                    "env":[{"name":"OTEL_RESOURCE_ATTRIBUTES","value":format!("vm_runner.subject={}",session.subject)}],
+                    "env":[{"name":"OTEL_RESOURCE_ATTRIBUTES","value":format!("vm_runner.subject={caller}")}],
                     "securityContext":{"runAsUser":0,"runAsGroup":1000,"privileged":false,"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"],"add":["NET_ADMIN","SETUID","SETGID"]}},
                     "resources":{"requests":requests,"limits":limits}, "readinessProbe":{"tcpSocket":{"port":8080},"periodSeconds":1},
                     "volumeMounts":[{"name":"images","mountPath":"/images","readOnly":true},{"name":"runtime","mountPath":"/run/vm-runner"},{"name":"console","mountPath":"/run/vm-runner/console"},{"name":"config","mountPath":"/config","readOnly":true},{"name":"api","mountPath":"/kube","readOnly":true}]}],

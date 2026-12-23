@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fmt,
     net::SocketAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
 };
 
@@ -18,7 +18,9 @@ pub struct Config {
     pub(crate) auth: Auth,
     pub(crate) shapes: Names<Shape>,
     pub(crate) profiles: Names<Profile>,
-    pub(crate) quotas: Quotas,
+    pub(crate) budget: Budget,
+    #[serde(default, rename = "quotas", deserialize_with = "replaced_by_budget")]
+    _quotas: (),
     pub telemetry: Option<Telemetry>,
     pub(crate) jails: Option<Jails>,
 }
@@ -52,6 +54,12 @@ pub(crate) struct Shape {
     pub disk_mbps: NonZeroU32,
     #[serde(default = "net_rate", rename = "netMbps")]
     pub net_mbps: NonZeroU32,
+}
+const POD_OVERHEAD_MIB: u64 = 128;
+impl Shape {
+    pub fn pod_memory(&self) -> u64 {
+        u64::from(self.memory.get()) + POD_OVERHEAD_MIB
+    }
 }
 fn disk_rate() -> NonZeroU32 {
     const { NonZeroU32::new(100).expect("nonzero default") }
@@ -199,16 +207,23 @@ enum Dns {
     Runner,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Quotas {
-    pub default: Quota,
-    pub subjects: Names<Quota>,
-}
-#[derive(Clone, Copy, Deserialize, poem_openapi::Object)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct Quota {
-    #[oai(rename = "maxSessions")]
-    pub max_sessions: u32,
+pub(crate) struct Budget {
+    #[serde(rename = "memoryMiB")]
+    pub memory: NonZeroU64,
+    pub per_caller: PerCaller,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PerCaller {
+    pub running: NonZeroU32,
+}
+fn replaced_by_budget<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "`quotas` is replaced by `budget: {memoryMiB: N, perCaller: {running: N}}`: memoryMiB is \
+         what every VM on this machine may use together, each counted as its shape's memoryMiB \
+         plus 128, and running is how many VMs one caller may have",
+    ))
 }
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -465,6 +480,8 @@ pub enum Conflict {
     EgressAllow(String, String),
     #[error("idleSeconds and maxSeconds must be at least 60, with idleSeconds <= maxSeconds: {0}")]
     Lifetime(String),
+    #[error("a VM of profile {0} takes {1} MiB, overhead included, more than budget.memoryMiB")]
+    Budget(String, u64),
     #[error("egress.maxConnections exceeds 255 (Tokio blocking-pool budget): {0}")]
     EgressConnections(String),
     #[error("invalid service account subject: {0}")]
@@ -559,22 +576,11 @@ impl Config {
         duplicates(self.shapes.0.iter().map(|(n, _)| n.as_str()), &mut errors);
         duplicates(self.profiles.0.iter().map(|(n, _)| n.as_str()), &mut errors);
         duplicates(
-            self.quotas.subjects.0.iter().map(|(n, _)| n.as_str()),
-            &mut errors,
-        );
-        duplicates(
             self.auth.issuers.iter().map(|i| i.issuer.as_str()),
             &mut errors,
         );
         duplicates(self.auth.subjects.iter().map(String::as_str), &mut errors);
-        for subject in self
-            .quotas
-            .subjects
-            .0
-            .iter()
-            .map(|(n, _)| n)
-            .chain(&self.auth.subjects)
-        {
+        for subject in &self.auth.subjects {
             if !service_account(subject) {
                 errors.push(Conflict::Subject(subject.clone()));
             }
@@ -603,8 +609,12 @@ impl Config {
             if !digest_pinned(&profile.image) {
                 errors.push(Conflict::Image(name.clone()));
             }
-            if !self.shapes.0.iter().any(|(n, _)| n == &profile.shape) {
-                errors.push(Conflict::Shape(name.clone()));
+            match self.shapes.get(&profile.shape).map(Shape::pod_memory) {
+                None => errors.push(Conflict::Shape(name.clone())),
+                Some(memory) if memory > self.budget.memory.get() => {
+                    errors.push(Conflict::Budget(name.clone(), memory));
+                }
+                Some(_) => {}
             }
             if profile.idle_seconds < 60
                 || profile.max_seconds < 60

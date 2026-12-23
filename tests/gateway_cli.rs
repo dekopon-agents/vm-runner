@@ -18,7 +18,7 @@ profiles:
     idleSeconds: 2
     maxSeconds: 1
     egress: {allow: [], dns: runner}
-quotas: {default: {maxSessions: 1}, subjects: {}}
+budget: {memoryMiB: 1152, perCaller: {running: 1}}
 "#,
     )
     .unwrap();

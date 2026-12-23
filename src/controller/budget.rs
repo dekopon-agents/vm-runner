@@ -1,4 +1,4 @@
-use super::{Controller, Failure, NotExecuted, NotExecutedOutcome, Session, now};
+use super::{Controller, Failure, NotExecuted, NotExecutedOutcome, Session, Work, now};
 use crate::config::Budget;
 use poem_openapi::Object;
 
@@ -28,10 +28,6 @@ impl BudgetUse {
             sessions_in_use: 0,
             max_sessions: budget.per_caller.running.get(),
         }
-    }
-    #[cfg(test)]
-    pub(super) fn memory_in_use(&self) -> u64 {
-        self.memory_in_use
     }
     fn caller_is_full(&self) -> bool {
         self.sessions_in_use >= u64::from(self.max_sessions)
@@ -101,7 +97,7 @@ impl Claim<'_> {
             .copied()
             .filter(|vm| vm.is_owned_by(self.subject))
             .collect();
-        own.sort_by_key(|vm| (vm.is_retiring(), vm.last_used(now)));
+        own.sort_by_key(|vm| (vm.is_retiring(), vm.work(), vm.last_used(now)));
         let yours = if own.is_empty() {
             "None of them is yours.".to_owned()
         } else {
@@ -109,16 +105,12 @@ impl Claim<'_> {
             format!("Yours: {}.", each.join("; "))
         };
         let live = &own[..own.iter().filter(|vm| !vm.is_retiring()).count()];
-        let idle = &live[..live.iter().filter(|vm| !vm.is_busy()).count()];
-        let closing = self
-            .making_room(vms, idle)
-            .or_else(|| self.making_room(vms, live));
         let wait = self.wait(vms, now);
-        match closing {
+        match self.making_room(vms, live) {
             Some(vms) => {
                 let names: Vec<_> = vms.iter().map(|vm| vm.body.name.as_str()).collect();
-                let cost = if vms.iter().any(|vm| vm.is_busy()) {
-                    ", which ends a running command"
+                let cost = if vms.iter().any(|vm| vm.work() != Work::None) {
+                    ", which may end a running command"
                 } else {
                     ""
                 };
@@ -129,36 +121,42 @@ impl Claim<'_> {
         }
     }
 
-    fn making_room<'v, 's>(
-        &self,
-        vms: &[&Session],
-        own: &'v [&'s Session],
-    ) -> Option<&'v [&'s Session]> {
-        let enough = |closed: &&[&Session]| {
+    // `own` starts with the VMs whose closing loses least, so those that would lose more are only
+    // named when the rest would not do.
+    fn making_room<'s>(&self, vms: &[&Session], own: &[&'s Session]) -> Option<Vec<&'s Session>> {
+        let enough = |closed: &[&Session]| {
             self.fits(
                 vms.iter()
                     .copied()
                     .filter(|vm| !closed.iter().any(|gone| std::ptr::eq(*gone, *vm))),
             )
         };
-        own.chunks(1)
-            .find(enough)
-            .or_else(|| (2..=own.len()).map(|n| &own[..n]).find(enough))
+        let mut closed = (1..=own.len())
+            .map(|n| &own[..n])
+            .find(|closed| enough(closed))?
+            .to_vec();
+        for at in (0..closed.len()).rev() {
+            let spared = closed.remove(at);
+            if !enough(&closed) {
+                closed.insert(at, spared);
+            }
+        }
+        Some(closed)
     }
 
     fn wait(&self, vms: &[&Session], now: u64) -> String {
         let mut left = vms.to_vec();
         left.sort_by_key(|vm| std::cmp::Reverse(vm.ends_at(now)));
         let mut room_at = now;
-        let mut after_a_command = false;
+        let mut after_work = false;
         while !self.fits(left.iter().copied())
             && let Some(ended) = left.pop()
         {
             room_at = ended.ends_at(now);
-            after_a_command |= !ended.is_retiring() && ended.is_busy();
+            after_work |= !ended.is_retiring() && ended.work() != Work::None;
         }
         let minutes = room_at.saturating_sub(now).div_ceil(60).max(1);
-        if after_a_command {
+        if after_work {
             format!("xpect room in {minutes} min at the earliest.")
         } else {
             format!("xpect room in about {minutes} min if idle VMs stay idle.")
@@ -175,11 +173,13 @@ fn describe(vm: &Session, now: u64) -> String {
     if vm.is_retiring() {
         return format!("{name}, closing");
     }
-    if vm.is_busy() {
-        return format!("{name}, running a command");
-    }
-    match vm.idle(now) {
-        seconds @ 0..60 => format!("{name}, idle {seconds} s"),
-        seconds => format!("{name}, idle {} min", seconds / 60),
+    let idle = match vm.idle(now) {
+        seconds @ 0..60 => format!("idle {seconds} s"),
+        seconds => format!("idle {} min", seconds / 60),
+    };
+    match vm.work() {
+        Work::None => format!("{name}, {idle}"),
+        Work::Unread => format!("{name}, {idle}, may be running a command"),
+        Work::Running => format!("{name}, running a command"),
     }
 }

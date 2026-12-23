@@ -44,7 +44,7 @@ async fn reaper_kube_error_or_timeout_leaves_api_serving_and_retries_next_tick()
             json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[controller::tests::pod()]}).to_string().into_bytes())));
         }
     );
-    let controller = Arc::new(controller::tests::settled(controller.unwrap()));
+    let controller = Arc::new(controller.unwrap());
     let admission = Arc::new(tokio::sync::Semaphore::new(1));
     let rollups = Arc::new(std::sync::Mutex::new(RequestRollups::new(
         Origin::Controller,
@@ -64,30 +64,16 @@ async fn reaper_kube_error_or_timeout_leaves_api_serving_and_retries_next_tick()
         admission,
         rollups,
     ));
-    const LIST: &str = "/api/v1/namespaces/jails/pods";
-    const POD: &str = "/api/v1/namespaces/jails/pods/jail-rebuilt";
     tokio::time::pause();
     let mut tasks = tokio::task::JoinSet::new();
     let reaping = Arc::clone(&requests);
     tasks.spawn(async move { reaping.reap().await.unwrap() }.with_subscriber(subscriber));
-    let exchanges = [
-        (LIST, "GET"),
-        (POD, "GET"),
-        (POD, "DELETE"),
-        (LIST, "GET"),
-        (POD, "GET"),
-        (LIST, "GET"),
-        (POD, "GET"),
-    ];
-    for (index, (path, method)) in exchanges.into_iter().enumerate() {
+    for (index, method) in ["GET", "DELETE", "GET", "GET"].into_iter().enumerate() {
         let (request, send) = tokio::select! {
             request = mock.next_request() => request.unwrap(),
             result = tasks.join_next() => panic!("reaper stopped: {result:?}"),
         };
-        assert_eq!(
-            (request.uri().path(), request.method().as_str()),
-            (path, method)
-        );
+        assert_eq!(request.method(), method);
         assert_eq!(requests.admission.available_permits(), 1);
         client.get("/healthz").send().await.assert_text("ok").await;
         client
@@ -102,12 +88,10 @@ async fn reaper_kube_error_or_timeout_leaves_api_serving_and_retries_next_tick()
                 StatusCode::OK
             });
         match index {
-            0 | 3 | 5 => send.send_response(hyper::Response::new(kube::client::Body::from(
-                json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[controller::tests::pod()]}).to_string().into_bytes()))),
-            1 => send.send_response(hyper::Response::new(kube::client::Body::from(controller::tests::pod().to_string().into_bytes()))),
-            2 => send.send_response(hyper::Response::builder().status(503).body(kube::client::Body::from(
+            0 => send.send_response(hyper::Response::new(kube::client::Body::from(controller::tests::pod().to_string().into_bytes()))),
+            1 => send.send_response(hyper::Response::builder().status(503).body(kube::client::Body::from(
                 json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"ServiceUnavailable","message":"retry-test","code":503}).to_string().into_bytes())).unwrap()),
-            4 => send.send_error(std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout test")),
+            2 => send.send_error(std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout test")),
             _ => send.send_response(hyper::Response::builder().status(404).body(kube::client::Body::from(
                 json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","message":"gone","code":404}).to_string().into_bytes())).unwrap()),
         }

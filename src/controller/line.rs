@@ -82,8 +82,6 @@ pub(super) struct Line {
     // Held by the request that runs a start, which can outlive that request's turn. A close waits for
     // it, so of a start's awaits only the pod create may run on after the session retires.
     start: Arc<Mutex<()>>,
-    // When the pod last heard the VM was used. Held across the write, so the times land in order.
-    pub(super) recorded: Mutex<u64>,
     retired: CancellationToken,
 }
 impl Line {
@@ -94,7 +92,6 @@ impl Line {
             waits: Lane::new(0),
             downloads: Arc::new(Semaphore::new(1)),
             start: Arc::new(Mutex::new(())),
-            recorded: Mutex::new(0),
             retired: CancellationToken::new(),
         })
     }

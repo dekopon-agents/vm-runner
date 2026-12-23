@@ -266,7 +266,7 @@ async fn session_route_authenticates_and_names_the_session_in_a_header_only_on_c
     let state = State {
         auth: Authenticator::new(config.auth.clone()).await.unwrap(),
         config,
-        controller: Some(Arc::new(controller::tests::settled(controller.unwrap()))),
+        controller: Some(Arc::new(controller.unwrap())),
     };
     let flights = &state.controller.as_ref().unwrap().flights;
     let work = flights.admission(&poem::http::Method::POST);

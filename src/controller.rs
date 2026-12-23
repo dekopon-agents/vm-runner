@@ -13,7 +13,7 @@ use poem_openapi::{
     payload::{Json, PlainText},
 };
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,8 +31,6 @@ const CLOSE_POLL: Duration = Duration::from_millis(250);
 const CLOSE_GRACE_SECONDS: u32 = 1;
 // The API server cancels a create's context after at most 34 s, but etcd can still apply it after that.
 const CREATE_HOLD: Duration = Duration::from_secs(90);
-const COUNT_TIMEOUT: Duration = Duration::from_secs(2);
-const SWEEP_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Object)]
 #[oai(deny_unknown_fields)]
 pub(crate) struct Create {
@@ -158,9 +156,8 @@ struct Session {
     created: u64,
     active: u64,
     in_flight: usize,
-    // Controller job IDs, oldest first, that the jail has not said are over.
-    unfinished: BTreeSet<String>,
-    jail_silent: bool,
+    // Controller job IDs whose end no caller has read.
+    unread: HashSet<String>,
     lifetime: Lifetime,
     pod: Option<String>,
     retiring: Option<EndReason>,
@@ -169,6 +166,13 @@ struct Session {
     pod_read: bool,
     line: Arc<line::Line>,
     held_until: Option<tokio::time::Instant>,
+}
+// Ordered by what closing the VM would lose.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Work {
+    None,
+    Unread,
+    Running,
 }
 #[derive(Clone, Copy, Default)]
 struct Lifetime {
@@ -319,8 +323,7 @@ impl Session {
             created: now,
             active: now,
             in_flight: 0,
-            unfinished: BTreeSet::new(),
-            jail_silent: false,
+            unread: HashSet::new(),
             lifetime,
             pod: None,
             retiring: None,
@@ -334,11 +337,17 @@ impl Session {
     fn is_owned_by(&self, subject: &str) -> bool {
         self.subject.as_deref() == Some(subject)
     }
-    fn is_busy(&self) -> bool {
-        self.in_flight > 0 || !(self.unfinished.is_empty() || self.jail_silent)
+    fn work(&self) -> Work {
+        if self.in_flight > 0 {
+            Work::Running
+        } else if self.unread.is_empty() {
+            Work::None
+        } else {
+            Work::Unread
+        }
     }
     fn last_used(&self, now: u64) -> u64 {
-        if self.is_busy() {
+        if self.in_flight > 0 {
             now
         } else {
             self.active.min(now)
@@ -390,8 +399,6 @@ pub(crate) struct Controller {
     jail_port: u16,
     jobs: Mutex<HashMap<String, proxy::Job>>,
     pub(super) flights: line::Flights,
-    // Until then, a pod create that an earlier runner sent can still commit.
-    settled_at: tokio::time::Instant,
 }
 pub(super) fn now() -> u64 {
     SystemTime::now()
@@ -447,7 +454,10 @@ impl Controller {
         let secrets = Api::namespaced(client.clone(), namespace);
         let creates = Api::namespaced(creates, namespace);
         let pods: Api<Pod> = Api::namespaced(client, namespace);
-        let mut listed = labelled(&pods).await?;
+        let mut listed = pods
+            .list(&ListParams::default().labels(SESSION))
+            .await?
+            .items;
         listed.sort_by(|a, b| {
             a.metadata
                 .creation_timestamp
@@ -510,22 +520,7 @@ impl Controller {
             jail_port: 8080,
             jobs: Mutex::new(HashMap::new()),
             flights: line::Flights::new(),
-            settled_at: tokio::time::Instant::now() + CREATE_HOLD,
         })
-    }
-    pub(crate) async fn admit(&self, subject: &str, request: Create) -> poem::Result<Created> {
-        if tokio::time::Instant::now() < self.settled_at {
-            let counted = tokio::time::timeout(COUNT_TIMEOUT, self.count_late_pods()).await;
-            if !matches!(counted, Ok(Ok(()))) {
-                if let Ok(Err(error)) = counted {
-                    warn_uncounted(&error);
-                }
-                return Ok(Created::Unavailable(PlainText(
-                    "this runner just started and cannot count its VMs yet; ask again in a few seconds",
-                )));
-            }
-        }
-        self.create(subject, request)
     }
     pub(crate) fn create(&self, subject: &str, request: Create) -> poem::Result<Created> {
         let name = request.name.as_deref().unwrap_or("default");
@@ -738,45 +733,6 @@ impl Controller {
             .expect("job registry poisoned")
             .retain(|_, job| live.contains(job.session.as_str()));
     }
-    fn pod_names(&self) -> HashSet<String> {
-        self.sessions
-            .lock()
-            .expect("session registry poisoned")
-            .values()
-            .filter_map(|session| session.pod.clone())
-            .collect()
-    }
-    // A pod this runner neither listed at start nor created has no config Secret: whoever created it
-    // stopped before the answer came. It can never boot, so it is closed rather than adopted.
-    async fn count_late_pods(&self) -> Result<(), kube::Error> {
-        // An entry can go between the list and the lock below, so names known before it count too.
-        let mut known = self.pod_names();
-        let listed = labelled(&self.pods).await?;
-        let mut sessions = self.sessions.lock().expect("session registry poisoned");
-        known.extend(sessions.values().filter_map(|session| session.pod.clone()));
-        for pod in listed {
-            let Some(name) = pod.metadata.name.clone().filter(|n| !known.contains(n)) else {
-                continue;
-            };
-            let mut session = pods::recover(&self.config, &pod, &name);
-            session.retire(EndReason::Closed);
-            session
-                .cause
-                .get_or_insert("left by another runner: created after this one started");
-            session.pod_end = PodEnd::from_pod(&pod);
-            session.pod_read = true;
-            sessions.insert(name, session);
-        }
-        Ok(())
-    }
-    pub(crate) async fn sweep(&self) {
-        if let Err(error) = self.count_late_pods().await {
-            warn_uncounted(&error);
-        }
-        self.ask_after_jobs().await;
-        self.reap(now()).await;
-        self.record_activity().await;
-    }
     fn retiring_sessions(&self, now: u64) -> Vec<Expired> {
         // Mark under the same mutex used by create. Network I/O never owns admission
         // or the registry lock; retiring entries hold their budget, but cannot be returned.
@@ -855,18 +811,6 @@ impl Controller {
             }
         }
     }
-}
-async fn labelled(pods: &Api<Pod>) -> Result<Vec<Pod>, kube::Error> {
-    Ok(pods
-        .list(&ListParams::default().labels(SESSION))
-        .await?
-        .items)
-}
-fn warn_uncounted(error: &kube::Error) {
-    tracing::warn!(name: "vm_runner.pods.uncounted", target: crate::config::Category::VmLifecycle.target(), {
-        telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
-        %error,
-    }, "could not list pods; retrying next tick");
 }
 async fn delete_pod(pods: &Api<Pod>, name: &str, grace: Option<u32>) -> Result<bool, kube::Error> {
     let params = DeleteParams {

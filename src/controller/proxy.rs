@@ -317,7 +317,7 @@ impl Controller {
             session: stored.clone(),
         })
     }
-    fn heard(&self, session: &str, told: impl FnOnce(&mut Session)) {
+    fn job_ended(&self, session: &str, id: &str) {
         if let Some(stored) = self
             .sessions
             .lock()
@@ -325,79 +325,9 @@ impl Controller {
             .values_mut()
             .find(|s| !s.is_retiring() && s.body.session_id == session)
         {
-            told(stored);
-        }
-    }
-    fn job_running(&self, session: &str) {
-        self.heard(session, |stored| {
-            stored.jail_silent = false;
+            stored.unread.remove(id);
             stored.active = now();
-        });
-    }
-    fn job_ended(&self, session: &str, id: &str) {
-        self.heard(session, |stored| {
-            stored.unfinished.remove(id);
-            stored.jail_silent = false;
-            stored.active = now();
-        });
-    }
-    async fn is_running(&self, subject: &str, id: &str) -> Result<bool, Error> {
-        let (_, url) = self.owned_job(subject, id).await?;
-        let response = self.send(reqwest::Method::GET, url, None).await?;
-        if matches!(response.status().as_u16(), 202 | 404) {
-            return Ok(false);
         }
-        let status = json(checked(response, 200)?).await?;
-        Ok(matches!(status, JobStatus::Running(_)))
-    }
-    // The guest runs one command at a time, so the oldest unfinished job answers for those behind it.
-    async fn ask_after(
-        &self,
-        subject: &str,
-        session: &str,
-        jobs: &BTreeSet<String>,
-    ) -> Result<(), Error> {
-        for id in jobs {
-            if self.is_running(subject, id).await? {
-                self.job_running(session);
-                return Ok(());
-            }
-            self.job_ended(session, id);
-        }
-        Ok(())
-    }
-    // Nobody may ever read a job, so its VM's idle time cannot wait for a read to say it is over.
-    pub(super) async fn ask_after_jobs(&self) {
-        let with_jobs: Vec<_> = self
-            .sessions
-            .lock()
-            .expect("session registry poisoned")
-            .values()
-            .filter(|s| !s.is_retiring() && !s.unfinished.is_empty())
-            .filter_map(|s| {
-                let subject = s.subject.clone()?;
-                Some((subject, s.body.session_id.clone(), s.unfinished.clone()))
-            })
-            .collect();
-        let asked = with_jobs.into_iter().map(|(subject, session, jobs)| async move {
-            let asking = self.ask_after(&subject, &session, &jobs);
-            let error = match tokio::time::timeout(SWEEP_TIMEOUT, asking).await {
-                // Its reader or its pod's end got here first.
-                Ok(Ok(()) | Err(Error::NotFound)) => return,
-                Ok(Err(error)) => error,
-                Err(_elapsed) => Error::Http {
-                    timeout: true,
-                    connect: false,
-                },
-            };
-            self.heard(&session, |stored| stored.jail_silent = true);
-            tracing::warn!(name: "vm_runner.job.unheard", target: crate::config::Category::VmExec.target(), {
-                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
-                vm_runner.session_id = %session,
-                %error,
-            }, "could not ask whether a job still runs; its session counts as idle since the last answer");
-        });
-        futures_util::future::join_all(asked).await;
     }
     pub(super) async fn request(
         &self,
@@ -569,8 +499,7 @@ impl Controller {
                 .get_mut(&key)
                 .filter(|s| !s.is_retiring())
                 .ok_or(Error::NotFound)?;
-            stored.unfinished.insert(job_id.clone());
-            stored.jail_silent = false;
+            stored.unread.insert(job_id.clone());
             self.jobs.lock().expect("job registry poisoned").insert(
                 job_id.clone(),
                 Job {
@@ -623,6 +552,7 @@ impl Controller {
             .cloned()
             .ok_or(Error::NotFound)?;
         let (key, session) = self.session(subject, &job.session)?;
+        self.touch(&key)?;
         let pod = self
             .pods
             .get_opt(session.pod.as_ref().ok_or(Error::NotFound)?)
@@ -724,7 +654,6 @@ impl Controller {
                 tracing::Span::current().record("vm_runner.job.state", "completed");
             }
             JobStatus::Running(_) => {
-                self.job_running(&job.session);
                 tracing::Span::current().record("vm_runner.job.state", "running");
             }
         }

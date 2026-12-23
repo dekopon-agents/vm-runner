@@ -64,6 +64,7 @@ impl Fixture {
         tokio::fs::write(&token_file, &token).await.unwrap();
         let mut config: Config =
             serde_yaml_ng::from_str(include_str!("../../../examples/vm-runner.yaml")).unwrap();
+        config.profiles.0[0].1.idle_seconds = 300;
         config.jails = Some(serde_json::from_value(json!({"namespace":"jails","image":format!("runner@sha256:{}", "a".repeat(64)),"imageCacheHostPath":"/var/cache/images","controllerAudience":"vm-runner-jail","controllerSubject":"system:serviceaccount:runner:controller","tokenFile":token_file})).unwrap());
         if let Some((_, _, auth)) = &jail {
             config.auth = auth.clone();

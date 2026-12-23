@@ -288,6 +288,21 @@ impl Controller {
         ))?))
     }
     pub(super) async fn target(&self, key: &str, session: &Session) -> Result<url::Url, Error> {
+        let name = session.pod.as_ref().ok_or(Error::NotFound)?;
+        self.touch(key)?;
+        let pod = self
+            .pods
+            .patch(
+                name,
+                &PatchParams::default(),
+                &Patch::Merge(json!({"metadata":{"annotations":{ACTIVE:now().to_string()}}})),
+            )
+            .await?;
+        // The session may have retired during the patch.
+        self.touch(key)?;
+        self.address(&pod)?.ok_or(Error::Boot("jail not ready"))
+    }
+    pub(super) fn touch(&self, key: &str) -> Result<(), Error> {
         self.sessions
             .lock()
             .expect("session registry poisoned")
@@ -295,71 +310,7 @@ impl Controller {
             .filter(|s| !s.is_retiring())
             .ok_or(Error::NotFound)?
             .active = now();
-        let name = session.pod.as_ref().ok_or(Error::NotFound)?;
-        let mut recorded = session.line.recorded.lock().await;
-        let (pod, active) = self.record(key, name).await?;
-        *recorded = active;
-        drop(recorded);
-        self.live_last_used(key)?;
-        self.address(&pod)?.ok_or(Error::Boot("jail not ready"))
-    }
-    fn live_last_used(&self, key: &str) -> Result<u64, Error> {
-        self.sessions
-            .lock()
-            .expect("session registry poisoned")
-            .get(key)
-            .filter(|s| !s.is_retiring())
-            .map(|s| s.last_used(now()))
-            .ok_or(Error::NotFound)
-    }
-    // Callers hold the line's `recorded`, so an older time never lands on a newer one.
-    async fn record(&self, key: &str, pod: &str) -> Result<(Pod, u64), Error> {
-        let active = self.live_last_used(key)?;
-        let patch = json!({"metadata":{"annotations":{ACTIVE:active.to_string()}}});
-        let pod = self
-            .pods
-            .patch(pod, &PatchParams::default(), &Patch::Merge(patch))
-            .await?;
-        Ok((pod, active))
-    }
-    // A restarted runner knows a VM's idle time only from its pod.
-    pub(crate) async fn record_activity(&self) {
-        let live: Vec<_> = self
-            .sessions
-            .lock()
-            .expect("session registry poisoned")
-            .iter()
-            .filter(|(_, s)| !s.is_retiring())
-            .filter_map(|(key, s)| Some((key.clone(), s.pod.clone()?, Arc::clone(&s.line))))
-            .collect();
-        let records = live.into_iter().map(|(key, pod, line)| async move {
-            // Whoever holds it is recording a time at most one tick old.
-            let Ok(mut recorded) = line.recorded.try_lock() else {
-                return;
-            };
-            if self.live_last_used(&key).is_ok_and(|active| active <= *recorded) {
-                return;
-            }
-            let error = match tokio::time::timeout(SWEEP_TIMEOUT, self.record(&key, &pod)).await {
-                Ok(Ok((_, active))) => {
-                    *recorded = active;
-                    return;
-                }
-                // Its create has not landed yet, or the pod is gone and its next use will find out.
-                Ok(Err(Error::NotFound | Error::Kubernetes(404))) => return,
-                Ok(Err(error)) => error,
-                Err(_elapsed) => Error::Http {
-                    timeout: true,
-                    connect: false,
-                },
-            };
-            tracing::warn!(name: "vm_runner.activity.unrecorded", target: crate::config::Category::VmLifecycle.target(), {
-                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
-                k8s.pod.name = %pod,
-                %error,
-            }, "could not record when a session was last used; retrying next tick");
-        });
-        futures_util::future::join_all(records).await;
+        Ok(())
     }
     #[cfg(test)]
     pub(super) async fn boot(&self, key: &str, session: &Session) -> Result<url::Url, Error> {

@@ -578,176 +578,125 @@ fn is_live(s: &Stack, id: &str) -> bool {
 }
 
 #[tokio::test]
-async fn a_vm_with_a_running_job_is_in_use_until_the_jail_says_the_job_is_over_read_or_not() {
+async fn an_unread_job_does_not_keep_its_vm_and_its_vm_is_suggested_for_closing_last() {
     let s = Stack::new().await;
     let (scout, buyer) = (
         s.f.named_session(Some("scout")),
         s.f.named_session(Some("buyer")),
     );
     executed(s.command(&scout, "quick"), "quick").await;
-    age(&s, &scout, 125);
     let job = s.job(&buyer).await;
-    age(&s, &buyer, 600);
-    assert_eq!(listed(&s, "buyer"), (0, 300));
-    let Created::Refused(Json(refused)) =
-        s.f.controller
-            .create(
-                SUBJECT,
-                Create {
-                    profile: "travel".into(),
-                    name: Some("third".into()),
-                },
-            )
-            .unwrap()
-    else {
-        panic!("a third VM must be refused")
+    let refused = || {
+        let created = s.f.controller.create(
+            SUBJECT,
+            Create {
+                profile: "travel".into(),
+                name: Some("third".into()),
+            },
+        );
+        let Created::Refused(Json(refused)) = created.unwrap() else {
+            panic!("a third VM must be refused")
+        };
+        refused.message.unwrap()
     };
-    let message = refused.message.unwrap();
+    age(&s, &scout, 125);
+    age(&s, &buyer, 185);
+    let (idle, ends) = listed(&s, "buyer");
+    assert!((185..190).contains(&idle));
+    assert_eq!(idle + ends, 300);
+    let message = refused();
     assert!(
-        message.contains("Yours: scout, idle 2 min; buyer, running a command. Close scout, or"),
+        message.contains(
+            "Yours: scout, idle 2 min; buyer, idle 3 min, may be running a command. Close scout, or"
+        ),
         "{message}"
     );
-    s.f.controller.sweep().await;
-    assert!(is_live(&s, &buyer));
 
     s.jail.job_done.store(true, Ordering::SeqCst);
-    age(&s, &buyer, 600);
-    s.f.controller.sweep().await;
-    assert!(is_live(&s, &buyer));
-    assert!(listed(&s, "buyer").0 < 5);
-    age(&s, &buyer, 200);
-    s.f.controller.sweep().await;
-    assert!(listed(&s, "buyer").0 >= 200, "an ended job is over once");
-    let read = answer(s.get(format!("/v1/jobs/{job}"), "")).await;
-    read.assert_status_is_ok();
-    read.assert_json(
-        json!({"outcome":"executed","exitCode":0,"stdout":JOB,"stderr":"","truncated":false}),
-    )
-    .await;
-    assert!(listed(&s, "buyer").0 < 5);
+    answer(s.get(format!("/v1/jobs/{job}"), ""))
+        .await
+        .assert_status_is_ok();
+    age(&s, &buyer, 185);
+    let message = refused();
+    assert!(
+        message.contains("Yours: buyer, idle 3 min; scout, idle 2 min. Close buyer, or"),
+        "{message}"
+    );
+
+    s.jail.job_done.store(false, Ordering::SeqCst);
+    s.job(&buyer).await;
     age(&s, &buyer, 301);
-    s.f.controller.sweep().await;
+    s.f.controller.reap(now()).await;
     assert!(!is_live(&s, &buyer));
+    assert!(is_live(&s, &scout));
     s.stop().await;
 }
 
 #[tokio::test]
-async fn a_cancelled_job_leaves_its_vm_idle_from_the_cancel_and_the_job_behind_it_keeps_it_in_use()
-{
+async fn every_request_for_a_vm_restarts_its_idle_time_even_one_that_fails() {
     let s = Stack::new().await;
     let id = s.f.session();
     let (first, second) = (s.job(&id).await, s.job(&id).await);
+    let job = format!("/v1/jobs/{first}");
+    let artifacts = format!("/v1/sessions/{id}/artifacts");
+    let idle = || listed(&s, "default").0;
+
+    s.f.kube_status.store(503, Ordering::SeqCst);
     age(&s, &id, 200);
-    for (job, idle) in [(first, 0), (second, 200)] {
+    answer(s.get(job.clone(), ""))
+        .await
+        .assert_status(StatusCode::BAD_GATEWAY);
+    assert!(idle() < 5);
+    s.f.kube_status.store(200, Ordering::SeqCst);
+    for path in [job, artifacts.clone(), format!("{artifacts}/file")] {
+        age(&s, &id, 200);
+        answer(s.get(path.clone(), "")).await.assert_status_is_ok();
+        assert!(idle() < 5, "{path}");
+    }
+    for job in [first, second] {
+        age(&s, &id, 200);
         answer(s.delete(format!("/v1/jobs/{job}")))
             .await
             .assert_status_is_ok();
-        assert!(listed(&s, "default").0 < 5);
-        age(&s, &id, 200);
-        assert!((idle..idle + 5).contains(&listed(&s, "default").0));
+        assert!(idle() < 5);
     }
+    assert!(
+        s.f.controller.sessions.lock().unwrap()[&id]
+            .unread
+            .is_empty()
+    );
+    age(&s, &id, 200);
+    let again = Create {
+        profile: "travel".into(),
+        name: None,
+    };
+    assert!(matches!(
+        s.f.controller.create(SUBJECT, again).unwrap(),
+        Created::Existing(..)
+    ));
+    assert!(idle() < 5);
     s.stop().await;
 }
 
 #[tokio::test]
-async fn a_jail_that_stops_answering_leaves_its_vm_idle_since_its_last_answer() {
-    let s = Stack::new().await;
+async fn after_a_restart_job_ids_are_forgotten_and_idle_time_counts_from_the_last_command_sent() {
+    let mut s = Stack::new().await;
     let id = s.f.session();
-    s.job(&id).await;
-    s.f.kube_status.store(503, Ordering::SeqCst);
-    age(&s, &id, 200);
-    s.f.controller.ask_after_jobs().await;
-    assert!(listed(&s, "default").0 >= 200);
-    s.f.kube_status.store(200, Ordering::SeqCst);
-    s.f.controller.ask_after_jobs().await;
-    assert_eq!(listed(&s, "default").0, 0);
-
-    s.f.kube_status.store(503, Ordering::SeqCst);
-    s.f.controller.ask_after_jobs().await;
-    age(&s, &id, 301);
-    s.f.controller.reap(now()).await;
+    let job = s.job(&id).await;
+    for pod in s.f.pods.lock().unwrap().values_mut() {
+        let sent = &mut pod["metadata"]["annotations"][ACTIVE];
+        assert!(now() - sent.as_str().unwrap().parse::<u64>().unwrap() < 5);
+        *sent = json!((now() - 200).to_string());
+    }
+    s.f.restart().await;
+    assert!(matches!(
+        s.f.controller.job(SUBJECT, &job, None).await,
+        Err(Error::NotFound)
+    ));
+    let (idle, ends) = listed(&s, "default");
+    assert!((200..205).contains(&idle));
+    assert_eq!(idle + ends, 300);
+    s.f.controller.reap(now() + 101).await;
     assert!(!is_live(&s, &id));
     s.stop().await;
-}
-
-#[tokio::test]
-async fn a_restart_keeps_the_idle_time_of_the_last_use_whatever_the_use_was() {
-    for last in ["answer", "read", "cancel", "create-or-get", "job"] {
-        let mut s = Stack::new().await;
-        let id = s.f.session();
-        let job = if last == "answer" {
-            None
-        } else {
-            Some(s.job(&id).await)
-        };
-        // Dispatched 310 s ago, 10 s more than the profile lets a VM idle.
-        for pod in s.f.pods.lock().unwrap().values_mut() {
-            pod["metadata"]["annotations"][ACTIVE] = json!((now() - 310).to_string());
-        }
-        *s.line(&id).recorded.lock().await = now() - 310;
-        age(&s, &id, 310);
-        s.jail.job_done.store(last != "job", Ordering::SeqCst);
-        match (last, job) {
-            ("read", Some(job)) => {
-                answer(s.get(format!("/v1/jobs/{job}"), ""))
-                    .await
-                    .assert_status_is_ok();
-            }
-            ("cancel", Some(job)) => {
-                answer(s.delete(format!("/v1/jobs/{job}")))
-                    .await
-                    .assert_status_is_ok();
-            }
-            ("create-or-get", _) => assert!(matches!(
-                s.f.controller
-                    .create(
-                        SUBJECT,
-                        Create {
-                            profile: "travel".into(),
-                            name: None,
-                        },
-                    )
-                    .unwrap(),
-                Created::Existing(..)
-            )),
-            ("answer", _) => {
-                let running = s.command(&id, HELD);
-                until(|| s.ran() == [HELD]).await;
-                for pod in s.f.pods.lock().unwrap().values_mut() {
-                    pod["metadata"]["annotations"][ACTIVE] = json!((now() - 310).to_string());
-                }
-                *s.line(&id).recorded.lock().await = now() - 310;
-                s.gate.add_permits(1);
-                executed(running, HELD).await;
-            }
-            _ => {}
-        }
-        if last == "job" {
-            s.f.controller.sweep().await;
-        } else {
-            crate::Requests {
-                admission: Arc::new(Semaphore::new(1)),
-                reaper_drain: Arc::new(Semaphore::new(1)),
-                controller: Some(Arc::clone(&s.f.controller)),
-                rollups: Arc::new(Mutex::new(crate::RequestRollups::new(
-                    crate::Origin::Controller,
-                ))),
-            }
-            .drain()
-            .await
-            .unwrap();
-        }
-        s.f.restart().await;
-        s.f.controller.reap(now()).await;
-        assert!(is_live(&s, &id), "{last}");
-        assert!(listed(&s, "default").0 < 5, "{last}");
-        let patches = s.f.patches.load(Ordering::SeqCst);
-        s.f.controller.record_activity().await;
-        s.f.controller.record_activity().await;
-        assert!(
-            s.f.patches.load(Ordering::SeqCst) <= patches + 1,
-            "an unused VM's time is written at most once"
-        );
-        s.stop().await;
-    }
 }

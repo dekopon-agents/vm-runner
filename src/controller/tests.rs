@@ -10,6 +10,7 @@ type Mock = tower_test::mock::Handle<
 fn config() -> Arc<Config> {
     let mut config: Config =
         serde_yaml_ng::from_str(include_str!("../../examples/vm-runner.yaml")).unwrap();
+    config.profiles.0[0].1.idle_seconds = 300;
     config.jails = Some(
         serde_json::from_value(json!({
             "namespace":"jails", "image":"runner@sha256:abc", "imageCacheHostPath":"/images",
@@ -61,13 +62,7 @@ pub(crate) async fn setup(items: Vec<Value>) -> (Controller, Mock) {
             json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":items})
         )
     );
-    (settled(controller.unwrap()), mock)
-}
-pub(crate) fn settled(controller: Controller) -> Controller {
-    Controller {
-        settled_at: tokio::time::Instant::now(),
-        ..controller
-    }
+    (controller.unwrap(), mock)
 }
 fn create(profile: &str, name: Option<&str>) -> Create {
     Create {

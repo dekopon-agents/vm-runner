@@ -54,6 +54,7 @@ impl Stack {
                     "/files" if request.method() == poem::http::Method::PUT => {
                         gate.acquire().await.unwrap().forget();
                         let body = request.take_body().into_bytes().await;
+                        assert_ne!(request.uri().query(), Some("path=lost"), "the jail dies");
                         match body {
                             Ok(_) => StatusCode::NO_CONTENT.into_response(),
                             Err(_) => StatusCode::BAD_GATEWAY.into_response(),
@@ -312,11 +313,6 @@ async fn a_caller_that_hangs_up_during_a_start_frees_the_line_and_the_next_comma
     executed(next, "next").await;
     assert_eq!(s.ran(), ["next"]);
     assert_eq!(s.f.captured.lock().unwrap().len(), 2, "one pod, one Secret");
-    assert_eq!(
-        s.f.patches.load(Ordering::SeqCst),
-        1,
-        "only the command that ran refreshes the VM's activity"
-    );
     assert!(trace.lane_wait_ms() >= HELD_MS);
     tokio::time::timeout(Duration::from_secs(5), s.f.controller.flights.drain())
         .await
@@ -348,25 +344,20 @@ async fn a_close_during_a_pod_create_waits_for_it_and_leaves_no_pod_behind() {
 
 #[tokio::test]
 async fn a_close_deletes_a_warm_vm_while_the_next_commands_kubernetes_call_is_stalled() {
-    for call in ["GET", "PATCH"] {
-        let s = Stack::new().await;
-        executed(s.command(VM, "first"), "first").await;
-        *s.f.kube_stall.lock().unwrap() = Some((call, "pods"));
-        let stalled = s.command(VM, "stalled");
-        until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
+    let s = Stack::new().await;
+    executed(s.command(VM, "first"), "first").await;
+    *s.f.kube_stall.lock().unwrap() = Some(("GET", "pods"));
+    let stalled = s.command(VM, "stalled");
+    until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
 
-        answer(s.close(VM))
-            .await
-            .assert_status(StatusCode::NO_CONTENT);
-        assert!(s.f.pods.lock().unwrap().is_empty(), "{call}");
-        assert!(s.f.controller.sessions.lock().unwrap().is_empty());
-        match call {
-            "GET" => refused_with(stalled, "boot_failure").await,
-            _ => refused_with(stalled, "vm_ended").await,
-        }
-        assert_eq!(s.ran(), ["first"]);
-        s.stop().await;
-    }
+    answer(s.close(VM))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    assert!(s.f.pods.lock().unwrap().is_empty());
+    assert!(s.f.controller.sessions.lock().unwrap().is_empty());
+    refused_with(stalled, "boot_failure").await;
+    assert_eq!(s.ran(), ["first"]);
+    s.stop().await;
 }
 
 #[tokio::test]
@@ -393,19 +384,6 @@ async fn a_close_interrupts_a_start_at_its_secret_create_and_does_not_wait_for_a
         assert!(s.ran().is_empty());
         s.stop().await;
     }
-}
-
-#[tokio::test]
-async fn a_caller_that_hangs_up_while_its_vms_activity_update_is_stalled_frees_the_line() {
-    let s = Stack::new().await;
-    executed(s.command(VM, "boot"), "boot").await;
-    *s.f.kube_stall.lock().unwrap() = Some(("PATCH", "pods"));
-    let gone = s.command(VM, "gone");
-    until(|| s.f.kube_stall.lock().unwrap().is_none()).await;
-    gone.abort();
-    executed(s.command(VM, "next"), "next").await;
-    assert_eq!(s.ran(), ["boot", "next"]);
-    s.stop().await;
 }
 
 #[tokio::test]
@@ -513,6 +491,24 @@ async fn copies_run_beside_a_command_and_the_fifth_is_refused_until_one_of_the_f
         copy.assert_text("abcdef").await;
     }
     until(|| line.free_copies() == COPIES).await;
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_copy_in_whose_jail_dies_after_the_last_byte_answers_unknown_and_never_not_executed() {
+    let s = Stack::new().await;
+    s.gate.add_permits(1);
+    let lost = s
+        .client
+        .put(format!("/v1/sessions/{VM}/files/lost"))
+        .header("Content-Length", 6)
+        .body("abcdef")
+        .send()
+        .await;
+    lost.assert_status(StatusCode::BAD_GATEWAY);
+    lost.assert_json(json!({"outcome":"unknown","message":
+        "the VM did not confirm the copy (jail transport failed (timeout=false, connect=false)); look at the file before you send it again"}))
+        .await;
     s.stop().await;
 }
 
@@ -678,23 +674,42 @@ async fn a_command_whose_limit_passes_behind_another_says_the_vm_is_still_busy_a
 }
 
 #[tokio::test]
-async fn after_a_restart_the_same_name_in_two_profiles_is_still_two_vms_and_idle_time_goes_on() {
+async fn after_a_restart_the_same_name_in_two_profiles_is_still_two_vms() {
     let mut s = Stack::new().await;
     executed(s.command("travel.a", "small"), "small").await;
     executed(s.command("big.a", "big"), "big").await;
-    for pod in s.f.pods.lock().unwrap().values_mut() {
-        let sent = &mut pod["metadata"]["annotations"][ACTIVE];
-        assert!(now() - sent.as_str().unwrap().parse::<u64>().unwrap() < 5);
-        *sent = json!((now() - 200).to_string());
-    }
     let ids = [s.id("travel.a"), s.id("big.a")];
     s.f.restart().await;
     assert_eq!(s.f.controller.list(SUBJECT).sessions.len(), 2);
     for (vm, id) in ["travel.a", "big.a"].iter().zip(&ids) {
         let session = s.f.controller.current(&s.id(vm)).unwrap();
         assert_eq!(session.body.session_id, *id);
-        assert!((200..205).contains(&session.idle(now())));
     }
     assert_eq!(s.f.pods.lock().unwrap().len(), 2);
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_starts_idle_time_again_so_a_vm_never_goes_early_and_its_age_goes_on() {
+    let mut s = Stack::new().await;
+    executed(s.command(VM, "recorded"), "recorded").await;
+    // The VM started, and its command was sent, 205 seconds before the restart.
+    for pod in s.f.pods.lock().unwrap().values_mut() {
+        for (name, at) in pod["metadata"]["annotations"].as_object_mut().unwrap() {
+            if ["vm-runner/created", "vm-runner/active"].contains(&name.as_str()) {
+                *at = json!((now() - 205).to_string());
+            }
+        }
+    }
+    s.f.restart().await;
+    let key = s.id(VM);
+    let set_idle = |sessions: &mut HashMap<String, Session>| {
+        sessions.get_mut(&key).unwrap().lifetime.idle = 60;
+    };
+    set_idle(&mut s.f.controller.sessions.lock().unwrap());
+    s.f.controller.reap(now()).await;
+    let session = s.f.controller.current(&key).unwrap();
+    assert!(now() - session.created >= 205);
+    s.goes_sixty_seconds_after_its_last_use(&key).await;
     s.stop().await;
 }

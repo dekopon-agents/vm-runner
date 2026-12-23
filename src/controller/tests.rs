@@ -39,7 +39,7 @@ pub(crate) fn pod() -> Value {
         "name":"jail-rebuilt", "creationTimestamp":"2026-09-25T00:00:00Z",
         "labels":{"vm-runner/session":"019591f2-439b-7000-8000-000000000001", "vm-runner/profile":"travel",
         "vm-runner/subject-hash":subject_hash("system:serviceaccount:dekopon:default")},
-        "annotations":{"vm-runner/subject":"system:serviceaccount:dekopon:default", "vm-runner/name":"default", "vm-runner/created":"100", "vm-runner/active":"200"}
+        "annotations":{"vm-runner/subject":"system:serviceaccount:dekopon:default", "vm-runner/name":"default", "vm-runner/created":"100"}
     }, "spec":{"containers":[{"name":"jail", "image":"runner@sha256:abc", "resources":{"limits":{"memory":"1152Mi"}}}]},
     "status":{"phase":"Running", "podIP":"127.0.0.1"}})
 }
@@ -62,7 +62,12 @@ pub(crate) async fn setup(items: Vec<Value>) -> (Controller, Mock) {
             json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":items})
         )
     );
-    (controller.unwrap(), mock)
+    let controller = controller.unwrap();
+    // The clock these tests hand the reaper starts at 0.
+    for session in controller.sessions.lock().unwrap().values_mut() {
+        session.active = 200;
+    }
+    (controller, mock)
 }
 impl Controller {
     // What a command does before it starts anything; the key of the VM's entry.
@@ -1501,9 +1506,10 @@ fn a_copy_may_carry_64_mebibytes_unless_the_operator_says_otherwise_and_never_no
 
 #[tokio::test]
 async fn maximum_lifetime_reaps_even_an_active_session() {
-    let mut active = pod();
-    active["metadata"]["annotations"]["vm-runner/active"] = json!("1899");
-    let (controller, mut mock) = setup(vec![active]).await;
+    let (controller, mut mock) = setup(vec![pod()]).await;
+    for session in controller.sessions.lock().unwrap().values_mut() {
+        session.active = 1899;
+    }
     tokio::join!(controller.reap(1900), async {
         reply(&mut mock, "GET", POD_PATH, pod()).await;
         reply(&mut mock, "DELETE", POD_PATH, pod()).await;

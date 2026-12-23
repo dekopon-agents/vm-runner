@@ -395,6 +395,46 @@ async fn a_guest_too_old_to_copy_says_so_and_still_runs_commands() {
     stack.close().await;
 }
 
+// Takes every byte of a copy in and hangs up, and offers one byte more than a copy may have.
+async fn unsound_agent(listener: tokio::net::UnixListener, _home: std::path::PathBuf) {
+    let mut offers = Vec::new();
+    loop {
+        let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
+        let answer = if frame["op"] == "files.write" {
+            json!({"outcome":"ready"})
+        } else {
+            let bytes = frame["maxBytes"].as_u64().unwrap() + 1;
+            json!({"outcome":"file","bytes":bytes,"sha256":"a".repeat(64)})
+        };
+        guest::write_frame(&mut stream, &answer).await.unwrap();
+        if let Some(bytes) = frame["bytes"].as_u64() {
+            let mut sent = vec![0; usize::try_from(bytes).unwrap()];
+            stream.read_exact(&mut sent).await.unwrap();
+        } else {
+            offers.push(stream);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_copy_in_the_guest_never_confirmed_answers_unknown_and_a_file_it_oversizes_is_refused() {
+    let stack = Stack::with_guest(1, unsound_agent).await;
+    let (status, body) = stack.put("file", b"abc".to_vec()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["outcome"], "unknown");
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("the VM did not confirm the copy (guest frame: ")
+            && message.ends_with("); look at the file before you send it again"),
+        "{message}"
+    );
+    let (status, body) = stack.get("file").await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["bytes"], 1024 * 1024 + 1);
+    assert_eq!(body["maxBytes"], 1024 * 1024);
+    stack.close().await;
+}
+
 #[tokio::test]
 async fn stopping_the_jail_ends_its_command_and_the_caller_is_told_it_may_have_run() {
     let stack = Stack::new().await;

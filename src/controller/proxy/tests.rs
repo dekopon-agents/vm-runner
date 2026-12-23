@@ -28,7 +28,6 @@ pub(crate) struct Fixture {
     kube_stall: Arc<Mutex<Option<(&'static str, &'static str)>>>,
     kube_status: Arc<AtomicUsize>,
     health_status: Arc<AtomicUsize>,
-    patches: Arc<AtomicUsize>,
     pod_status: Arc<Mutex<Option<Value>>>,
 }
 impl Fixture {
@@ -80,8 +79,6 @@ impl Fixture {
         let stalls = Arc::clone(&kube_stall);
         let kube_status = Arc::new(AtomicUsize::new(200));
         let kube_code = Arc::clone(&kube_status);
-        let patches = Arc::new(AtomicUsize::new(0));
-        let patch_count = Arc::clone(&patches);
         let pod_status = Arc::new(Mutex::new(None::<Value>));
         let current_status = Arc::clone(&pod_status);
         let pods = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
@@ -96,7 +93,6 @@ impl Fixture {
                 let started = Arc::clone(&started);
                 let kube_code = Arc::clone(&kube_code);
                 let stalls = Arc::clone(&stalls);
-                let patch_count = Arc::clone(&patch_count);
                 let current_status = Arc::clone(&current_status);
                 let cluster = Arc::clone(&cluster);
                 let waiting_for_a_node = Arc::clone(&waiting_for_a_node);
@@ -164,12 +160,6 @@ impl Fixture {
                                         pod["status"] = json!({"phase":"Pending"});
                                     }
                                     pod
-                                }
-                                ("PATCH", Some(pod)) => {
-                                    patch_count.fetch_add(1, Ordering::SeqCst);
-                                    let patch: Value = serde_json::from_slice(&body).unwrap();
-                                    pod["metadata"]["annotations"][super::super::ACTIVE] = patch["metadata"]["annotations"][super::super::ACTIVE].clone();
-                                    pod.clone()
                                 }
                                 ("DELETE", Some(_)) => cluster.remove(&name).unwrap(),
                                 _ => panic!("unexpected Kubernetes method"),
@@ -254,7 +244,6 @@ impl Fixture {
             kube_stall,
             kube_status,
             health_status,
-            patches,
             pod_status,
         }
     }

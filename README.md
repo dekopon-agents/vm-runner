@@ -77,9 +77,9 @@ Every ten seconds the reaper deletes pods and reservations exceeding the profile
 lifetime. Both lifetimes must be at least 60 seconds, and at most the 2147483647 that Kubernetes
 allows a pod. A VM is in use while a command or a copy runs or it is starting, and its idle time
 counts from the end of the last one. A start whose caller has left still counts until it is over.
-After a restart, idle time counts from when the last command or copy was sent, the time written to
-the pod. Each pod also carries `activeDeadlineSeconds`, the profile's `maxSeconds`, so Kubernetes
-ends it if no runner does. An adopted pod keeps the deadline it was created with if that is the
+A restart of the controller starts every VM's idle time again, so none goes early, and leaves its
+age as it was. Each pod also carries `activeDeadlineSeconds`, the profile's `maxSeconds`, so
+Kubernetes ends it if no runner does. An adopted pod keeps the deadline it was created with if that is the
 shorter. Terminating pods still count against the budget until Kubernetes confirms they are gone,
 but no request reaches them. Kubernetes cleanup errors are logged and retried without blocking API
 admission; connect/read timeouts are 5/15 seconds.
@@ -175,7 +175,8 @@ it. Start a program that must outlive its command with `setsid`: `setsid -f serv
 A caller that disconnects or half-closes ends its command, or keeps it from being sent after a
 start, which itself goes on. The VM and its files stay, and the next command runs.
 
-What did not run says why, and what to do, in `message`:
+What did not run says why, and what to do, in `message`, or in `preconditions` for
+`precondition_failed`:
 
 | Status | `reason` | When |
 |---|---|---|
@@ -210,9 +211,9 @@ starts with a slash is absolute, and any other is relative to `/home/jail`: `fil
 `files/%2Fartifacts%2Fcheckout.mp4`. `files/%2Fhome%2Fjail` lists the home directory. The guest user's
 own permissions decide what can be read and written, links included.
 
-`PUT` needs a `Content-Length` and answers 204. It writes beside the target and renames, so a copy
-that breaks off leaves the old file, and it keeps the mode of a file it replaces. The directory must
-exist. `GET` of a file streams it with `Content-Length` and a `sha256` header. `GET` of a directory
+`PUT` needs a `Content-Length`, unless it has no body and so writes an empty file, and answers 204.
+It writes beside the target and renames, so a copy that breaks off leaves the old file, and it keeps
+the mode of a file it replaces. The directory must exist. `GET` of a file streams it with `Content-Length` and a `sha256` header. `GET` of a directory
 answers `{"entries":[{"name":"cart.csv","type":"file","bytes":120}]}`, where `type` is `file`,
 `directory`, `link` or `other`.
 
@@ -226,15 +227,18 @@ has the same shape as a command's:
 | 400 | `not_a_file`, `directory_too_large` | a device or pipe, or `PUT` to a directory; a listing over 1 MiB |
 | 403 | `forbidden` | the guest user may not read or write there |
 | 404 | `not_found`, `not_running` | no such path; or no such VM to copy out of |
-| 409 | `needs_command` | the VM needs a login to start |
-| 411 | `length_required` | `PUT` without `Content-Length` |
+| 409 | `needs_command`, `precondition_failed` | the VM needs a login to start, or did not get it |
+| 411 | `length_required` | a `PUT` with a body and no `Content-Length` |
 | 413 | `file_too_large` | over `jails.maxFileMiB`, with `bytes` and `maxBytes`; refused before any byte moves |
 | 501 | `guest_too_old` | the profile's guest image has no copy support; commands still run |
-| 502 | `copy_failed` | the copy broke off |
-| 503, 504 | `too_many_waiting`, `still_starting` | four copies already run; the start took 240 seconds |
+| 502 | `copy_failed`, `boot_failure`, `runner_failed` | the copy broke off, the VM did not start, or the runner, the jail or Kubernetes failed |
+| 503 | `too_many_waiting`, `vm_ended`, `unavailable` | four copies already run; the VM was closed; no jails are configured |
+| 504 | `still_starting` | the start took 240 seconds |
 | 507 | `disk_full` | the VM's disk is full |
 
-`bad_name`, `bad_profile` and `quota` answer 400 as for a command.
+`bad_name`, `bad_profile` and `quota` answer 400 as for a command. `{"outcome":"unknown","message":…}`
+with 502 means a `PUT` was sent and nothing confirmed it: the file is the old one or the new one, so
+look before sending it again.
 
 ### When a VM does not start
 
@@ -287,7 +291,7 @@ records only that it was unused.
 A refusal ends the session. HTTP 200 carries every failure at the failing stage, for example
 
 ```json
-{"outcome":"not_executed","reason":"precondition_failed","preconditions":[{"name":"site","kind":"jwt","stage":"verify","code":"missing","retryable":false}],"truncated":false}
+{"outcome":"not_executed","reason":"precondition_failed","preconditions":[{"name":"site","kind":"jwt","stage":"verify","code":"missing","retryable":false}]}
 ```
 
 Fix `missing`, `wrong_kind`, `oversize`, `malformed`, `duplicate` and `undeclared` in the supplied
@@ -342,7 +346,7 @@ an unknown field, or two tokens for one host and path. There is no `x-dekopon-eg
 
 Deployment also requires a C7-capable `jails.image`, the `vm-runner-jail` service account,
 `smarter-devices/kvm` and `smarter-devices/net_tun` device resources, a writable node image cache, and controller RBAC for pod
-get/list/create/patch/delete and Secret create. Nodes must permit the pod's namespaced
+get/list/create/delete and Secret create. Nodes must permit the pod's namespaced
 IP-forwarding/rp-filter sysctls. Low-port binding uses `ip_unprivileged_port_start=0`, not an
 extra capability. Pods drop ALL capabilities and add only NET_ADMIN/SETUID/SETGID, with
 fsGroup 1000. An owned Secret contains selected profile/shape/telemetry configuration;
@@ -350,7 +354,10 @@ the controller token itself is never copied into the pod. Project `jails.tokenFi
 `controllerAudience`; it is reread on every C7 request. Jail readiness uses TCP plus an
 authenticated health check. The 60-second boot window starts at successful init completion,
 not pod creation. The controller holds at most 256 commands and copies and 128 closes in flight; more wait to be
-admitted. Health, whoami and the list of VMs are admitted apart from these. Credential volumes declare mode 0400.
+admitted. A copy out leaves that count when its first byte is sent, and stays one of its VM's four.
+A controller told to stop lets requests finish for 30 seconds, then drops their connections, which
+ends their commands, so replace it when no long command runs.
+Health, whoami and the list of VMs are admitted apart from these. Credential volumes declare mode 0400.
 The jail root filesystem is read-only; runtime files use emptyDir, with a separate 16 MiB
 console volume. Pods have a 60-second termination grace period and request
 `smarter-devices/kvm` and `smarter-devices/net_tun`.

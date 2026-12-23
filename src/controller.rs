@@ -22,7 +22,6 @@ const SUBJECT: &str = "vm-runner/subject";
 const SUBJECT_HASH: &str = "vm-runner/subject-hash";
 const NAME: &str = "vm-runner/name";
 const CREATED: &str = "vm-runner/created";
-const ACTIVE: &str = "vm-runner/active";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_POLL: Duration = Duration::from_millis(250);
 const CLOSE_GRACE_SECONDS: u32 = 1;

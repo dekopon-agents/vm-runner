@@ -53,6 +53,8 @@ pub(crate) enum Refused {
     DiskFull,
     #[error("the copy failed in the VM ({error}); send it again")]
     CopyFailed { error: String },
+    #[error("the VM did not confirm the copy ({error}); look at the file before you send it again")]
+    Unconfirmed { error: String },
     #[error("the guest image is too old to copy files; its operator has to update it")]
     // What an agent without the copy operations answers.
     #[serde(rename = "invalid_request")]
@@ -68,6 +70,7 @@ impl Refused {
             Self::DirectoryTooLarge => "directory_too_large",
             Self::DiskFull => "disk_full",
             Self::CopyFailed { .. } => "copy_failed",
+            Self::Unconfirmed { .. } => "unconfirmed",
             Self::GuestTooOld => "guest_too_old",
         }
     }
@@ -78,7 +81,7 @@ impl Refused {
             Self::NotAFile | Self::DirectoryTooLarge => StatusCode::BAD_REQUEST,
             Self::FileTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::DiskFull => StatusCode::INSUFFICIENT_STORAGE,
-            Self::CopyFailed { .. } => StatusCode::BAD_GATEWAY,
+            Self::CopyFailed { .. } | Self::Unconfirmed { .. } => StatusCode::BAD_GATEWAY,
             Self::GuestTooOld => StatusCode::NOT_IMPLEMENTED,
         }
     }

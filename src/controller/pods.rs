@@ -1,13 +1,13 @@
 use super::*;
-use super::{line::Starting, proxy::Error};
+use super::{
+    line::Starting,
+    proxy::{Error, Use},
+};
 use crate::{
     config::Requirements,
     preconditions::{self, Stage},
 };
-use kube::{
-    Resource,
-    api::{Patch, PatchParams, PostParams},
-};
+use kube::{Resource, api::PostParams};
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -193,10 +193,9 @@ fn memory_limit(pod: &Pod) -> Option<u64> {
 pub(super) fn recover(config: &Config, pod: &Pod, pod_name: &str) -> Session {
     let label = |key| pod.metadata.labels.as_ref().and_then(|l| l.get(key));
     let annotation = |key| pod.metadata.annotations.as_ref().and_then(|a| a.get(key));
-    let seconds = |key| annotation(key).and_then(|value| value.parse::<u64>().ok());
     let id = label(SESSION).cloned().unwrap_or_default();
     let name = annotation(NAME);
-    let (created, active) = (seconds(CREATED), seconds(ACTIVE));
+    let created = annotation(CREATED).and_then(|value| value.parse::<u64>().ok());
     let profile = label(PROFILE).and_then(|name| config.profiles.get(name));
     let subject =
         annotation(SUBJECT).filter(|subject| label(SUBJECT_HASH) == Some(&subject_hash(subject)));
@@ -207,7 +206,6 @@ pub(super) fn recover(config: &Config, pod: &Pod, pod_name: &str) -> Session {
     );
     let unadoptable = if !name.is_some_and(|name| valid_name(name))
         || created.is_none()
-        || active.is_none()
         || annotation(SUBJECT).is_none()
         || pod.metadata.creation_timestamp.is_none()
         || !uuid::Uuid::parse_str(&id).is_ok_and(|id| id.get_version_num() == 7)
@@ -244,7 +242,6 @@ pub(super) fn recover(config: &Config, pod: &Pod, pod_name: &str) -> Session {
         session.lifetime.max = session.lifetime.max.min(deadline.unsigned_abs());
     }
     session.created = created.map_or(session.created, |at| at.min(session.created));
-    session.active = active.map_or(session.active, |at| at.min(session.active));
     session.pod = Some(pod_name.into());
     session.cause = unadoptable.map(Unadoptable::label);
     if terminal_pod(pod) {
@@ -290,26 +287,18 @@ impl Controller {
             std::net::SocketAddr::new(ip, self.jail_port)
         ))?))
     }
-    pub(super) async fn target(&self, key: &str) -> Result<url::Url, Error> {
-        let name = self.current(key)?.pod.ok_or(Error::Ended)?;
-        let pod = self
-            .pods
-            .patch(
-                &name,
-                &PatchParams::default(),
-                &Patch::Merge(json!({"metadata":{"annotations":{ACTIVE:now().to_string()}}})),
-            )
-            .await?;
-        // The session may have retired during the patch.
-        self.current(key)?;
-        self.address(&pod)?.ok_or(Error::Boot("jail not ready"))
-    }
     #[cfg(test)]
     pub(super) async fn boot(&self, key: &str, session: &Session) -> Result<url::Url, Error> {
         let (_connected, caller) = crate::caller::Caller::connect();
         let (_turn, starting) = session.line.command(&caller).await?;
-        self.boot_with(key, session, &hyper::HeaderMap::new(), starting)
-            .await
+        self.boot_with(
+            key,
+            session,
+            &hyper::HeaderMap::new(),
+            Use::Command,
+            starting,
+        )
+        .await
     }
 
     async fn deliver(
@@ -356,6 +345,7 @@ impl Controller {
         key: &str,
         session: &Session,
         headers: &hyper::HeaderMap,
+        purpose: Use,
         // A reap or close may retire this entry, but cannot free it until this is dropped.
         starting: Starting,
     ) -> Result<url::Url, Error> {
@@ -478,6 +468,10 @@ impl Controller {
                                     return Ok(address);
                                 }
                                 Health::Starting => {}
+                                // Only a command brings the login, and this VM can still wait for one.
+                                Health::Awaiting if !matches!(purpose, Use::Command) => {
+                                    return Err(Error::NeedsCommand);
+                                }
                                 Health::Awaiting => {
                                     boot_window(&pod, fetch_seconds, now())?;
                                     if matches!(delivery, Delivery::Recovered) {
@@ -689,7 +683,7 @@ impl Controller {
         }
         let mut pod = json!({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":name,
             "labels":{SESSION:session.body.session_id, PROFILE:session.body.profile,SUBJECT_HASH:hash},
-            "annotations":{SUBJECT:caller, NAME:session.body.name, CREATED:session.created.to_string(), ACTIVE:now().to_string()}},
+            "annotations":{SUBJECT:caller, NAME:session.body.name, CREATED:session.created.to_string()}},
             "spec":{"restartPolicy":"Never", "activeDeadlineSeconds":profile.max_seconds, "terminationGracePeriodSeconds":60, "serviceAccountName":"vm-runner-jail", "automountServiceAccountToken":false,
                 "securityContext":{"fsGroup":1000, "seccompProfile":{"type":"RuntimeDefault"}, "sysctls":[
                     {"name":"net.ipv4.ip_forward","value":"0"}, {"name":"net.ipv4.ip_unprivileged_port_start","value":"0"}, {"name":"net.ipv4.conf.all.rp_filter","value":"1"}, {"name":"net.ipv4.conf.default.rp_filter","value":"1"}]},

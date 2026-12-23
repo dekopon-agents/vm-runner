@@ -53,9 +53,9 @@ async fn refusal(response: reqwest::Response) -> Error {
         Err(_not_a_refusal) => Error::Status(status),
     }
 }
-fn broke_off(error: Error) -> Error {
+fn unconfirmed(error: Error) -> Error {
     match error {
-        Error::Http { connect: false, .. } => files::Refused::CopyFailed {
+        Error::Http { connect: false, .. } => files::Refused::Unconfirmed {
             error: error.to_string(),
         }
         .into(),
@@ -131,6 +131,9 @@ impl Controller {
             .map_err(|_not_text| Error::Protocol)?
             .to_owned();
         let bytes = files::content_length(response.headers()).ok_or(Error::Protocol)?;
+        if bytes > max_bytes {
+            return Err(files::Refused::FileTooLarge { bytes, max_bytes }.into());
+        }
         // Body polling does no tracing: synchronous span export stays on the admitted request worker.
         let body = poem::Body::from_bytes_stream(futures_util::stream::try_unfold(
             (response, copying),
@@ -172,7 +175,7 @@ impl Controller {
             .body(reqwest::Body::wrap(body))
             .send()
             .await
-            .map_err(|error| broke_off(error.into()))?;
+            .map_err(|error| unconfirmed(error.into()))?;
         match response.status().as_u16() {
             204 => Ok(()),
             _ => Err(refusal(response).await),

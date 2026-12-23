@@ -209,9 +209,11 @@ enum VmRefusal {
 impl From<Error> for VmRefusal {
     fn from(error: Error) -> Self {
         match error {
-            Error::Unknown(_) => Self::Unknown(Unknown {
-                message: error.to_string(),
-            }),
+            Error::Unknown(_) | Error::Copy(files::Refused::Unconfirmed { .. }) => {
+                Self::Unknown(Unknown {
+                    message: error.to_string(),
+                })
+            }
             error => Self::NotExecuted(error.not_executed()),
         }
     }
@@ -446,6 +448,7 @@ impl Controller {
         }
         let controller = Arc::clone(self);
         let vm = Arc::clone(&request.vm);
+        let purpose = request.purpose;
         let permit = Arc::clone(&request.admitted.permit);
         let headers = headers.clone();
         let runtime = tokio::runtime::Handle::current();
@@ -458,7 +461,7 @@ impl Controller {
             tracing::dispatcher::with_default(&dispatch, || {
                 runtime.block_on(
                     controller
-                        .boot_with(&vm.key, &session, &headers, starting)
+                        .boot_with(&vm.key, &session, &headers, purpose, starting)
                         .instrument(span),
                 )
             })
@@ -473,12 +476,12 @@ impl Controller {
             "vm_runner.exec.boot_wait_ms",
             if cold { millis(began.elapsed()) } else { 0 },
         );
-        started?;
+        let address = started?;
         tokio::select! {
             biased;
             () = request.caller.disconnected() => Err(Error::HungUp),
             () = request.vm.line.retired() => Err(Error::Ended),
-            address = self.target(&request.vm.key) => address,
+            () = std::future::ready(()) => Ok(address),
         }
     }
     async fn exec(
@@ -563,7 +566,7 @@ fn controller(state: &crate::State) -> Result<&Arc<Controller>, Error> {
 fn failed(error: &Error) {
     let span = tracing::Span::current();
     let outcome = match error {
-        Error::Unknown(_) => "unknown",
+        Error::Unknown(_) | Error::Copy(files::Refused::Unconfirmed { .. }) => "unknown",
         error if error.status() == StatusCode::BAD_REQUEST => "not-executed",
         _ => "failed",
     };

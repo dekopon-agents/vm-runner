@@ -303,7 +303,6 @@ async fn preconditions_that_age_during_fetch_or_fail_delivery_retire_without_exe
         assert_eq!(lines.matches(code).count(), failures.len());
         assert_eq!(posts.load(Ordering::SeqCst), usize::from(!slow));
         assert_eq!(f.captured.lock().unwrap().len(), 2);
-        assert_eq!(f.patches.load(Ordering::SeqCst), 0);
         assert!(f.controller.current(&session).is_err());
         f.tasks.shutdown().await;
     }
@@ -485,6 +484,86 @@ async fn a_copy_in_that_would_need_a_login_to_start_its_vm_starts_nothing_and_na
         );
         assert!(f.captured.lock().unwrap().is_empty());
     }
+    f.tasks.shutdown().await;
+    auth.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_copy_to_a_vm_that_waits_for_its_login_keeps_the_vm_and_a_command_then_starts_it() {
+    let mut auth = crate::tests::Fixture::new().await;
+    let mut claims = auth.claims();
+    claims["sub"] = json!("system:serviceaccount:runner:controller");
+    claims["aud"] = json!(["vm-runner-jail"]);
+    let id = Arc::new(OnceLock::<String>::new());
+    let session = Arc::clone(&id);
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&delivered);
+    let jail = poem::endpoint::make(move |request: poem::Request| {
+        let session = session.get().unwrap().clone();
+        let response = match request.uri().path() {
+            "/healthz" if count.load(Ordering::SeqCst) == 0 => poem::Response::builder()
+                .header(SESSION, session)
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(WAITING),
+            "/healthz" => poem::Response::builder().header(SESSION, session).body("ok"),
+            "/preconditions" => {
+                count.fetch_add(1, Ordering::SeqCst);
+                ().into_response()
+            }
+            "/exec" => poem::web::Json(json!({"outcome":"executed","exitCode":0,"stdout":"","stderr":"","truncated":false,"timedOut":false})).into_response(),
+            path => panic!("unexpected jail request: {path}"),
+        };
+        async move { response }
+    });
+    let mut f = Fixture::with_jail(
+        jail.map_to_response().boxed(),
+        auth.token(&claims, "ec"),
+        auth.config.auth.clone(),
+    )
+    .await;
+    configure(&mut f);
+    let key = f.reserved("default");
+    id.set(key).unwrap();
+    let expiry = now() + 180;
+    let login = header(&json!([entry("one", expiry), entry("two", expiry)]));
+    let bearer = format!("Bearer {}", auth.token(&auth.claims(), "ec"));
+    let client = TestClient::new(f.api_endpoint(&auth).await)
+        .default_header("Authorization", bearer.clone());
+    let command = async |client: &TestClient<_>| {
+        let sent = client
+            .post(format!("/v1/sessions/{VM}/exec"))
+            .header(HEADER, &login);
+        let response = sent.body_json(&exec()).send().await;
+        response.assert_status_is_ok();
+        response
+            .json()
+            .await
+            .value()
+            .object()
+            .get("outcome")
+            .assert_string("executed");
+    };
+    command(&client).await;
+    f.restart().await;
+    delivered.store(0, Ordering::SeqCst);
+    let client =
+        TestClient::new(f.api_endpoint(&auth).await).default_header("Authorization", bearer);
+    let path = format!("/v1/sessions/{VM}/files/cart.csv");
+    for copy in [
+        client.get(&path),
+        client.put(&path).header("Content-Length", 4).body("cart"),
+    ] {
+        let refused = copy.send().await;
+        refused.assert_status(StatusCode::CONFLICT);
+        refused
+            .assert_json(json!({"outcome":"not_executed","reason":"needs_command",
+                "message":"this VM needs a login to start and a copy cannot carry one; run a command in it first, then copy"}))
+            .await;
+    }
+    assert_eq!(delivered.load(Ordering::SeqCst), 0);
+    command(&client).await;
+    assert_eq!(delivered.load(Ordering::SeqCst), 1);
+    assert_eq!(f.captured.lock().unwrap().len(), 2, "one pod, one Secret");
     f.tasks.shutdown().await;
     auth.tasks.shutdown().await;
 }

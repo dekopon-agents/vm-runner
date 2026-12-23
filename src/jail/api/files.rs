@@ -106,7 +106,11 @@ impl Api {
             tokio::io::copy(&mut body.0.into_async_read(), &mut guest)
                 .await
                 .map_err(client::Error::Io)?;
-            match client::reply(&mut guest).await? {
+            // The guest has every byte by now, so it may have replaced the file.
+            let confirmed = client::reply(&mut guest).await;
+            match confirmed.map_err(|error| Refused::Unconfirmed {
+                error: error.to_string(),
+            })? {
                 CopyReply::Written => Ok(Received::Written),
                 CopyReply::NotExecuted(refused) => Err(refused),
                 _ => Err(client::Error::Copy.into()),

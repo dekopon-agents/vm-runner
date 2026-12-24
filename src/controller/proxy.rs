@@ -20,8 +20,8 @@ pub(super) enum Error {
         "name a VM {{profile}}.{{name}}, such as small.build-1; a name is a-z, 0-9 and -, at most 63 long"
     )]
     BadName,
-    #[error("no profile here is named {0:?}; put one the operator configured before the dot")]
-    BadProfile(String),
+    #[error("no profile here is named {asked:?}; there {}", are(.known))]
+    BadProfile { asked: String, known: Vec<String> },
     #[error("{}", .0.message)]
     Quota(budget::Full),
     #[error(
@@ -91,6 +91,13 @@ pub(super) enum Error {
     #[error("invalid pod URL")]
     Url(#[from] url::ParseError),
 }
+fn are(names: &[String]) -> String {
+    match names {
+        [] => "are none".into(),
+        [only] => format!("is {only}"),
+        [first @ .., last] => format!("are {} and {last}", first.join(", ")),
+    }
+}
 impl From<kube::Error> for Error {
     fn from(error: kube::Error) -> Self {
         Self::Kubernetes(match error {
@@ -125,7 +132,7 @@ impl From<reqwest::Error> for Error {
 impl Error {
     fn status(&self) -> StatusCode {
         match self {
-            Self::Invalid(_) | Self::BadName | Self::BadProfile(_) | Self::Quota(_) => {
+            Self::Invalid(_) | Self::BadName | Self::BadProfile { .. } | Self::Quota(_) => {
                 StatusCode::BAD_REQUEST
             }
             Self::NotRunning => StatusCode::NOT_FOUND,
@@ -146,7 +153,7 @@ impl Error {
         match self {
             Self::Invalid(_) => "invalid_request",
             Self::BadName => "bad_name",
-            Self::BadProfile(_) => "bad_profile",
+            Self::BadProfile { .. } => "bad_profile",
             Self::Quota(_) => "quota",
             Self::NotRunning => "not_running",
             Self::NeedsCommand => "needs_command",

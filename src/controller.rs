@@ -51,6 +51,15 @@ pub(crate) struct Listed {
     #[oai(skip_serializing_if_is_none)]
     stopped: Option<Vec<StoppedVm>>,
     budget: budget::BudgetUse,
+    profiles: Vec<ListedProfile>,
+}
+#[derive(Object)]
+struct ListedProfile {
+    name: String,
+    opens: Vec<String>,
+    takes: Vec<String>,
+    #[oai(rename = "memoryMiB")]
+    memory: u64,
 }
 #[derive(Object)]
 #[oai(rename_all = "camelCase")]
@@ -558,17 +567,18 @@ impl Controller {
         if let Some((key, _)) = live {
             return Ok(key.clone());
         }
-        let bad_profile = || proxy::Error::BadProfile(profile_name.into());
-        let profile = self
+        let (_, profile, shape) = self
             .config
-            .profiles
-            .get(profile_name)
-            .ok_or_else(bad_profile)?;
-        let shape = self
-            .config
-            .shapes
-            .get(&profile.shape)
-            .ok_or_else(bad_profile)?;
+            .vm_profiles()
+            .find(|(name, ..)| *name == profile_name)
+            .ok_or_else(|| proxy::Error::BadProfile {
+                asked: profile_name.into(),
+                known: self
+                    .config
+                    .vm_profiles()
+                    .map(|(name, ..)| name.into())
+                    .collect(),
+            })?;
         let drive = self.drive_for(
             sessions,
             Key::of(subject, profile_name, name),
@@ -643,6 +653,16 @@ impl Controller {
             sessions: listed,
             stopped: self.stopped_vms(&sessions, subject, now),
             budget: budget::BudgetUse::of(&self.config.budget, subject, sessions.values()),
+            profiles: self
+                .config
+                .vm_profiles()
+                .map(|(name, profile, shape)| ListedProfile {
+                    name: name.into(),
+                    opens: profile.egress.allow.clone(),
+                    takes: profile.preconditions.sorted_names(),
+                    memory: shape.pod_memory(),
+                })
+                .collect(),
         }
     }
 

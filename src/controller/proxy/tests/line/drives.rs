@@ -158,6 +158,7 @@ async fn a_stopped_vm_starts_again_on_its_own_disk_and_a_closed_one_on_a_new_one
     let mut listed = s.listed().await;
     let idle = listed["stopped"][0]["idleSeconds"].take();
     assert!(idle.as_u64().unwrap() < 5);
+    listed.as_object_mut().unwrap().remove("profiles").unwrap();
     assert_eq!(
         listed,
         json!({"sessions":[],"stopped":[

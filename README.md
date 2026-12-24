@@ -52,7 +52,7 @@ same name from another caller, or in another profile, is another VM.
 |---|---|
 | `POST /v1/sessions/{profile}.{name}/exec` | starts the VM if needed, runs [one command](#commands), answers when it ends |
 | `GET`, `PUT /v1/sessions/{profile}.{name}/files?path=PATH` | copies [one file](#files) out or in, or lists a directory |
-| `GET /v1/sessions` | the caller's VMs and the [budget](#budget) |
+| `GET /v1/sessions` | the caller's VMs, the [budget](#budget) and every profile there is |
 | `POST /v1/sessions/{profile}.{name}/stop` | ends the VM and keeps its [disk](#kept-disks), where disks are kept |
 | `DELETE /v1/sessions/{profile}.{name}` | closes the VM and deletes its files |
 
@@ -85,13 +85,27 @@ shorter. Terminating pods still count against the budget until Kubernetes confir
 but no request reaches them. Kubernetes cleanup errors are logged and retried without blocking API
 admission; connect/read timeouts are 5/15 seconds.
 
-`GET /v1/sessions` answers `{sessions, budget}`. `budget` is what `/v1/whoami` gives. Each session is
+`GET /v1/sessions` answers `{sessions, budget, profiles}`. `budget` is what `/v1/whoami` gives. Each session is
 `{sessionId, name, profile, state, memoryMiB, ageSeconds, idleSeconds, endsInSeconds}`, with a
 `reason` for a `down` one. `sessionId` is for finding the VM in telemetry; no route takes it.
 `endsInSeconds` is when the VM ends if nobody uses it again; the reaper acts on it within ten
 seconds. For a `down` VM it is 0, or what is left of the 90-second hold described below. Where [disks are
 kept](#kept-disks), a session also has `diskMiB` and `diskUsedMiB`, and a `stopped` list names the
 VMs that a command would start again.
+
+`profiles` is every profile in the config, in its order:
+
+```json
+{"name":"qa","opens":["https://*.site.example"],"takes":["persona"],"memoryMiB":1152}
+```
+
+`opens` is the profile's `egress.allow` as written. `takes` is the sorted names of the logins under
+its [`preconditions`](#boot-preconditions), `[]` when it has none. `memoryMiB` is what one VM of it
+takes from the budget. Every caller in `auth.subjects` gets the same list. It says what exists, not
+who may start it: the runner lets each of those callers start any profile, and the broker's policy
+decides who may. A request for a VM of any other profile is answered 400 with `outcome: not_executed`,
+`reason: bad_profile` and the names there are:
+`no profile here is named "other"; there are qa and travel`.
 
 `DELETE` closes a VM with a one-second pod grace period and returns 204 once Kubernetes confirms the
 pod is gone. A name the caller has no VM by returns 404 `unknown_session`. Kubernetes request
@@ -139,7 +153,7 @@ A cookie with no expiry date ends with its browser.
 `GET /v1/sessions` lists the caller's stopped VMs, with the space their disks really use:
 
 ```json
-{"sessions":[],"stopped":[{"name":"default","profile":"travel","diskMiB":4096,"diskUsedMiB":310,"idleSeconds":540}],"budget":{"memoryMiB":2304,"memoryInUseMiB":0,"sessionsInUse":0,"maxSessions":2}}
+{"sessions":[],"stopped":[{"name":"default","profile":"travel","diskMiB":4096,"diskUsedMiB":310,"idleSeconds":540}],"budget":{"memoryMiB":2304,"memoryInUseMiB":0,"sessionsInUse":0,"maxSessions":2},"profiles":[{"name":"travel","opens":["https://www.google.com"],"takes":[],"memoryMiB":1152}]}
 ```
 
 Three things delete a disk, and nothing else does: `DELETE`, a profile whose `image` has another
@@ -347,7 +361,8 @@ Terminating pods count against the budget until confirmed gone. Jail and profile
 
 A profile may put a short-lived login in the guest. Every guest process can use or print it.
 Use a login for one site, valid for at most five minutes, and restrict the profile's egress
-to that site. Guest output and files pass through without a search for logins.
+to that site, or to its family of sites (`https://*.site.example`). Guest output and files pass
+through without a search for logins.
 
 For example, add these keys to a profile that allows `https://site.example` and pins a guest
 image with precondition support.

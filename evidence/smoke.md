@@ -113,8 +113,6 @@ docker run --rm --network=none --user 1000:1000 --workdir /home/jail \
   '
 docker run --rm --network=none --user 1000:1000 --workdir /home/jail \
   --mount "type=bind,src=$context/toolkit-smoke.sh,dst=/tmp/toolkit-smoke.sh,readonly" \
-  --mount "type=bind,src=$context/pi/sse-smoke.cjs,dst=/opt/pi/sse-smoke.cjs,readonly" \
-  --mount "type=bind,src=$context/pi/response.sse,dst=/home/jail/.pi-proxy/response.sse,readonly" \
   --entrypoint /usr/bin/env "$image" -i HOME=/home/jail \
   PATH=/usr/local/bin:/usr/bin:/bin sh -ec '
     sh /tmp/toolkit-smoke.sh

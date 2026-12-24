@@ -1,4 +1,4 @@
-use super::{Controller, Disk, Session, StoppedVm, proxy};
+use super::{Controller, Disk, Session, StoppedVm, budget, proxy};
 use crate::{
     config::{Config, Profile, Shape, digest},
     drive::FILE,
@@ -9,7 +9,7 @@ use std::{
     fs::{self, File, TryLockError},
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const RECORD: &str = "drive.json";
@@ -90,6 +90,12 @@ impl Stored {
     }
 }
 
+struct Found {
+    stored: Vec<Stored>,
+    // The size of each whose record cannot be read, if its file has it. They still take room.
+    unread: Vec<Option<u64>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Then {
     Keep,
@@ -121,17 +127,61 @@ impl Why {
     }
 }
 
-// Renamed away, so no start finds it. Its blocks go when it is cleared, outside the registry's lock.
+// A drive no jail is on, nor can be until this goes.
+struct Locked {
+    key: Key,
+    directory: PathBuf,
+    _lock: File,
+}
+impl Locked {
+    fn delete(self, why: Why) -> Result<Deleted, Error> {
+        let renamed = self
+            .directory
+            .with_file_name(format!("{DELETED}{}", uuid::Uuid::new_v4()));
+        fs::rename(&self.directory, &renamed)?;
+        Ok(Deleted {
+            drive: self,
+            renamed,
+            why,
+        })
+    }
+}
+// Renamed away, so no start finds it. Its blocks go when it is cleared, outside the registry's lock;
+// until then it can be restored, under that lock.
 #[must_use]
-pub(super) struct Deleted(PathBuf);
+pub(super) struct Deleted {
+    drive: Locked,
+    renamed: PathBuf,
+    why: Why,
+}
 impl Deleted {
     pub(super) fn clear(self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            tracing::warn!(name: "vm_runner.drive.clear_failed", target: crate::config::Category::VmLifecycle.target(), {
+        let key = &self.drive.key;
+        tracing::info!(name: "vm_runner.drive.deleted", target: crate::config::Category::VmLifecycle.target(), {
+            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
+            vm_runner.subject = %key.owner,
+            vm_runner.profile = %key.profile,
+            vm_runner.name = %key.name,
+            reason = self.why.label(),
+        }, "drive deleted");
+        clear(&self.renamed);
+    }
+    pub(super) fn restore(self) {
+        if let Err(error) = fs::rename(&self.renamed, &self.drive.directory) {
+            tracing::error!(name: "vm_runner.drive.restore_failed", target: crate::config::Category::VmLifecycle.target(), {
                 telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
+                directory = %self.renamed.display(),
                 %error,
-            }, "a deleted drive's files remain until the next start");
+            }, "a drive kept from deletion has the wrong name; the next start deletes it");
         }
+    }
+}
+fn clear(renamed: &Path) {
+    if let Err(error) = fs::remove_dir_all(renamed) {
+        tracing::warn!(name: "vm_runner.drive.clear_failed", target: crate::config::Category::VmLifecycle.target(), {
+            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
+            %error,
+        }, "a deleted drive's files remain until the next start");
     }
 }
 
@@ -147,7 +197,7 @@ impl Drives {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with(UNFINISHED) || name.starts_with(DELETED) {
-                Deleted(entry.path()).clear();
+                clear(&entry.path());
             }
         }
         Ok(Self { root: root.into() })
@@ -186,29 +236,47 @@ impl Drives {
         }
         Ok(Some(stored))
     }
-    // The drive a pod left by an earlier runner was given.
-    pub(super) fn at(&self, directory: &Path) -> Option<Stored> {
-        (directory.parent() == Some(&self.root))
-            .then(|| Self::read(directory))?
-            .inspect_err(|error| left_alone(directory, error))
-            .ok()
+    // The drive a pod left by an earlier runner was given, and its size if that can be read.
+    // `of_pod` is whose the pod says it is, for when the record cannot be read.
+    pub(super) fn given(
+        &self,
+        directory: &Path,
+        of_pod: Option<Key>,
+    ) -> Option<(Key, Option<u64>)> {
+        if directory.parent() != Some(&self.root) || matches!(directory.try_exists(), Ok(false)) {
+            return None;
+        }
+        match Self::read(directory) {
+            Ok(stored) => Some((stored.key, Some(stored.disk))),
+            Err(error) => {
+                left_alone(directory, &error);
+                let key = of_pod.filter(|key| self.directory(key) == directory)?;
+                Some((key, file_mib(directory)))
+            }
+        }
     }
-    pub(super) fn all(&self) -> Result<Vec<Stored>, Error> {
-        let mut stored = Vec::new();
+    fn all(&self) -> Result<Found, Error> {
+        let mut found = Found {
+            stored: Vec::new(),
+            unread: Vec::new(),
+        };
         for entry in fs::read_dir(&self.root)? {
-            let path = entry?.path();
-            let is_drive = path.file_name().is_some_and(|name| {
+            let directory = entry?.path();
+            let is_drive = directory.file_name().is_some_and(|name| {
                 name.len() == 64 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
             });
             if !is_drive {
                 continue;
             }
-            match Self::read(&path) {
-                Ok(drive) => stored.push(drive),
-                Err(error) => left_alone(&path, &error),
+            match Self::read(&directory) {
+                Ok(drive) => found.stored.push(drive),
+                Err(error) => {
+                    left_alone(&directory, &error);
+                    found.unread.push(file_mib(&directory));
+                }
             }
         }
-        Ok(stored)
+        Ok(found)
     }
     pub(super) fn used_mib(&self, key: &Key) -> u64 {
         fs::metadata(self.directory(key).join(FILE))
@@ -230,29 +298,30 @@ impl Drives {
         fs::rename(unfinished, self.directory(key))?;
         Ok(())
     }
-    pub(super) fn touch(&self, key: &Key, used: u64) -> Result<(), Error> {
-        let record = File::open(self.directory(key).join(RECORD))?;
-        record.set_modified(UNIX_EPOCH + Duration::from_secs(used))?;
-        Ok(())
+    pub(super) fn touch(&self, key: &Key, used: SystemTime) -> io::Result<()> {
+        File::open(self.directory(key).join(RECORD))?.set_modified(used)
     }
-    pub(super) fn delete(&self, key: &Key, why: Why) -> Result<Deleted, Error> {
+    fn lock(&self, key: &Key) -> Result<Locked, Error> {
         let directory = self.directory(key);
         let lock = File::open(&directory)?;
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => Error::Held,
             TryLockError::Error(error) => Error::Io(error),
         })?;
-        let deleted = self.root.join(format!("{DELETED}{}", uuid::Uuid::new_v4()));
-        fs::rename(directory, &deleted)?;
-        tracing::info!(name: "vm_runner.drive.deleted", target: crate::config::Category::VmLifecycle.target(), {
-            telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
-            vm_runner.subject = %key.owner,
-            vm_runner.profile = %key.profile,
-            vm_runner.name = %key.name,
-            reason = why.label(),
-        }, "drive deleted");
-        Ok(Deleted(deleted))
+        Ok(Locked {
+            key: key.clone(),
+            directory,
+            _lock: lock,
+        })
     }
+    pub(super) fn delete(&self, key: &Key, why: Why) -> Result<Deleted, Error> {
+        self.lock(key)?.delete(why)
+    }
+}
+// The jail gives the file its full length before the name.
+fn file_mib(directory: &Path) -> Option<u64> {
+    let file = fs::metadata(directory.join(FILE)).ok()?;
+    Some(file.len().div_ceil(1 << 20))
 }
 fn left_alone(directory: &Path, error: &Error) {
     tracing::warn!(name: "vm_runner.drive.left_alone", target: crate::config::Category::VmLifecycle.target(), {
@@ -313,24 +382,47 @@ impl Controller {
             then: Then::Keep,
         }))
     }
+    // The record's time is when the VM was last used. It is written as requests come and go, because
+    // a pod can end while no runner is there to say so.
+    pub(super) fn record_use(&self, vm: &Session) {
+        let (Some(drives), Some(drive)) = (&self.drives, &vm.drive) else {
+            return;
+        };
+        match drives.touch(&drive.key, SystemTime::now()) {
+            Ok(()) => {}
+            // The first start has not made it yet.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(name: "vm_runner.drive.use_not_recorded", target: crate::config::Category::VmLifecycle.target(), {
+                    telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
+                    vm_runner.session_id = %vm.body.session_id,
+                    %error,
+                }, "a drive's last use was not recorded, so it may be deleted for room too early");
+            }
+        }
+    }
     // Makes the drive of a VM about to start, deleting stopped ones for room.
     pub(super) fn attach(&self, session_key: &str) -> Result<(), proxy::Error> {
         let Some(drives) = &self.drives else {
             return Ok(());
         };
         let mut deleted = Vec::new();
-        let ready = {
+        {
             let sessions = self.sessions.lock().expect("session registry poisoned");
             let session = sessions
                 .get(session_key)
                 .filter(|s| !s.is_retiring())
                 .ok_or(proxy::Error::Boot("session retiring"))?;
-            session.drive.as_ref().map_or(Ok(()), |drive| {
-                self.make_ready(drives, &sessions, drive, &mut deleted)
-            })
-        };
+            let Some(drive) = &session.drive else {
+                return Ok(());
+            };
+            if let Err(error) = self.make_ready(drives, &sessions, drive, &mut deleted) {
+                deleted.into_iter().for_each(Deleted::restore);
+                return Err(error);
+            }
+        }
         deleted.into_iter().for_each(Deleted::clear);
-        ready
+        Ok(())
     }
     fn make_ready(
         &self,
@@ -345,43 +437,74 @@ impl Controller {
             .profiles
             .get(&key.profile)
             .ok_or(proxy::Error::Boot("profile unavailable"))?;
-        let mut stored = drives.find(key)?;
-        if stored
-            .as_ref()
-            .is_some_and(|stored| stored.is_outdated(&self.config))
-        {
+        if let Some(stored) = drives.find(key)? {
+            if !stored.is_outdated(&self.config) {
+                return Ok(());
+            }
             deleted.push(drives.delete(key, Why::Image)?);
-            stored = None;
         }
-        self.make_room(drives, sessions, deleted)?;
-        match stored {
-            Some(_) => drives.touch(key, super::now())?,
-            None => drives.create(key, &profile.image, drive.disk)?,
-        }
+        self.make_room(drives, sessions, drive.disk, deleted)?;
+        drives.create(key, &profile.image, drive.disk)?;
         Ok(())
     }
+    // Only drives that exist take room. A VM that was admitted and has made none may never start.
     fn make_room(
         &self,
         drives: &Drives,
         sessions: &Sessions,
+        needed: u64,
         deleted: &mut Vec<Deleted>,
     ) -> Result<(), proxy::Error> {
-        let mut stopped = drives.all()?;
-        stopped.retain(|drive| !is_attached(sessions, &drive.key));
-        stopped.sort_by_key(|drive| std::cmp::Reverse(drive.used));
-        let running = sessions.values().map(Session::disk);
-        let mut total: u64 = running.chain(stopped.iter().map(|drive| drive.disk)).sum();
-        while total > self.config.budget.disks_mib() {
-            let oldest = stopped
-                .pop()
-                .ok_or(proxy::Error::Boot("there is no room for its disk"))?;
-            match drives.delete(&oldest.key, Why::Room) {
+        let most = self.config.budget.disks_mib();
+        let fits = |held: u64| held.saturating_add(needed) <= most;
+        let Found { stored, unread } = drives.all()?;
+        let (attached, mut stopped): (Vec<_>, Vec<_>) = stored
+            .into_iter()
+            .partition(|drive| is_attached(sessions, &drive.key));
+        // One of unknown size may take all the room there is.
+        let unread = unread.into_iter().map(|disk| disk.unwrap_or(most));
+        let mut held = attached
+            .iter()
+            .map(|drive| drive.disk)
+            .chain(unread)
+            .fold(0, u64::saturating_add);
+        let mut total = stopped
+            .iter()
+            .map(|drive| drive.disk)
+            .fold(held, u64::saturating_add);
+        if fits(total) {
+            return Ok(());
+        }
+        let left = |drive: &Stored, error| left_alone(&drives.directory(&drive.key), &error);
+        stopped.sort_by_key(|drive| drive.used);
+        let mut locked = Vec::new();
+        for drive in stopped {
+            match drives.lock(&drive.key) {
+                Ok(lock) => locked.push((drive, lock)),
+                Err(error) => {
+                    left(&drive, error);
+                    held = held.saturating_add(drive.disk);
+                }
+            }
+        }
+        let refused = |held| proxy::Error::Quota(budget::Full::of_disks(most, held, needed));
+        if !fits(held) {
+            return Err(refused(held));
+        }
+        for (drive, lock) in locked {
+            if fits(total) {
+                break;
+            }
+            match lock.delete(Why::Room) {
                 Ok(renamed) => {
                     deleted.push(renamed);
-                    total -= oldest.disk;
+                    total -= drive.disk;
                 }
-                Err(error) => left_alone(&drives.directory(&oldest.key), &error),
+                Err(error) => left(&drive, error),
             }
+        }
+        if !fits(total) {
+            return Err(refused(total));
         }
         Ok(())
     }
@@ -390,7 +513,6 @@ impl Controller {
         &self,
         sessions: &Sessions,
         ended: &Session,
-        at: u64,
     ) -> Result<Option<Deleted>, Error> {
         let (Some(drives), Some(Attached { key, then, .. })) = (&self.drives, &ended.drive) else {
             return Ok(None);
@@ -409,7 +531,6 @@ impl Controller {
         if stored.is_outdated(&self.config) {
             return drives.delete(key, Why::Image).map(Some);
         }
-        drives.touch(key, ended.last_used(at))?;
         Ok(None)
     }
     pub(super) fn delete_stopped(
@@ -430,7 +551,7 @@ impl Controller {
             return Ok(());
         };
         let sessions = self.sessions.lock().expect("session registry poisoned");
-        for stored in drives.all()? {
+        for stored in drives.all()?.stored {
             if stored.is_outdated(&self.config) && !is_attached(&sessions, &stored.key) {
                 match drives.delete(&stored.key, Why::Image) {
                     Ok(deleted) => deleted.clear(),
@@ -450,7 +571,7 @@ impl Controller {
         let stored = drives
             .all()
             .inspect_err(|error| left_alone(&drives.root, error))
-            .unwrap_or_default();
+            .map_or_else(|_logged| Vec::new(), |found| found.stored);
         let mut stopped: Vec<_> = stored
             .into_iter()
             .filter(|drive| drive.key.is_owned_by(subject) && !is_attached(sessions, &drive.key))

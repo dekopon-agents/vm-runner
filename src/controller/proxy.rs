@@ -396,6 +396,7 @@ impl Drop for InUse {
         {
             stored.in_flight -= 1;
             stored.active = now();
+            self.controller.record_use(stored);
         }
     }
 }
@@ -418,6 +419,7 @@ impl Controller {
         let key = self.find_or_reserve(&mut sessions, subject, vm, purpose)?;
         let stored = sessions.get_mut(&key).ok_or(Error::Ended)?;
         stored.in_flight += 1;
+        self.record_use(stored);
         tracing::Span::current().record("vm_runner.session_id", &stored.body.session_id);
         Ok(InUse {
             controller: Arc::clone(self),

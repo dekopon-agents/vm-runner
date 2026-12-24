@@ -1,5 +1,8 @@
 use super::*;
-use crate::{controller::drives::Drives, drive::FILE};
+use crate::{
+    controller::drives::{Drives, Why},
+    drive::FILE,
+};
 use std::path::{Path, PathBuf};
 
 const OTHER: &str = "system:serviceaccount:dekopon:other";
@@ -42,6 +45,7 @@ impl Stack {
         let (profile, name) = vm.split_once('.').unwrap();
         let key = Key::of(SUBJECT, profile, name);
         let drives = self.f.controller.drives.as_ref().unwrap();
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(at);
         drives.touch(&key, at).unwrap();
     }
     fn end_vm(&self, vm: &str) -> JoinHandle<TestResponse> {
@@ -72,6 +76,20 @@ impl Stack {
         let captured = self.f.captured.lock().unwrap();
         let made = captured.iter().filter(|made| made["kind"] == "Pod");
         made.cloned().collect()
+    }
+    // The bytes a jail gives a disk before its first start.
+    fn grow(&self, vm: &str, gib: u64) {
+        let file = std::fs::File::create(self.drive(SUBJECT, vm).join(FILE)).unwrap();
+        file.set_len(gib << 30).unwrap();
+    }
+    async fn refused_for_disk(&self, vm: &str, most: u64, held: u64, needed: u64) {
+        let refused = answer(self.command(vm, "refused")).await;
+        refused.assert_status(StatusCode::BAD_REQUEST);
+        refused
+            .assert_json(json!({"outcome":"not_executed","reason":"quota","message":format!(
+                "This machine's VM disks may use {most} MiB, and running VMs and stopped ones whose disk cannot be deleted now hold {held}; this one needs {needed}. No disk was deleted. Send it again in a minute, and tell the operator if it is refused twice."
+            )}))
+            .await;
     }
     async fn restart(&mut self) {
         self.f.restart().await;
@@ -290,6 +308,238 @@ async fn a_disk_that_needs_room_takes_the_least_recently_used_stopped_one_and_ne
     assert_eq!(s.drives().len(), 4);
     assert!(!s.ran().contains(&"refused".to_owned()));
     s.stop().await;
+}
+
+#[tokio::test]
+async fn a_vm_that_was_admitted_and_never_started_takes_no_room_from_a_stopped_one() {
+    #[derive(Clone, Copy, Debug)]
+    enum Unstarted {
+        LoginNotChecked,
+        CallerGone,
+    }
+    for unstarted in [Unstarted::LoginNotChecked, Unstarted::CallerGone] {
+        let s = keeping(2 * DISK_GIB).await;
+        for vm in ["travel.a", "travel.b"] {
+            s.run(vm).await;
+            s.stopped(vm).await;
+        }
+        let admitted = match unstarted {
+            Unstarted::LoginNotChecked => {
+                let vm = s.f.controller.claim(SUBJECT, "travel.c", Use::Command);
+                Some(vm.unwrap())
+            }
+            Unstarted::CallerGone => {
+                let (connected, caller) = Caller::connect();
+                drop(connected);
+                let gone = s.f.exec_as(SUBJECT, "travel.c", caller).await;
+                assert!(matches!(gone, Err(Error::HungUp)));
+                None
+            }
+        };
+        assert_eq!(s.f.controller.sessions.lock().unwrap().len(), 1);
+        s.run("travel.b").await;
+        assert_eq!(s.stopped_names().await, ["a"], "{unstarted:?}");
+        assert!(!s.drive(SUBJECT, "travel.c").exists());
+
+        // Once it does start, it needs the room.
+        drop(admitted);
+        s.run("travel.c").await;
+        assert_eq!(s.stopped_names().await, [""; 0], "{unstarted:?}");
+        assert!(s.drive(SUBJECT, "travel.b").exists());
+        assert_eq!(s.drives().len(), 2);
+        s.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_cannot_get_enough_room_deletes_nobodys_disk() {
+    let mut s = keeping(2 * DISK_GIB).await;
+    for (vm, at) in [("travel.a", 100), ("travel.b", 200)] {
+        s.run(vm).await;
+        s.stopped(vm).await;
+        s.used(vm, at);
+    }
+    let record = |s: &Stack, vm| {
+        let record = s.drive(SUBJECT, vm).join("drive.json");
+        std::fs::metadata(record).unwrap().modified().unwrap()
+    };
+    let before = [record(&s, "travel.a"), record(&s, "travel.b")];
+    s.restart_with(|config| {
+        config.shapes.0[0].1.disk = std::num::NonZeroU32::new(8192).unwrap();
+    })
+    .await;
+    for held in ["travel.a", "travel.b"] {
+        let lock = std::fs::File::open(s.drive(SUBJECT, held)).unwrap();
+        lock.lock().unwrap();
+        s.refused_for_disk("travel.big", 8192, 4096, 8192).await;
+        assert_eq!(s.stopped_names().await, ["a", "b"], "{held} is held");
+        assert_eq!(s.drives().len(), 2);
+        assert_eq!(s.listed().await["sessions"], json!([]));
+    }
+    let mode = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(s.root(), mode).unwrap();
+    };
+    mode(0o500);
+    s.refused_for_disk("travel.big", 8192, 8192, 8192).await;
+    mode(0o700);
+    assert_eq!(
+        s.stopped_names().await,
+        ["a", "b"],
+        "neither can be renamed"
+    );
+    assert_eq!([record(&s, "travel.a"), record(&s, "travel.b")], before);
+    s.run("travel.big").await;
+    assert_eq!(s.drives(), [s.drive(SUBJECT, "travel.big")]);
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_disk_of_another_image_stays_when_its_replacement_finds_no_room() {
+    let s = keeping(DISK_GIB).await;
+    s.run(VM).await;
+    s.stopped(VM).await;
+    let disk = s.write(VM);
+    let record = s.drive(SUBJECT, VM).join("drive.json");
+    let written = std::fs::read_to_string(&record).unwrap();
+    let mut outdated: Value = serde_json::from_str(&written).unwrap();
+    outdated["image"] = json!(format!("sha256:{}", "d".repeat(64)));
+    std::fs::write(&record, outdated.to_string()).unwrap();
+    std::fs::create_dir(s.root().join("0".repeat(64))).unwrap();
+
+    let vm = s.f.controller.claim(SUBJECT, VM, Use::Command).unwrap();
+    let refused = s.f.controller.attach(&vm.key);
+    assert!(matches!(refused, Err(Error::Quota(_))));
+    assert!(disk.exists());
+    assert_eq!(s.drives().len(), 2);
+    drop(vm);
+    s.stop().await;
+}
+
+#[test]
+fn a_disk_taken_for_room_comes_back_as_it_was_when_the_start_fails_after_all() {
+    let root = tempfile::tempdir().unwrap();
+    let drives = Drives::open(root.path()).unwrap();
+    let key = Key::of(SUBJECT, "travel", "a");
+    let image = format!("guest@sha256:{}", "a".repeat(64));
+    drives.create(&key, &image, 4096).unwrap();
+    let file = drives.directory(&key).join(FILE);
+    std::fs::write(&file, "files").unwrap();
+    let used = std::time::UNIX_EPOCH + Duration::from_secs(100);
+    drives.touch(&key, used).unwrap();
+
+    let deleted = drives.delete(&key, Why::Room).unwrap();
+    assert!(drives.find(&key).unwrap().is_none());
+    deleted.restore();
+    assert_eq!(drives.find(&key).unwrap().unwrap().last_used(), 100);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "files");
+    drives.delete(&key, Why::Room).unwrap().clear();
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_disk_whose_record_cannot_be_read_stays_and_still_counts() {
+    let mut s = keeping(2 * DISK_GIB).await;
+    for vm in ["travel.a", "travel.lost"] {
+        s.run(vm).await;
+        s.stopped(vm).await;
+    }
+    // Reading a directory fails as a bad block does: with an I/O error, not as a missing file.
+    let lost = s.drive(SUBJECT, "travel.lost");
+    std::fs::remove_file(lost.join("drive.json")).unwrap();
+    std::fs::create_dir(lost.join("drive.json")).unwrap();
+    for restart in [false, true] {
+        if restart {
+            s.restart().await;
+        }
+        s.refused_for_disk("travel.new", 8192, 8192, 4096).await;
+        assert_eq!(s.stopped_names().await, ["a"], "restart: {restart}");
+    }
+    s.run("travel.a").await;
+    s.stopped("travel.a").await;
+
+    s.grow("travel.lost", DISK_GIB);
+    s.run("travel.new").await;
+    assert_eq!(s.stopped_names().await, [""; 0], "its file has the size");
+    assert!(lost.join(FILE).exists());
+    answer(s.command("travel.lost", "refused"))
+        .await
+        .assert_status(StatusCode::BAD_GATEWAY);
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_running_vm_found_with_an_unreadable_record_still_has_its_disk() {
+    for size_is_known in [true, false] {
+        let mut s = keeping(3 * DISK_GIB).await;
+        s.run(VM).await;
+        if size_is_known {
+            s.grow(VM, DISK_GIB);
+        }
+        let record = s.drive(SUBJECT, VM).join("drive.json");
+        let written = std::fs::read(&record).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        s.restart().await;
+        let mib = if size_is_known { 4096 } else { 12288 };
+        assert_eq!(s.listed().await["sessions"][0]["diskMiB"], mib);
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::write(&record, written).unwrap();
+        assert_eq!(s.listed().await["stopped"], json!([]), "its VM runs");
+        s.stopped(VM).await;
+        assert_eq!(s.stopped_names().await, ["default"]);
+        s.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_runner_killed_before_a_stop_is_recorded_still_knows_which_vm_was_used_last() {
+    #[derive(Clone, Copy, Debug)]
+    enum Last {
+        Command,
+        CopyIn,
+        CutShort,
+    }
+    for last in [Last::Command, Last::CopyIn, Last::CutShort] {
+        let mut s = keeping(2 * DISK_GIB).await;
+        s.run("travel.a").await;
+        // This request never gets to say that it ended.
+        let cut_short = matches!(last, Last::CutShort).then(|| {
+            let vm = s.f.controller.claim(SUBJECT, "travel.a", Use::Command);
+            vm.unwrap()
+        });
+        s.run("travel.b").await;
+        s.stopped("travel.b").await;
+        s.used("travel.a", 100);
+        s.used("travel.b", 200);
+        match last {
+            Last::Command => s.run("travel.a").await,
+            Last::CopyIn => {
+                s.gate.add_permits(1);
+                answer(s.put("travel.a"))
+                    .await
+                    .assert_status(StatusCode::NO_CONTENT);
+            }
+            Last::CutShort => {}
+        }
+        s.f.lingers.store(true, Ordering::SeqCst);
+        let stop = s.end_vm("travel.a");
+        until(|| {
+            let pods = s.f.pods.lock().unwrap();
+            let mut pods = pods.values();
+            pods.any(|pod| !pod["metadata"]["deletionTimestamp"].is_null())
+        })
+        .await;
+        stop.abort();
+        s.f.pods.lock().unwrap().clear();
+        s.f.lingers.store(false, Ordering::SeqCst);
+        s.restart().await;
+        assert_eq!(s.stopped_names().await, ["a", "b"]);
+        s.run("travel.new").await;
+        assert_eq!(s.stopped_names().await, ["a"], "{last:?}");
+        drop(cut_short);
+        s.stop().await;
+    }
 }
 
 #[tokio::test]

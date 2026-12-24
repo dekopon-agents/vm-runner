@@ -55,6 +55,18 @@ pub(super) struct Full {
     pub(super) sessions_in_use: Option<u64>,
     pub(super) max_sessions: Option<u32>,
 }
+impl Full {
+    // Found at a start that was admitted: a disk that is deleted for room on paper could not be.
+    pub(super) fn of_disks(most: u64, held: u64, needed: u64) -> Self {
+        Self {
+            message: format!(
+                "This machine's VM disks may use {most} MiB, and running VMs and stopped ones whose disk cannot be deleted now hold {held}; this one needs {needed}. No disk was deleted. Send it again in a minute, and tell the operator if it is refused twice."
+            ),
+            sessions_in_use: None,
+            max_sessions: None,
+        }
+    }
+}
 pub(super) struct Claim<'a> {
     pub(super) budget: &'a Budget,
     pub(super) subject: &'a str,

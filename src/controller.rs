@@ -470,10 +470,18 @@ impl Controller {
             session.drive = drives
                 .as_ref()
                 .zip(pods::drive_directory(&pod))
-                .and_then(|(drives, directory)| drives.at(directory))
-                .map(|stored| Attached {
-                    key: stored.key,
-                    disk: stored.disk,
+                .and_then(|(drives, directory)| {
+                    let body = &session.body;
+                    let of_pod = session
+                        .subject
+                        .as_deref()
+                        .map(|subject| Key::of(subject, &body.profile, &body.name));
+                    drives.given(directory, of_pod)
+                })
+                .map(|(key, disk)| Attached {
+                    key,
+                    // One of unknown size may take all the room there is.
+                    disk: disk.unwrap_or(config.budget.disks_mib()),
                     kept: true,
                     then: Then::Keep,
                 });
@@ -698,7 +706,7 @@ impl Controller {
             named
                 .iter_mut()
                 .map(|(key, s)| {
-                    s.retire(EndReason::Stopped);
+                    self.retire(s, EndReason::Stopped);
                     (key.clone(), Arc::clone(&s.line))
                 })
                 .collect()
@@ -747,6 +755,14 @@ impl Controller {
         }
     }
 
+    // What cuts a request short is that VM's last use.
+    fn retire(&self, vm: &mut Session, reason: EndReason) {
+        vm.retire(reason);
+        if vm.in_use() {
+            self.record_use(vm);
+        }
+    }
+
     fn remember_pod_end(&self, key: &str, pod: Option<&Pod>) {
         if let Some(stored) = self
             .sessions
@@ -774,7 +790,7 @@ impl Controller {
                 return Ok(());
             };
             // No start may find the drive between the VM's last entry and what becomes of it.
-            let deleted = self.detach(&sessions, &ended.session, at);
+            let deleted = self.detach(&sessions, &ended.session);
             (ended, deleted)
         };
         ended.emit();
@@ -805,7 +821,7 @@ impl Controller {
             .filter_map(|(key, s)| {
                 let was_retiring = s.is_retiring();
                 if !was_retiring && let Some(reason) = s.due(now) {
-                    s.retire(reason);
+                    self.retire(s, reason);
                 }
                 s.retiring?;
                 if s.line.is_starting() {

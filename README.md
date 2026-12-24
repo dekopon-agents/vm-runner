@@ -145,12 +145,18 @@ A cookie with no expiry date ends with its browser.
 Three things delete a disk, and nothing else does: `DELETE`, a profile whose `image` has another
 digest than the disk was made with, and room for another disk. `disksGiB` bounds every disk together,
 each at its full size, the shape's `diskMiB` when it was made. When a new one does not fit, the
-stopped VM that was used longest ago goes first, whoever's it is. A running VM's disk never goes. If
-that leaves too little room, the command is refused with reason `quota` and nothing is deleted:
+stopped VM that was used longest ago goes first, whoever's it is. A running VM's disk never goes, and
+starting a VM on the disk it has deletes none. If that leaves too little room, the command is refused
+with reason `quota` and nothing is deleted:
 
 ```json
 {"outcome":"not_executed","reason":"quota","message":"This machine's VM disks may use 7168 MiB and running VMs hold 4096, which is not deleted for room; this one needs 4096. Yours: travel.buyer, idle 12 min. Close travel.buyer, which deletes its files, or expect room in about 18 min if idle VMs stay idle."}
 ```
+
+A stopped disk that a jail still holds, or that cannot be renamed, is passed over. One whose record
+cannot be read stays and counts at its file's size, or as all of `disksGiB` if that cannot be read
+either. When such disks take the room, the refusal says how much they and running VMs hold and to tell
+the operator.
 
 A stopped VM takes no memory and does not count as running. The memory refusal says to stop a VM
 instead of closing it: `Stop travel.buyer, which keeps its files, or expect room in …`. The guest sees
@@ -167,8 +173,9 @@ To turn it on, in this order:
    `--drive`. A guest image without this section's `vm-init` hangs on its second start.
 2. Make the directory on the node, owned by 1000:1000 with mode 0700. Mount it in the controller's
    pod at the same path.
-3. Set `jails.drivesHostPath` and `budget.disksGiB`. Each needs the other, and `disksGiB` must hold
-   the largest configured `diskMiB`. VMs that run at that moment end with their files, as before.
+3. Set `jails.drivesHostPath` and `budget.disksGiB`. The first needs the second, and
+   `disksGiB` alone keeps nothing. It must hold the largest configured `diskMiB`. VMs that run at
+   that moment end with their files, as before.
 
 ### Budget
 

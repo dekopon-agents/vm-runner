@@ -548,6 +548,8 @@ impl Controller {
         let cause = match &result {
             Err(Error::Boot(cause)) => *cause,
             Err(Error::DiskDamaged) => "disk damaged",
+            Err(Error::Disk(_)) => "disk not ready",
+            Err(Error::Quota(_)) => "no room for its disk",
             Err(Error::Preconditions(failures)) => {
                 let list =
                     serde_json::to_string(failures).unwrap_or_else(|error| format!("{error:?}"));
@@ -566,7 +568,7 @@ impl Controller {
         let (registered, grace) = {
             let mut sessions = self.sessions.lock().expect("session registry poisoned");
             let stored = sessions.get_mut(key).ok_or(Error::Ended)?;
-            stored.retire(EndReason::BootFailure);
+            self.retire(stored, EndReason::BootFailure);
             stored.cause = Some(cause);
             let registered = stored.pod.is_some();
             let grace = stored.grace();

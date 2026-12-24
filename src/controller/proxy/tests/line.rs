@@ -124,12 +124,12 @@ impl Stack {
     }
     fn get(&self, vm: &str) -> JoinHandle<TestResponse> {
         let client = Arc::clone(&self.client);
-        let path = format!("/v1/sessions/{vm}/files/file");
+        let path = format!("/v1/sessions/{vm}/files?path=file");
         tokio::spawn(async move { client.get(path).send().await })
     }
     fn put(&self, vm: &str) -> JoinHandle<TestResponse> {
         let client = Arc::clone(&self.client);
-        let path = format!("/v1/sessions/{vm}/files/file");
+        let path = format!("/v1/sessions/{vm}/files?path=file");
         tokio::spawn(async move {
             let put = client.put(path).header("Content-Length", 6);
             put.body("abcdef").send().await
@@ -512,7 +512,7 @@ async fn a_copy_in_whose_jail_dies_after_the_last_byte_answers_unknown_and_never
     s.gate.add_permits(1);
     let lost = s
         .client
-        .put(format!("/v1/sessions/{VM}/files/lost"))
+        .put(format!("/v1/sessions/{VM}/files?path=lost"))
         .header("Content-Length", 6)
         .body("abcdef")
         .send()

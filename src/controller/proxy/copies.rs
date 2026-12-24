@@ -195,15 +195,15 @@ fn copy_span() -> tracing::Span {
 pub(crate) struct Api;
 #[OpenApi]
 impl Api {
-    #[oai(path = "/v1/sessions/:vm/files/:path", method = "get")]
+    #[oai(path = "/v1/sessions/:vm/files", method = "get")]
     async fn copy_out(
         &self,
         request: &poem::Request,
         state: poem::web::Data<&Arc<crate::State>>,
         vm: Path<String>,
-        /// The whole path, percent-encoded as one segment. One that starts with a slash is absolute and
-        /// any other is relative to /home/jail: `cart.csv`, `%2Fartifacts%2Fcheckout.mp4`.
-        path: Path<String>,
+        /// The file's path. One that starts with a slash is absolute and any other is relative to
+        /// /home/jail: `cart.csv`, `/artifacts/checkout.mp4`.
+        path: Query<String>,
     ) -> Result<Sent, Refused> {
         let subject = match state.authenticate(request).await {
             Ok(s) => s,
@@ -225,15 +225,15 @@ impl Api {
         .instrument(copy_span())
         .await
     }
-    #[oai(path = "/v1/sessions/:vm/files/:path", method = "put")]
+    #[oai(path = "/v1/sessions/:vm/files", method = "put")]
     async fn copy_in(
         &self,
         request: &poem::Request,
         state: poem::web::Data<&Arc<crate::State>>,
         vm: Path<String>,
-        /// The whole path, percent-encoded as one segment. One that starts with a slash is absolute and
-        /// any other is relative to /home/jail: `cart.csv`, `%2Fartifacts%2Fcheckout.mp4`.
-        path: Path<String>,
+        /// The file's path. One that starts with a slash is absolute and any other is relative to
+        /// /home/jail: `cart.csv`, `/artifacts/checkout.mp4`.
+        path: Query<String>,
         body: Binary<poem::Body>,
     ) -> Result<Received, Refused> {
         let subject = match state.authenticate(request).await {

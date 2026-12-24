@@ -51,7 +51,7 @@ same name from another caller, or in another profile, is another VM.
 | Route | Does |
 |---|---|
 | `POST /v1/sessions/{profile}.{name}/exec` | starts the VM if needed, runs [one command](#commands), answers when it ends |
-| `GET`, `PUT /v1/sessions/{profile}.{name}/files/{path}` | copies [one file](#files) out or in, or lists a directory |
+| `GET`, `PUT /v1/sessions/{profile}.{name}/files?path=PATH` | copies [one file](#files) out or in, or lists a directory |
 | `GET /v1/sessions` | the caller's VMs and the [budget](#budget) |
 | `POST /v1/sessions/{profile}.{name}/stop` | ends the VM and keeps its [disk](#kept-disks), where disks are kept |
 | `DELETE /v1/sessions/{profile}.{name}` | closes the VM and deletes its files |
@@ -281,15 +281,16 @@ time in line, and time spent on a start that an earlier caller left.
 ### Files
 
 ```sh
-curl -sS -T cart.csv "$CONTROLLER/v1/sessions/travel.default/files/cart.csv" -H "Authorization: Bearer $TOKEN"
-curl -sS -o checkout.mp4 "$CONTROLLER/v1/sessions/travel.default/files/%2Fartifacts%2Fcheckout.mp4" \
+curl -sS -T cart.csv "$CONTROLLER/v1/sessions/travel.default/files?path=cart.csv" -H "Authorization: Bearer $TOKEN"
+curl -sS -o checkout.mp4 "$CONTROLLER/v1/sessions/travel.default/files?path=/artifacts/checkout.mp4" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-`{path}` is the whole path, percent-encoded as one URL segment, with each `/` as `%2F`. A path that
-starts with a slash is absolute, and any other is relative to `/home/jail`: `files/cart.csv`,
-`files/%2Fartifacts%2Fcheckout.mp4`. `files/%2Fhome%2Fjail` lists the home directory. The guest user's
-own permissions decide what can be read and written, links included.
+PATH is an ordinary query value. A path that starts with a slash is absolute, and any other is
+relative to `/home/jail`: `?path=cart.csv`, `?path=/artifacts/checkout.mp4`. `?path=/home/jail` lists
+the home directory. A slash needs no encoding. A space, an accent, `%`, `&`, `#` and `+` do, so
+`café menu.txt` is `?path=caf%C3%A9%20menu.txt`; a bare `+` is read as a space. The guest user's own
+permissions decide what can be read and written, links included.
 
 `PUT` needs a `Content-Length`, unless it has no body and so writes an empty file, and answers 204.
 It writes beside the target and renames, so a copy that breaks off leaves the old file, and it keeps

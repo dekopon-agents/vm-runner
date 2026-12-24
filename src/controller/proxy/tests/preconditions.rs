@@ -462,7 +462,7 @@ async fn a_copy_in_that_would_need_a_login_to_start_its_vm_starts_nothing_and_na
     );
     let put = async || {
         client
-            .put(format!("/v1/sessions/{VM}/files/cart.csv"))
+            .put(format!("/v1/sessions/{VM}/files?path=cart.csv"))
             .header("Content-Length", 4)
             .body("cart")
             .send()
@@ -548,7 +548,7 @@ async fn a_copy_to_a_vm_that_waits_for_its_login_keeps_the_vm_and_a_command_then
     delivered.store(0, Ordering::SeqCst);
     let client =
         TestClient::new(f.api_endpoint(&auth).await).default_header("Authorization", bearer);
-    let path = format!("/v1/sessions/{VM}/files/cart.csv");
+    let path = format!("/v1/sessions/{VM}/files?path=cart.csv");
     for copy in [
         client.get(&path),
         client.put(&path).header("Content-Length", 4).body("cart"),

@@ -267,7 +267,7 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/VmRefusal'
-  /v1/sessions/{vm}/files/{path}:
+  /v1/sessions/{vm}/files:
     get:
       parameters:
       - name: vm
@@ -280,10 +280,10 @@ paths:
       - name: path
         schema:
           type: string
-        in: path
+        in: query
         description: |-
-          The whole path, percent-encoded as one segment. One that starts with a slash is absolute and
-          any other is relative to /home/jail: `cart.csv`, `%2Fartifacts%2Fcheckout.mp4`.
+          The file's path. One that starts with a slash is absolute and any other is relative to
+          /home/jail: `cart.csv`, `/artifacts/checkout.mp4`.
         required: true
         deprecated: false
         explode: true
@@ -392,10 +392,10 @@ paths:
       - name: path
         schema:
           type: string
-        in: path
+        in: query
         description: |-
-          The whole path, percent-encoded as one segment. One that starts with a slash is absolute and
-          any other is relative to /home/jail: `cart.csv`, `%2Fartifacts%2Fcheckout.mp4`.
+          The file's path. One that starts with a slash is absolute and any other is relative to
+          /home/jail: `cart.csv`, `/artifacts/checkout.mp4`.
         required: true
         deprecated: false
         explode: true

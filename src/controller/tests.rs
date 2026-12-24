@@ -1110,7 +1110,7 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
         reply(&mut mock, "GET", POD_PATH, terminating).await;
 
         let quota = client
-            .put("/v1/sessions/travel.next/files/cart.csv")
+            .put("/v1/sessions/travel.next/files?path=cart.csv")
             .header("Authorization", &caller)
             .header("Content-Length", 4)
             .body("cart")

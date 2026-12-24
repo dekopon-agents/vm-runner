@@ -49,12 +49,12 @@ async fn a_command_is_refused_with_the_reason_when_its_program_limit_or_size_is_
 }
 
 #[tokio::test]
-async fn a_close_is_admitted_while_commands_and_reads_fill_their_bound() {
+async fn a_close_or_a_stop_is_admitted_while_commands_and_reads_fill_their_bound() {
     let mut f = Fixture::new().await;
     let token = f.token(&f.claims(), "ec");
     let (controller, _mock) = controller::tests::setup(vec![]).await;
     let controller = Arc::new(controller);
-    let work = controller.flights.admission(&poem::http::Method::POST);
+    let work = controller.flights.admission(&poem::http::Method::POST, "");
     let every = u32::try_from(work.available_permits()).unwrap();
     let busy = work.acquire_many(every).await.unwrap();
     let state = State {
@@ -74,9 +74,15 @@ async fn a_close_is_admitted_while_commands_and_reads_fill_their_bound() {
             .send()
             .await
             .assert_status(StatusCode::NOT_FOUND);
+        client
+            .post("/v1/sessions/travel.absent/stop")
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .assert_status(StatusCode::CONFLICT);
     })
     .await
-    .expect("a close must not wait for a command or a read");
+    .expect("ending a VM must not wait for a command or a read");
     drop(busy);
     f.tasks.shutdown().await;
 }
@@ -120,7 +126,7 @@ async fn shutdown_waits_for_every_vm_request_in_flight() {
         let (controller, _mock) = controller::tests::setup(vec![]).await;
         let busy = controller
             .flights
-            .admission(&method)
+            .admission(&method, "")
             .acquire_owned()
             .await
             .unwrap();

@@ -3,6 +3,7 @@ mod auth;
 mod caller;
 pub mod config;
 mod controller;
+mod drive;
 pub mod egress;
 mod files;
 #[cfg(unix)]
@@ -79,6 +80,58 @@ enum DeleteSession {
     #[oai(status = 504)]
     Timeout(Json<CloseRefusal>),
 }
+#[derive(Object)]
+struct StopRefusal {
+    error: StopCode,
+    message: String,
+}
+#[derive(Clone, Copy, poem_openapi::Enum)]
+#[oai(rename_all = "snake_case")]
+enum StopCode {
+    UnknownSession,
+    DiskNotKept,
+    SessionStopFailed,
+    SessionStopTimeout,
+}
+impl StopCode {
+    fn refusal(self) -> Json<StopRefusal> {
+        Json(StopRefusal {
+            error: self,
+            message: match self {
+                Self::UnknownSession => {
+                    "you have no VM by this name, or it is being closed; GET /v1/sessions lists yours"
+                }
+                Self::DiskNotKept => {
+                    "this VM's disk is not kept, so a stop would delete its files; copy out what you need, then close it with DELETE"
+                }
+                Self::SessionStopFailed => {
+                    "the VM could not be stopped yet and its files are kept; the runner tries again, so look for it in GET /v1/sessions"
+                }
+                Self::SessionStopTimeout => {
+                    "the VM is still stopping and its files are kept; the next command waits for it"
+                }
+            }
+            .into(),
+        })
+    }
+}
+#[derive(ApiResponse)]
+enum StopSession {
+    #[oai(status = 204)]
+    Stopped,
+    #[oai(status = 401)]
+    Unauthorized(Json<Refusal>),
+    #[oai(status = 404)]
+    Unknown(Json<StopRefusal>),
+    #[oai(status = 409)]
+    NotKept(Json<StopRefusal>),
+    #[oai(status = 502)]
+    Upstream(Json<StopRefusal>),
+    #[oai(status = 503)]
+    Unavailable(PlainText<&'static str>),
+    #[oai(status = 504)]
+    Timeout(Json<StopRefusal>),
+}
 struct Api;
 #[derive(Clone)]
 struct Subject(String);
@@ -135,6 +188,35 @@ impl Api {
             Err(controller::CloseError::Timeout) => DeleteSession::Timeout(Json(CloseRefusal {
                 error: CloseCode::SessionDeleteTimeout,
             })),
+        }
+    }
+    #[oai(path = "/v1/sessions/:vm/stop", method = "post")]
+    async fn stop_session(
+        &self,
+        request: &Request,
+        state: poem::web::Data<&std::sync::Arc<State>>,
+        vm: Path<String>,
+    ) -> StopSession {
+        use controller::{CloseError, StopError};
+        let subject = match state.authenticate(request).await {
+            Ok(subject) => subject,
+            Err(refusal) => return StopSession::Unauthorized(Json(refusal)),
+        };
+        let Some(controller) = &state.controller else {
+            return StopSession::Unavailable(PlainText("jails are not configured"));
+        };
+        match controller.stop(&subject, &vm.0).await {
+            Ok(()) => StopSession::Stopped,
+            Err(StopError::NotKept) => StopSession::NotKept(StopCode::DiskNotKept.refusal()),
+            Err(StopError::Failed(CloseError::Unknown)) => {
+                StopSession::Unknown(StopCode::UnknownSession.refusal())
+            }
+            Err(StopError::Failed(CloseError::Upstream)) => {
+                StopSession::Upstream(StopCode::SessionStopFailed.refusal())
+            }
+            Err(StopError::Failed(CloseError::Timeout)) => {
+                StopSession::Timeout(StopCode::SessionStopTimeout.refusal())
+            }
         }
     }
     #[oai(path = "/v1/whoami", method = "get")]
@@ -385,7 +467,7 @@ fn endpoint(
                 // Poem matches literal path segments before percent-decoding captured parameters.
                 let admission = match &state.controller {
                     Some(controller) if req.uri().path().starts_with("/v1/sessions/") => {
-                        controller.flights.admission(req.method())
+                        controller.flights.admission(req.method(), req.uri().path())
                     }
                     _ => admission,
                 };

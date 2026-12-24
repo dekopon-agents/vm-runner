@@ -1,5 +1,6 @@
 use crate::{
     config::{Config, Shape},
+    drive::{FILE, Fault, Report},
     telemetry,
 };
 use poem::listener::Listener;
@@ -22,6 +23,7 @@ use tracing::Instrument;
 pub(crate) mod api;
 mod client;
 pub(crate) mod delivery;
+mod drive;
 mod firewall;
 pub mod image;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -66,6 +68,10 @@ enum Error {
         program: &'static str,
         status: std::process::ExitStatus,
     },
+    #[error("{0}")]
+    Drive(Fault),
+    #[error("drive: {0}")]
+    DriveIo(std::io::Error),
     #[error("Firecracker exited: {status}; console: {first_line}")]
     Firecracker {
         status: std::process::ExitStatus,
@@ -160,13 +166,19 @@ async fn network(work: &Path) -> Result<()> {
     .await
 }
 
-fn vm_config(image: &Path, work: &Path, shape: &Shape, required: &[String]) -> serde_json::Value {
+fn vm_config(
+    image: &Path,
+    work: &Path,
+    scratch: &Path,
+    shape: &Shape,
+    required: &[String],
+) -> serde_json::Value {
     let limiter = |bytes_per_second: u64| json!({"bandwidth": {"size": bytes_per_second, "refill_time": 1000}});
     let net = limiter(u64::from(shape.net_mbps.get()) * 1_000_000 / 8);
     let mut drives = vec![
         json!({"drive_id": "rootfs", "path_on_host": image.join("rootfs.ext4"), "is_root_device": true, "is_read_only": true}),
         json!({"drive_id": "ca", "path_on_host": work.join("ca.pem"), "is_root_device": false, "is_read_only": true}),
-        json!({"drive_id": "scratch", "path_on_host": work.join("scratch.ext4"), "is_root_device": false, "is_read_only": false, "rate_limiter": limiter(u64::from(shape.disk_mbps.get()) * 1_000_000)}),
+        json!({"drive_id": "scratch", "path_on_host": scratch, "is_root_device": false, "is_read_only": false, "rate_limiter": limiter(u64::from(shape.disk_mbps.get()) * 1_000_000)}),
     ];
     if !required.is_empty() {
         drives.push(json!({"drive_id":"preconditions","path_on_host":work.join("preconditions"),"is_root_device":false,"is_read_only":true}));
@@ -248,31 +260,22 @@ async fn launch(
     shape: &Shape,
     pem: &str,
     required: &[String],
+    drive: Option<&drive::Drive>,
 ) -> Result<tokio::process::Child> {
     let (config, console) = phase("drives", async {
         ca_drive(&work.join("ca.pem"), pem).await?;
-        let scratch = work.join("scratch.ext4");
-        let file = shared_file(&scratch, &[]).await?;
-        file.set_len(u64::from(shape.disk.get()) * 1024 * 1024)
-            .await?;
-        drop(file);
-        let status = Command::new("mkfs.ext4")
-            .args(["-q", "-F", "-O", "^orphan_file"])
-            .arg(scratch)
-            .kill_on_drop(true)
-            .status()
-            .await?;
-        if !status.success() {
-            return Err(Error::Command {
-                program: "mkfs.ext4",
-                status,
+        let scratch = match drive {
+            Some(drive) => drive.prepare(shape.disk).await?,
+            None => {
+                let scratch = work.join(FILE);
+                drive::format(&scratch, shape.disk).await?;
+                scratch
             }
-            .into());
-        }
+        };
         let config = work.join("vm.json");
         shared_file(
             &config,
-            &serde_json::to_vec(&vm_config(image, work, shape, required))?,
+            &serde_json::to_vec(&vm_config(image, work, &scratch, shape, required))?,
         )
         .await?;
         // Kubernetes mounts a separately bounded emptyDir here; direct jail runs create it.
@@ -310,7 +313,15 @@ fn log_jail_ready(pid: Option<u32>) {
     }, "jail ready");
 }
 
-pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
+// How long the guest may take to end its programs and write everything to a drive that is kept.
+const SETTLE: Duration = Duration::from_secs(10);
+
+pub async fn run(
+    config: Config,
+    profile: &str,
+    session: &str,
+    drive_directory: Option<PathBuf>,
+) -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Err(Error::LinuxOnly.into());
     }
@@ -409,10 +420,16 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
         });
         let mut vm = None;
         let mut firewall = None;
+        // Its lock is held until the VM is reaped.
+        let mut drive = None;
+        let mut settles = false;
+        let termination_log = Path::new("/dev/termination-log");
         let result = async {
             let shutdown = crate::shutdown_signal();
             tokio::pin!(shutdown);
-            let termination_log = Path::new("/dev/termination-log");
+            if let Some(directory) = drive_directory {
+                drive = Some(phase("drive", async { Ok(drive::Drive::take(directory)?) }).await?);
+            }
             if let Some(delivery) = delivery {
                 tokio::select! {
                     result = phase("preconditions", delivery::Delivery::wait(delivery, jails.precondition_wait_seconds, &work, &required, termination_log)) => result?,
@@ -440,7 +457,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                 })
             });
             let child = tokio::select! {
-                child = launch(&image, &work, &shape, &pem,&required) => child?,
+                child = launch(&image, &work, &shape, &pem, &required, drive.as_ref()) => child?,
                 _ = &mut shutdown => return Ok(()),
             };
             let pid = child.id();
@@ -473,6 +490,7 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
                 return Ok(());
             }
             state.mark_ready();
+            settles = drive.is_some();
             log_jail_ready(pid);
             loop {
                 tokio::select! {
@@ -488,8 +506,18 @@ pub async fn run(config: Config, profile: &str, session: &str) -> Result<()> {
         }
         .await;
         state.stop();
+        if let Err(error) = &result
+            && let Some(Error::Drive(fault)) = error.downcast_ref::<Error>()
+        {
+            delivery::report(termination_log, &Report { drive: *fault }).await;
+        }
         let stopped_vm = match vm.as_mut() {
-            Some(child) => stop_vm(child).await,
+            Some(child) => {
+                if settles && child.try_wait()?.is_none() {
+                    settle(&guest).await;
+                }
+                stop_vm(child).await
+            }
             None => Ok(()),
         };
         stop.send_replace(true);
@@ -526,6 +554,22 @@ fn worker_error(
         Some(Ok(Err(error))) => error,
         Some(Err(error)) => error.into(),
         _ => Error::WorkerStopped.into(),
+    }
+}
+// A guest that does not answer is stopped all the same, and the next start repairs its drive.
+async fn settle(guest: &client::Guest) {
+    let depth = telemetry::detail!(crate::config::Category::VmLifecycle);
+    match guest.settle(SETTLE).await {
+        Ok(()) => {
+            tracing::info!(name: "vm_runner.drive.settled", target: crate::config::Category::VmLifecycle.target(), {
+                telemetry.detail = depth,
+            }, "drive settled");
+        }
+        Err(error) => {
+            tracing::warn!(name: "vm_runner.drive.unsettled", target: crate::config::Category::VmLifecycle.target(), {
+                telemetry.detail = depth, %error,
+            }, "the guest did not say its drive is written");
+        }
     }
 }
 async fn stop_vm(child: &mut tokio::process::Child) -> Result<()> {
@@ -702,6 +746,7 @@ mod tests {
         let value = vm_config(
             Path::new("/images/test"),
             Path::new("/run/vm-runner"),
+            Path::new("/drive/scratch.ext4"),
             &shape,
             &[],
         );
@@ -729,6 +774,7 @@ mod tests {
         let value = vm_config(
             Path::new("/images/test"),
             Path::new("/run/vm-runner"),
+            Path::new("/drive/scratch.ext4"),
             &shape,
             &[],
         );
@@ -751,6 +797,7 @@ mod tests {
         let gated = vm_config(
             Path::new("/images/test"),
             Path::new("/run/vm-runner"),
+            Path::new("/drive/scratch.ext4"),
             &shape,
             &["login".into()],
         );

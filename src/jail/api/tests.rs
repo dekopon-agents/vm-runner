@@ -8,6 +8,34 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const CONTROLLER: &str = "system:serviceaccount:test:controller";
 
+#[tokio::test]
+async fn only_a_guest_that_wrote_its_disk_counts_as_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guest.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let guest = Guest::new(path);
+    for (reply, settled) in [
+        (Some(json!({"ok":true})), true),
+        // A guest from before this request.
+        (
+            Some(json!({"outcome":"not_executed","reason":"invalid_request"})),
+            false,
+        ),
+        (None, false),
+    ] {
+        let server = async {
+            let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
+            assert_eq!(frame, json!({"op":"settle"}));
+            match reply {
+                Some(reply) => guest::write_frame(&mut stream, &reply).await.unwrap(),
+                None => tokio::time::sleep(Duration::from_millis(300)).await,
+            }
+        };
+        let ((), result) = tokio::join!(server, guest.settle(Duration::from_millis(200)));
+        assert_eq!(result.is_ok(), settled);
+    }
+}
+
 #[test]
 fn guest_measurements_are_recorded_and_only_the_time_limit_is_returned_to_the_controller() {
     use opentelemetry::trace::TracerProvider as _;

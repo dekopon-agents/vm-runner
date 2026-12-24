@@ -77,11 +77,13 @@ impl Controller {
     ) -> Result<Copying, Error> {
         let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
         let admitted = request.data::<Admitted>().ok_or(Error::Protocol)?;
+        let ends = admitted.arrived + files::LIMIT;
+        let claimed = self.admit(subject, vm, purpose, caller, ends).await?;
         let request = Request {
-            vm: Arc::new(self.claim(subject, vm, purpose)?),
+            vm: Arc::new(claimed),
             purpose,
             caller,
-            ends: admitted.arrived + files::LIMIT,
+            ends,
             admitted,
         };
         let (place, starting) = timeout_at(request.ends, request.vm.line.copy(caller))

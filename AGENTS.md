@@ -41,7 +41,10 @@ listing. One command must run for 200 seconds and answer once. One is ended at i
 by its caller hanging up after 5 seconds, and both must leave their files and free the VM. Only a
 program started with `setsid` may outlive its command. 8 MiB of random bytes must go in and out
 unchanged, an interrupted copy must leave the old file, and paths, `..` and links that lead outside the
-guest user's reach must be refused.
+guest user's reach must be refused. It then starts one VM three times on one kept disk. The second
+start must find a file, an installed wheel and a cookie, only its own logins, and `df` at the disk's
+size, and `rm` must work once the disk is full. The jail is then killed, and the third start must
+work on that full disk. No login may be on the disk after any of them.
 Both Guest builds check a two-minute recording, a subtitled 5× clip, frames during page loads
 and after a popup closes, browser loss and a full scratch disk. KVM PR guest reports
 encode time and sampled memory use for a five-minute recording on 1 vCPU and 512 MiB. Run `Test`'s steps before a push (Linux, with `tini` installed):

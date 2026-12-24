@@ -20,14 +20,18 @@ on vdb, and a formatted scratch ext4 on vdc. For profiles with boot precondition
 attaches a read-only vdd. Init installs its logins under `/run/preconditions` on tmpfs
 as 0440 root:1000 before the agent starts. Init pivots into an overlay backed
 by scratch, mounts `/artifacts` there for uid 1000, installs system/NSS/Node
-trust, and configures eth0 as 10.0.2.2/30 via 10.0.2.1, then execs Debian's `tini` as
+trust in memory, and configures eth0 as 10.0.2.2/30 via 10.0.2.1, then execs Debian's `tini` as
 PID 1 with the agent as its only child. Orphans such as `browse`'s detached Chromium
 reparent to tini, which reaps them; the agent waits only for its own execs.
+Vdc may be a [kept disk](../../README.md#kept-disks) from an earlier start, even a full one. Init
+recreates `/scratch/work`, makes the certificate stores anew for this start's CA, and removes what a browser or
+recorder that is gone left: `Singleton*` locks, `browse`'s tab state, `agent-browser`'s socket and
+`/scratch/recordings/active`. Cookies, other profile data and `/artifacts` stay.
 Init sets `vm.overcommit_memory=1`: in a 512 MiB guest the default heuristic refuses
 any single mapping larger than RAM, which is what V8's x64 CodeRange reservation is, so every
 Chromium renderer would die at startup. Exhaustion becomes an in-guest OOM kill instead of `ENOMEM`,
 and the victim can be the guest agent: tini then exits as PID 1, the guest panics and the jail
-exits, losing the browser, scratch and any running exec. That session's next exec returns
+exits, losing the browser, any running exec and a scratch disk that is not kept. That session's next exec returns
 `not_executed` with reason `boot_failure`.
 The `jail` user's default Node module and browser-cache paths point at the baked
 Playwright installation; no browser download is needed at exec time.
@@ -99,7 +103,8 @@ Use these checks when validating a particular site.
   Repeat successful public-content reads across two sessions and two threads;
   preserve DNS/egress failures, security blocks, CAPTCHA and partial renders.
 - Treat authenticated browsing as a separate credential and persistence design.
-  The guest currently holds no credential and loses its profile at jail expiry.
+  The image holds no credential. A browser profile lasts as long as the VM's files, so a signed-in
+  browser stays signed in on a [kept disk](../../README.md#kept-disks).
   Do not import desktop passwords, cookies, tokens or keychain material. A human
   verification requirement needs an owner interaction path, not a CAPTCHA solver.
 - Publish only an owner-authorized version, then review the deployment digest

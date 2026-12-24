@@ -62,6 +62,15 @@ impl Guest {
             .map_err(|_| Error::Deadline)?
             .map(|(reply, _closed)| reply)
     }
+    pub(super) async fn settle(&self, deadline: Duration) -> Result<(), Error> {
+        #[derive(serde::Deserialize)]
+        struct Settled {
+            #[serde(rename = "ok")]
+            _ok: bool,
+        }
+        let Settled { .. } = self.call(&Request::Settle, deadline).await?;
+        Ok(())
+    }
     pub(super) async fn copy(&self, copy: &Copy) -> Result<(CopyReply, Connection), Error> {
         self.ask(copy).await
     }

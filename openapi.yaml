@@ -94,6 +94,55 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/CloseRefusal'
+  /v1/sessions/{vm}/stop:
+    post:
+      parameters:
+      - name: vm
+        schema:
+          type: string
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '204':
+          description: ''
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Refusal'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/StopRefusal'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/StopRefusal'
+        '502':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/StopRefusal'
+        '503':
+          description: ''
+          content:
+            text/plain; charset=utf-8:
+              schema:
+                type: string
+        '504':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/StopRefusal'
   /v1/whoami:
     get:
       responses:
@@ -626,6 +675,7 @@ components:
       - duplicate
       - terminal
       - closed
+      - stopped
     Entry:
       type: object
       title: Entry
@@ -771,6 +821,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ListedSession'
+        stopped:
+          type: array
+          items:
+            $ref: '#/components/schemas/StoppedVm'
         budget:
           $ref: '#/components/schemas/BudgetUse'
     ListedSession:
@@ -797,6 +851,12 @@ components:
         reason:
           $ref: '#/components/schemas/EndReason'
         memoryMiB:
+          type: integer
+          format: uint64
+        diskMiB:
+          type: integer
+          format: uint64
+        diskUsedMiB:
           type: integer
           format: uint64
         ageSeconds:
@@ -900,6 +960,47 @@ components:
           type: string
         reason:
           $ref: '#/components/schemas/Reason'
+    StopCode:
+      type: string
+      enum:
+      - unknown_session
+      - disk_not_kept
+      - session_stop_failed
+      - session_stop_timeout
+    StopRefusal:
+      type: object
+      title: StopRefusal
+      required:
+      - error
+      - message
+      properties:
+        error:
+          $ref: '#/components/schemas/StopCode'
+        message:
+          type: string
+    StoppedVm:
+      type: object
+      title: StoppedVm
+      required:
+      - name
+      - profile
+      - diskMiB
+      - diskUsedMiB
+      - idleSeconds
+      properties:
+        name:
+          type: string
+        profile:
+          type: string
+        diskMiB:
+          type: integer
+          format: uint64
+        diskUsedMiB:
+          type: integer
+          format: uint64
+        idleSeconds:
+          type: integer
+          format: uint64
     Terminal:
       type: object
       anyOf:

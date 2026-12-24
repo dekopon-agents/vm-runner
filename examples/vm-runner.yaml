@@ -46,3 +46,4 @@ telemetry:
 budget:
   memoryMiB: 2304 # all VMs on this machine; each takes its shape's memoryMiB + 128
   perCaller: { running: 2 }
+  # disksGiB: 40 # all kept disks; needs jails.drivesHostPath, and then stopped VMs keep their files

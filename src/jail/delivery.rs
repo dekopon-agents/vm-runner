@@ -82,14 +82,14 @@ impl Gate {
     }
 }
 
-pub(super) async fn report(path: &Path, unconfirmed: &Unconfirmed) {
+pub(super) async fn report(path: &Path, message: &impl serde::Serialize) {
     let write = async {
-        tokio::fs::write(path, serde_json::to_vec(unconfirmed)?).await?;
+        tokio::fs::write(path, serde_json::to_vec(message)?).await?;
         Ok::<_, std::io::Error>(())
     };
     if let Err(error) = write.await {
         tracing::warn!(target: crate::config::Category::VmLifecycle.target(), %error,
-            "could not write precondition termination message");
+            "could not write the termination message");
     }
 }
 

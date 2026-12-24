@@ -263,7 +263,7 @@ async fn a_request_for_a_vm_is_authenticated_and_checked_before_it_reserves_anyt
     };
     let controller = Arc::clone(state.controller.as_ref().unwrap());
     let flights = &controller.flights;
-    let work = flights.admission(&poem::http::Method::POST);
+    let work = flights.admission(&poem::http::Method::POST, "");
     let every = u32::try_from(work.available_permits()).unwrap();
     let busy = work.acquire_many(every).await.unwrap();
     let client = TestClient::new(endpoint(

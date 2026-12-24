@@ -24,6 +24,7 @@ use tokio::{
 };
 
 pub(crate) mod files;
+mod settle;
 
 pub(crate) const FRAME_CAP: usize = 1024 * 1024;
 const EXEC_DEADLINE_MS: u32 = 1_200_000;
@@ -68,6 +69,9 @@ pub(crate) enum Request {
     },
     #[serde(rename = "ping")]
     Ping,
+    // Before a stop: ends the guest user's programs and writes everything to the disk.
+    #[serde(rename = "settle")]
+    Settle,
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -241,6 +245,20 @@ impl Guest {
                 )
                 .await
                 .map(|result| result.map(Response::Exec))
+            }
+            Request::Settle => {
+                let ended = match self.identity {
+                    Some((uid, _)) => settle::programs(Path::new("/proc"), uid).await,
+                    None => Ok(()),
+                };
+                tokio::task::spawn_blocking(rustix::fs::sync)
+                    .await
+                    .map_err(io::Error::other)?;
+                ended?;
+                Ok(Some(Response::Pong {
+                    ok: true,
+                    preconditions: Vec::new(),
+                }))
             }
             Request::Ping => Ok(Some(Response::Pong {
                 ok: true,

@@ -55,15 +55,40 @@ pub(super) struct Full {
     pub(super) sessions_in_use: Option<u64>,
     pub(super) max_sessions: Option<u32>,
 }
+impl Full {
+    // Found at a start that was admitted: a disk that is deleted for room on paper could not be.
+    pub(super) fn of_disks(most: u64, held: u64, needed: u64) -> Self {
+        Self {
+            message: format!(
+                "This machine's VM disks may use {most} MiB, and running VMs and stopped ones whose disk cannot be deleted now hold {held}; this one needs {needed}. No disk was deleted. Send it again in a minute, and tell the operator if it is refused twice."
+            ),
+            sessions_in_use: None,
+            max_sessions: None,
+        }
+    }
+}
 pub(super) struct Claim<'a> {
     pub(super) budget: &'a Budget,
     pub(super) subject: &'a str,
     pub(super) memory: u64,
+    pub(super) disk: u64,
+}
+// Stopped VMs are not counted: their disks go when a drive needs the room.
+fn disks_in_use<'a>(vms: impl IntoIterator<Item = &'a Session>) -> u64 {
+    vms.into_iter()
+        .map(Session::disk)
+        .fold(0, u64::saturating_add)
 }
 impl Claim<'_> {
-    fn fits<'a>(&self, vms: impl IntoIterator<Item = &'a Session>) -> bool {
-        let used = BudgetUse::of(self.budget, self.subject, vms);
-        !used.caller_is_full() && !used.machine_is_full_for(self.memory)
+    fn fits<'a>(&self, vms: impl IntoIterator<Item = &'a Session, IntoIter: Clone>) -> bool {
+        let vms = vms.into_iter();
+        let used = BudgetUse::of(self.budget, self.subject, vms.clone());
+        !used.caller_is_full()
+            && !used.machine_is_full_for(self.memory)
+            && !self.disks_are_full(disks_in_use(vms))
+    }
+    fn disks_are_full(&self, in_use: u64) -> bool {
+        self.disk > 0 && in_use.saturating_add(self.disk) > self.budget.disks_mib()
     }
 
     pub(super) fn refusal<'a>(&self, vms: impl IntoIterator<Item = &'a Session>) -> Option<Full> {
@@ -87,7 +112,15 @@ impl Claim<'_> {
                 used.memory, used.memory_in_use, self.memory
             ));
         }
-        said.push(self.way_on(&vms, now));
+        let disks = disks_in_use(vms.iter().copied());
+        let disks_are_full = self.disks_are_full(disks);
+        if disks_are_full {
+            said.push(format!(
+                "This machine's VM disks may use {} MiB and running VMs hold {disks}, which is not deleted for room; this one needs {}.",
+                self.budget.disks_mib(), self.disk
+            ));
+        }
+        said.push(self.way_on(&vms, disks_are_full, now));
         let caller_is_full = used.caller_is_full();
         Some(Full {
             message: said.join(" "),
@@ -96,7 +129,7 @@ impl Claim<'_> {
         })
     }
 
-    fn way_on(&self, vms: &[&Session], now: u64) -> String {
+    fn way_on(&self, vms: &[&Session], disks_are_full: bool, now: u64) -> String {
         let mut own: Vec<_> = vms
             .iter()
             .copied()
@@ -111,18 +144,39 @@ impl Claim<'_> {
         };
         let live = &own[..own.iter().filter(|vm| !vm.is_retiring()).count()];
         let wait = self.wait(vms, now);
+        // A disk that was stopped for room would be the next one deleted for it.
+        let stopping = !disks_are_full && live.iter().all(|vm| vm.keeps_its_disk());
         match self.making_room(vms, live) {
             Some(vms) if !vms.is_empty() => {
                 let names: Vec<_> = vms.iter().map(|vm| full_name(vm)).collect();
-                let cost = if vms.iter().any(|vm| vm.in_use()) {
-                    ", which ends what it is running"
+                let whose = if vms.len() == 1 { "its" } else { "their" };
+                let files = if stopping {
+                    format!("keeps {whose} files")
+                } else if vms.iter().any(|vm| vm.keeps_its_disk()) {
+                    format!("deletes {whose} files")
+                } else {
+                    String::new()
+                };
+                let work = if vms.iter().any(|vm| vm.in_use()) {
+                    "ends what it is running"
                 } else {
                     ""
                 };
-                format!("{yours} Close {}{cost}, or e{wait}", names.join(" and "))
+                let costs: Vec<_> = [work, &files]
+                    .into_iter()
+                    .filter(|cost| !cost.is_empty())
+                    .collect();
+                let cost = if costs.is_empty() {
+                    String::new()
+                } else {
+                    format!(", which {}", costs.join(" and "))
+                };
+                let end = if stopping { "Stop" } else { "Close" };
+                format!("{yours} {end} {}{cost}, or e{wait}", names.join(" and "))
             }
             None if !live.is_empty() => {
-                format!("{yours} Closing them would not make room. E{wait}")
+                let ending = if stopping { "Stopping" } else { "Closing" };
+                format!("{yours} {ending} them would not make room. E{wait}")
             }
             _ => format!("{yours} E{wait}"),
         }
@@ -185,7 +239,12 @@ fn full_name(vm: &Session) -> String {
 fn describe(vm: &Session, now: u64) -> String {
     let name = full_name(vm);
     if vm.is_retiring() {
-        return format!("{name}, closing");
+        let ending = if vm.keeps_its_disk() {
+            "stopping"
+        } else {
+            "closing"
+        };
+        return format!("{name}, {ending}");
     }
     if vm.in_use() {
         return format!("{name}, running a command or a copy");

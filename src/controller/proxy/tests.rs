@@ -21,6 +21,9 @@ pub(crate) struct Fixture {
     captured: Captures,
     pods: Arc<Mutex<HashMap<String, Value>>>,
     unplaced: Arc<Mutex<HashSet<String>>>,
+    // A deleted pod stays, terminating, until the test takes it out of `pods`.
+    lingers: Arc<std::sync::atomic::AtomicBool>,
+    graces: Arc<Mutex<Vec<Value>>>,
     calls: Arc<AtomicUsize>,
     create_pause: Arc<tokio::sync::Semaphore>,
     create_started: Arc<tokio::sync::Notify>,
@@ -85,6 +88,10 @@ impl Fixture {
         let cluster = Arc::clone(&pods);
         let unplaced = Arc::new(Mutex::new(HashSet::<String>::new()));
         let waiting_for_a_node = Arc::clone(&unplaced);
+        let lingers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let terminating = Arc::clone(&lingers);
+        let graces = Arc::new(Mutex::new(Vec::new()));
+        let given = Arc::clone(&graces);
         tasks.spawn(async move {
             let mut exchanges = tokio::task::JoinSet::new();
             while let Some((request, send)) = mock.next_request().await {
@@ -96,11 +103,17 @@ impl Fixture {
                 let current_status = Arc::clone(&current_status);
                 let cluster = Arc::clone(&cluster);
                 let waiting_for_a_node = Arc::clone(&waiting_for_a_node);
+                let terminating = Arc::clone(&terminating);
+                let given = Arc::clone(&given);
                 exchanges.spawn(async move {
                     let method = request.method().clone();
                     let uri = request.uri().clone();
                     let name = uri.path().rsplit('/').next().unwrap().to_owned();
                     let body = request.into_body().collect().await.unwrap().to_bytes();
+                    if method == "DELETE" {
+                        let options: Value = serde_json::from_slice(&body).unwrap();
+                        given.lock().unwrap().push(options["gracePeriodSeconds"].clone());
+                    }
                     let stalled = stalls.lock().unwrap().take_if(|(stalled, resource)| {
                         method == *stalled && uri.path().contains(&format!("/{resource}"))
                     });
@@ -160,6 +173,10 @@ impl Fixture {
                                         pod["status"] = json!({"phase":"Pending"});
                                     }
                                     pod
+                                }
+                                ("DELETE", Some(pod)) if terminating.load(Ordering::SeqCst) => {
+                                    pod["metadata"]["deletionTimestamp"] = json!("2026-09-26T00:00:00Z");
+                                    pod.clone()
                                 }
                                 ("DELETE", Some(_)) => cluster.remove(&name).unwrap(),
                                 _ => panic!("unexpected Kubernetes method"),
@@ -238,6 +255,8 @@ impl Fixture {
             captured,
             pods,
             unplaced,
+            lingers,
+            graces,
             calls,
             create_pause,
             create_started,

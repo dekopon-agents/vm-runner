@@ -24,6 +24,9 @@ enum Command {
         profile: String,
         #[arg(long)]
         session: String,
+        /// A directory whose disk is kept: it is made on the first start and used again on the next
+        #[arg(long)]
+        drive: Option<PathBuf>,
     },
     Serve {
         #[arg(long)]
@@ -113,10 +116,13 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error + Send + 
     }
     #[cfg(unix)]
     if let Command::Jail {
-        profile, session, ..
+        profile,
+        session,
+        drive,
+        ..
     } = command
     {
-        return vm_runner::jail::run(config, &profile, &session).await;
+        return vm_runner::jail::run(config, &profile, &session, drive).await;
     }
     if let Command::Egress {
         profile,

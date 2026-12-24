@@ -293,7 +293,7 @@ async fn a_request_for_a_vm_is_authenticated_and_checked_before_it_reserves_anyt
         (
             "other.default",
             "bad_profile",
-            "no profile here is named \"other\"; put one the operator configured before the dot",
+            "no profile here is named \"other\"; there is travel",
         ),
     ] {
         let response = exec(vm)

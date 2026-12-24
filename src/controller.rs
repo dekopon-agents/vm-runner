@@ -44,6 +44,15 @@ enum SessionState {
 pub(crate) struct Listed {
     sessions: Vec<ListedSession>,
     budget: budget::BudgetUse,
+    profiles: Vec<ListedProfile>,
+}
+#[derive(Object)]
+struct ListedProfile {
+    name: String,
+    opens: Vec<String>,
+    takes: Vec<String>,
+    #[oai(rename = "memoryMiB")]
+    memory: u64,
 }
 #[derive(Clone, Copy, poem_openapi::Enum)]
 #[oai(rename_all = "snake_case")]
@@ -448,17 +457,18 @@ impl Controller {
         if let Some((key, _)) = live {
             return Ok(key.clone());
         }
-        let bad_profile = || proxy::Error::BadProfile(profile_name.into());
-        let profile = self
+        let (_, profile, shape) = self
             .config
-            .profiles
-            .get(profile_name)
-            .ok_or_else(bad_profile)?;
-        let shape = self
-            .config
-            .shapes
-            .get(&profile.shape)
-            .ok_or_else(bad_profile)?;
+            .vm_profiles()
+            .find(|(name, ..)| *name == profile_name)
+            .ok_or_else(|| proxy::Error::BadProfile {
+                asked: profile_name.into(),
+                known: self
+                    .config
+                    .vm_profiles()
+                    .map(|(name, ..)| name.into())
+                    .collect(),
+            })?;
         purpose.may_start(profile)?;
         let claim = budget::Claim {
             budget: &self.config.budget,
@@ -519,6 +529,16 @@ impl Controller {
         Listed {
             sessions: listed,
             budget: budget::BudgetUse::of(&self.config.budget, subject, sessions.values()),
+            profiles: self
+                .config
+                .vm_profiles()
+                .map(|(name, profile, shape)| ListedProfile {
+                    name: name.into(),
+                    opens: profile.egress.allow.clone(),
+                    takes: profile.preconditions.sorted_names(),
+                    memory: shape.pod_memory(),
+                })
+                .collect(),
         }
     }
 

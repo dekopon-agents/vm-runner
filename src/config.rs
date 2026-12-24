@@ -94,6 +94,13 @@ impl Profile {
         self.models.unwrap_or(self.preconditions.is_empty())
     }
 }
+impl Config {
+    pub(crate) fn vm_profiles(&self) -> impl Iterator<Item = (&str, &Profile, &Shape)> {
+        self.profiles.0.iter().filter_map(|(name, profile)| {
+            Some((name.as_str(), profile, self.shapes.get(&profile.shape)?))
+        })
+    }
+}
 pub(crate) type Requirements = Names<Requirement>;
 
 impl Default for Requirements {

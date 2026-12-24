@@ -1016,7 +1016,10 @@ async fn a_vm_is_its_callers_by_profile_and_name_and_reserving_one_starts_nothin
     ));
     for vm in ["missing.a", ".a"] {
         let refused = controller.create("system:serviceaccount:third:default", vm);
-        assert!(matches!(refused, Err(proxy::Error::BadProfile(_))), "{vm}");
+        assert!(
+            matches!(refused, Err(proxy::Error::BadProfile { .. })),
+            "{vm}"
+        );
     }
     assert_eq!(controller.sessions.lock().unwrap().len(), 3);
 }
@@ -1063,6 +1066,12 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
     let client = session_client(fixture.config, Arc::clone(&controller)).await;
     let owned_id = controller.create(SUBJECT_VALUE, "travel.second").unwrap();
     controller.create(subject, "travel.foreign").unwrap();
+    let profiles = json!([{
+        "name":"travel",
+        "opens":["https://www.google.com", "https://*.google.com", "https://*.gstatic.com", "https://*.googleapis.com"],
+        "takes":[],
+        "memoryMiB":1152
+    }]);
 
     let listed = client
         .get("/v1/sessions")
@@ -1075,7 +1084,7 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
         json!({"sessions":[
             {"sessionId":id,"name":"default","profile":"travel","state":"pending","memoryMiB":1152},
             {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending","memoryMiB":1152}
-        ],"budget":{"memoryMiB":10368,"memoryInUseMiB":3456,"sessionsInUse":2,"maxSessions":2}})
+        ],"budget":{"memoryMiB":10368,"memoryInUseMiB":3456,"sessionsInUse":2,"maxSessions":2},"profiles":profiles})
     );
 
     for candidate in [path.as_str(), &format!("/v1/sessions/{id}")] {
@@ -1130,7 +1139,7 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
             json!({"sessions":[
                 {"sessionId":id,"name":"default","profile":"travel","state":"down","reason":"closed","memoryMiB":1152},
                 {"sessionId":owned_id,"name":"second","profile":"travel","state":"pending","memoryMiB":1152}
-            ],"budget":{"memoryMiB":10368,"memoryInUseMiB":3456,"sessionsInUse":2,"maxSessions":2}})
+            ],"budget":{"memoryMiB":10368,"memoryInUseMiB":3456,"sessionsInUse":2,"maxSessions":2},"profiles":profiles})
         );
 
         gone(&mut mock, "GET", POD_PATH).await;
@@ -1154,6 +1163,109 @@ async fn only_the_verified_subject_can_list_or_close_its_sessions_and_quota_wait
         "unexpected Kubernetes request"
     );
     fixture.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn every_caller_is_told_the_same_profiles_and_exec_knows_exactly_those() {
+    use crate::tests::Fixture;
+    use poem::http::StatusCode;
+
+    let mut fixture = Fixture::new().await;
+    let subject = "system:serviceaccount:other:default";
+    fixture.config.auth.subjects.push(subject.into());
+    let mut other_claims = fixture.claims();
+    other_claims["sub"] = json!(subject);
+    let callers = [fixture.claims(), other_claims]
+        .map(|claims| format!("Bearer {}", fixture.token(&claims, "ec")));
+
+    let (mut controller, mut mock) = setup(vec![]).await;
+    let config = Arc::get_mut(&mut controller.config).unwrap();
+    config.shapes = serde_yaml_ng::from_str(
+        "small: {vcpus: 1, memoryMiB: 512, diskMiB: 4096}\nlarge: {vcpus: 1, memoryMiB: 1024, diskMiB: 4096}",
+    )
+    .unwrap();
+    let profiles = [
+        ("qa", "large", "'https://*.site.example'", "persona: {kind: jwt}"),
+        ("travel", "large", "'https://z.example:8443', 'http://a.example'", ""),
+        ("build", "small", "'https://b.example'", "site: {kind: jwt}, admin: {kind: jwt}"),
+    ]
+    .map(|(name, shape, allow, logins)| {
+        format!(
+            "{name}: {{shape: {shape}, image: guest, browser: headless, idleSeconds: 300, maxSeconds: 1800, \
+             egress: {{allow: [{allow}], dns: runner}}, preconditions: {{{logins}}}}}\n"
+        )
+    });
+    config.profiles = serde_yaml_ng::from_str(&profiles.concat()).unwrap();
+    // Nothing fits, so a profile the runner knows is refused for room and no VM starts.
+    config.budget.memory = std::num::NonZeroU64::MIN;
+    let client = session_client(fixture.config, Arc::new(controller)).await;
+
+    for caller in &callers {
+        let listed = client
+            .get("/v1/sessions")
+            .header("Authorization", caller)
+            .send()
+            .await;
+        let listed = without_times(listed).await;
+        assert_eq!(
+            listed,
+            json!({
+                "sessions":[],
+                "budget":{"memoryMiB":1,"memoryInUseMiB":0,"sessionsInUse":0,"maxSessions":2},
+                "profiles":[
+                    {"name":"qa","opens":["https://*.site.example"],"takes":["persona"],"memoryMiB":1152},
+                    {"name":"travel","opens":["https://z.example:8443","http://a.example"],"takes":[],"memoryMiB":1152},
+                    {"name":"build","opens":["https://b.example"],"takes":["admin","site"],"memoryMiB":640}
+                ]
+            })
+        );
+        let exec = async |profile: &str| {
+            let response = client
+                .post(format!("/v1/sessions/{profile}.a/exec"))
+                .header("Authorization", caller)
+                .body_json(&json!({"argv":["true"],"deadlineMs":1000}))
+                .send()
+                .await;
+            response.assert_status(StatusCode::BAD_REQUEST);
+            response.0.into_body().into_json::<Value>().await.unwrap()
+        };
+        for profile in listed["profiles"].as_array().unwrap() {
+            let refused = exec(profile["name"].as_str().unwrap()).await;
+            assert_eq!(refused["reason"], "quota", "{profile}");
+        }
+        assert_eq!(
+            exec("other").await,
+            json!({
+                "outcome":"not_executed", "reason":"bad_profile",
+                "message":"no profile here is named \"other\"; there are qa, travel and build"
+            })
+        );
+    }
+    assert!(
+        mock.poll_request().is_pending(),
+        "unexpected Kubernetes request"
+    );
+    fixture.tasks.shutdown().await;
+}
+#[test]
+fn a_wrong_profile_name_is_answered_with_however_many_there_are() {
+    for (known, message) in [
+        (
+            &[][..],
+            "no profile here is named \"other\"; there are none",
+        ),
+        (&["qa"], "no profile here is named \"other\"; there is qa"),
+        (
+            &["qa", "travel"],
+            "no profile here is named \"other\"; there are qa and travel",
+        ),
+    ] {
+        let refused = proxy::Error::BadProfile {
+            asked: "other".into(),
+            known: known.iter().map(|name| (*name).into()).collect(),
+        };
+        assert_eq!(refused.to_string(), message);
+    }
 }
 
 #[tokio::test]

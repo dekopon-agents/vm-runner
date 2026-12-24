@@ -29,17 +29,6 @@ for own in CLAUDE_CODE_OAUTH_TOKEN=own CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3
     [ "$(claude_login "$own")" = "$own" ]
 done
 uv --version | grep -Ex 'uv 0\.12\.21( \([^)]*\))?'
-[ "$(pi --version)" = 1.2.0 ]
-node /opt/pi/sse-smoke.cjs /opt/pi/node_modules/openai/core/streaming.js /home/jail/.pi-proxy/response.sse
-node -e 'const l=require("/opt/pi/package-lock.json"); const p=l.packages["node_modules/@earendil-works/pi-coding-agent"]; if(p.version!=="1.2.0"||p.integrity!=="sha512-h/4WaVWv1VlCaY8x8qEN5U+7jbF/e7+Ck6moPeEOFn5juMTWwNAXjwgYM7gRgbBYh8Zppwt6qWvJDzNTf4GNEQ==") process.exit(1)'
-# With no model route and no network the wrapper must not find a public fallback.
-if timeout 20 pi --provider vm-proxy --model sol --print 'offline route probe' > /tmp/pi-out 2>/tmp/pi-err; then
-    echo 'unrouted pi call unexpectedly succeeded' >&2; exit 1
-fi
-if grep -Eqi 'openai\.com|openrouter\.ai' /tmp/pi-err; then
-    echo 'public fallback in pi failure' >&2; exit 1
-fi
-rm -f /tmp/pi-out /tmp/pi-err
 [ "$(uv cache dir)" = /home/jail/.cache/uv ]
 work=$(mktemp -d /home/jail/toolkit-smoke.XXXXXX)
 trap 'rm -rf "$work"' EXIT HUP INT TERM

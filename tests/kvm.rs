@@ -149,32 +149,31 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         assert_eq!(received_models.upstream_calls(), 1);
         if pr_guest {
             assert_eq!(exec(&api, &token, "cat /proc/sys/vm/overcommit_memory").await["stdout"], "1\n", "V8's x64 CodeRange reservation exceeds the 512 MiB guest's RAM; heuristic overcommit refuses it");
-            let pre_pi_script = "browse open about:blank";
+            let browse_script = "browse open about:blank";
             let attempt = tokio::time::timeout(Duration::from_secs(20), api.post("http://127.0.0.1:8080/exec")
                 .bearer_auth(&token)
-                .json(&json!({"argv":["/bin/sh","-c",pre_pi_script],"deadlineMs":25000}))
+                .json(&json!({"argv":["/bin/sh","-c",browse_script],"deadlineMs":25000}))
                 .send()).await;
-            let pre_pi_ready = match attempt {
+            let browse_ready = match attempt {
                 Ok(Ok(response)) => {
                     let status = response.status();
                     let body: Value = response.json().await.unwrap_or_default();
-                    println!("pre-pi browse open about:blank (HTTP {status}): {body}");
+                    println!("browse open about:blank (HTTP {status}): {body}");
                     status == 200 && body["outcome"] == "executed" && body["exitCode"] == 0
                 }
-                Ok(Err(error)) => { println!("pre-pi browse open about:blank transport error: {error}"); false }
-                Err(_) => { println!("pre-pi browse open about:blank timed out after 20 s"); false }
+                Ok(Err(error)) => { println!("browse open about:blank transport error: {error}"); false }
+                Err(_) => { println!("browse open about:blank timed out after 20 s"); false }
             };
-            if !pre_pi_ready {
+            if !browse_ready {
                 browser_diagnostic(&api, &token).await;
                 stderr_probe_on_failure(&api, &token, "about:blank").await;
             }
-            assert!(pre_pi_ready, "browse must work before the pi child call");
-            let result = exec(&api, &token, "pi --no-session --no-tools --no-mcp --provider vm-proxy --model sol --print 'Reply CANNED_SOL_OK exactly'").await;
-            println!("child stdout: {}", result["stdout"]);
-            assert!(result["stdout"].as_str().unwrap().contains("CANNED_SOL_OK"));
+            assert!(browse_ready, "browse must work before the streamed model call");
+            let result = exec(&api, &token, "curl --fail --silent --show-error --http1.1 --max-time 15 -H 'authorization: Bearer guest-no-credential' -H 'content-type: application/json' -d '{\"model\":\"sol\",\"stream\":true,\"input\":\"Reply CANNED_SOL_OK exactly\"}' https://models.vm.internal/v1/responses").await;
+            assert!(result["stdout"].as_str().unwrap().contains("CANNED_SOL_OK"), "{result}");
             let seen = received_models.requests.lock().await.recv().await.unwrap();
             assert_eq!((seen.path.as_str(), seen.subjects.as_slice(), seen.model.as_str(), seen.admitted), ("/v1/responses", ["test:kvm-vm".to_owned()].as_slice(), "sol", true));
-            assert_eq!(seen.authorization.as_deref(), Some("Bearer guest-no-credential"), "child must send only the baked non-secret key");
+            assert_eq!(seen.authorization.as_deref(), Some("Bearer guest-no-credential"), "the route must pass on the guest's own bearer unchanged");
             assert_eq!(received_models.upstream_calls(), 2);
         }
         let denied = exec(&api, &token, "curl --silent --show-error --http1.1 --max-time 15 -w '\\n%{http_code}' -H 'authorization: Bearer guest-no-credential' -H 'content-type: application/json' -d '{\"model\":\"unlisted\",\"stream\":true,\"input\":\"deny\"}' https://models.vm.internal/v1/responses").await;
@@ -1020,7 +1019,7 @@ async fn model_upstream() -> (
                                 .unwrap()
                         } else if path == "/v1/responses" {
                             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let body = include_bytes!("../images/guest/pi/response.sse");
+                            let body = include_bytes!("model-response.sse");
                             hyper::Response::builder()
                                 .header("content-type", "text/event-stream")
                                 .body(http_body_util::Full::new(hyper::body::Bytes::from_static(

@@ -87,12 +87,15 @@ impl Stack {
         self.ask(reqwest::Method::POST, &format!("{VM}/exec"))
             .json(&json!({"argv":["/bin/sh","-c",script],"deadlineMs":deadline_ms}))
     }
+    fn copy(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.ask(method, &format!("{VM}/files"))
+            .query(&[("path", path)])
+    }
     async fn put(&self, path: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
-        let put = self.ask(reqwest::Method::PUT, &format!("{VM}/files/{path}"));
-        said(put.body(bytes)).await
+        said(self.copy(reqwest::Method::PUT, path).body(bytes)).await
     }
     async fn get(&self, path: &str) -> (StatusCode, Value) {
-        said(self.ask(reqwest::Method::GET, &format!("{VM}/files/{path}"))).await
+        said(self.copy(reqwest::Method::GET, path)).await
     }
     async fn lines(&self, file: &str) -> Vec<String> {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -217,7 +220,7 @@ async fn copying_in_starts_the_vm_and_eight_mebibytes_come_out_as_they_went_in()
     assert_eq!(stack.controller.vms(), 0);
     let mut sent = vec![0; 8 * 1024 * 1024];
     aws_lc_rs::rand::fill(&mut sent).unwrap();
-    let put = stack.put("out%20dir%2F..%2Frandom", sent.clone());
+    let put = stack.put("out dir/../random", sent.clone());
     assert_eq!(put.await.0, StatusCode::NOT_FOUND);
     assert_eq!(stack.controller.vms(), 1);
     assert_eq!(
@@ -225,9 +228,9 @@ async fn copying_in_starts_the_vm_and_eight_mebibytes_come_out_as_they_went_in()
         (StatusCode::NO_CONTENT, Value::Null)
     );
     let absolute = stack.home.path().join("random");
-    let absolute = absolute.to_str().unwrap().replace('/', "%2F");
-    for path in ["random", &absolute] {
-        let get = stack.ask(reqwest::Method::GET, &format!("{VM}/files/{path}"));
+    let absolute = absolute.to_str().unwrap();
+    for path in ["random", absolute] {
+        let get = stack.copy(reqwest::Method::GET, path);
         let response = get.send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.content_length(), Some(sent.len() as u64));
@@ -236,10 +239,7 @@ async fn copying_in_starts_the_vm_and_eight_mebibytes_come_out_as_they_went_in()
         assert_eq!(response.headers()["sha256"], digest.as_str());
         assert!(response.bytes().await.unwrap() == sent);
     }
-    assert_eq!(
-        stack.get("%2E%2E%2F..%2Fno-such").await.1["reason"],
-        "not_found"
-    );
+    assert_eq!(stack.get("../../no-such").await.1["reason"], "not_found");
     std::fs::create_dir(stack.home.path().join("directory")).unwrap();
     std::fs::write(stack.home.path().join("directory/four"), "four").unwrap();
     assert_eq!(
@@ -254,6 +254,50 @@ async fn copying_in_starts_the_vm_and_eight_mebibytes_come_out_as_they_went_in()
 }
 
 #[tokio::test]
+async fn a_copys_path_is_an_ordinary_query_value_and_no_longer_a_url_segment() {
+    let stack = Stack::new().await;
+    let home = stack.home.path().to_owned();
+    let raw = |method: reqwest::Method, rest: &str| stack.ask(method, &format!("{VM}/files{rest}"));
+    for method in [reqwest::Method::GET, reqwest::Method::PUT] {
+        let old = raw(method.clone(), "/random").body("x").send().await;
+        assert_eq!(old.unwrap().status(), StatusCode::NOT_FOUND);
+        let (status, body) = said(raw(method, "").body("x")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            json!({"outcome":"not_executed","reason":"invalid_request",
+                "message":"failed to parse parameter `path`: Type \"string\" expects an input value."})
+        );
+    }
+    assert_eq!(stack.controller.vms(), 0);
+
+    std::fs::create_dir_all(home.join("out dir/deep")).unwrap();
+    let absolute = home.join("absolute.mp4");
+    let absolute = absolute.to_str().unwrap();
+    for (query, file) in [
+        (absolute, "absolute.mp4"),
+        ("out%20dir/deep/cart.csv", "out dir/deep/cart.csv"),
+        ("caf%C3%A9%20menu.txt", "café menu.txt"),
+        (
+            "out+dir/caf%C3%A9+1%2B1%26100%25%23.txt",
+            "out dir/café 1+1&100%#.txt",
+        ),
+    ] {
+        let query = format!("?path={query}");
+        let put = raw(reqwest::Method::PUT, &query).body(file);
+        assert_eq!(said(put).await, (StatusCode::NO_CONTENT, Value::Null));
+        assert_eq!(std::fs::read_to_string(home.join(file)).unwrap(), file);
+        let get = raw(reqwest::Method::GET, &query).send().await.unwrap();
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(get.text().await.unwrap(), file);
+    }
+    let (status, body) = said(raw(reqwest::Method::GET, "?path=")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["reason"], "not_found");
+    stack.close().await;
+}
+
+#[tokio::test]
 async fn a_caller_that_breaks_off_a_copy_in_leaves_the_old_file() {
     let stack = Stack::new().await;
     assert_eq!(
@@ -264,7 +308,7 @@ async fn a_caller_that_breaks_off_a_copy_in_leaves_the_old_file() {
     let address = address.split('/').next().unwrap();
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
     let head = format!(
-        "PUT /v1/sessions/{VM}/files/file HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: 1000000\r\n\r\n",
+        "PUT /v1/sessions/{VM}/files?path=file HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: 1000000\r\n\r\n",
         stack.token
     );
     stream.write_all(head.as_bytes()).await.unwrap();
@@ -305,7 +349,7 @@ async fn a_copy_is_refused_with_its_status_and_a_way_on() {
     // Refused before the VM starts, so before any byte moves.
     assert_eq!(stack.put("big", vec![0; MIB + 1]).await, too_large(MIB + 1));
     let chunked = stack
-        .ask(reqwest::Method::PUT, &format!("{VM}/files/big"))
+        .copy(reqwest::Method::PUT, "big")
         .header("Transfer-Encoding", "chunked")
         .body(reqwest::Body::wrap(http_body_util::StreamBody::new(
             futures_util::stream::once(async {
@@ -328,7 +372,7 @@ async fn a_copy_is_refused_with_its_status_and_a_way_on() {
     );
     assert_eq!(stack.put("none", vec![]).await.0, StatusCode::NO_CONTENT);
     assert_eq!(std::fs::read(home.join("none")).unwrap(), b"");
-    let whole = stack.ask(reqwest::Method::GET, &format!("{VM}/files/big"));
+    let whole = stack.copy(reqwest::Method::GET, "big");
     let whole = whole.send().await.unwrap().bytes().await.unwrap();
     assert_eq!(whole.len(), MIB);
     std::fs::write(home.join("big"), vec![0; MIB + 1]).unwrap();

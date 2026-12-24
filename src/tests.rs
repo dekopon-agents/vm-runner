@@ -156,7 +156,7 @@ async fn a_path_that_names_no_vm_reaches_no_span() {
         client
             .post(format!("/v1/sessions/{vm}/exec"))
             .body_json(&json!({"argv":["true"],"deadlineMs":1000})),
-        client.get(format!("/v1/sessions/{vm}/files/private-sentinel")),
+        client.get(format!("/v1/sessions/{vm}/files?path=private-sentinel")),
     ] {
         request
             .header("Authorization", format!("Bearer {token}"))
@@ -276,7 +276,7 @@ async fn a_request_for_a_vm_is_authenticated_and_checked_before_it_reserves_anyt
     let bearer = format!("Bearer {token}");
     let exec = |vm: &str| client.post(format!("/v1/sessions/{vm}/exec"));
     let run = json!({"argv":["true"],"deadlineMs":1000});
-    let put = client.put("/v1/sessions/travel.default/files/cart.csv");
+    let put = client.put("/v1/sessions/travel.default/files?path=cart.csv");
     for request in [exec("travel.default").body_json(&run), put.body("cart")] {
         let response = request.send().await;
         response.assert_status(StatusCode::UNAUTHORIZED);

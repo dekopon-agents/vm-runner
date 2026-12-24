@@ -3,7 +3,7 @@ use crate::{Admitted, caller::Caller, egress::push, files};
 use poem::http::StatusCode;
 use poem_openapi::{
     ApiResponse, OpenApi, Union,
-    param::{Header, Path},
+    param::{Header, Path, Query},
     payload::Json,
 };
 use serde::{Deserialize, Serialize};

@@ -153,6 +153,9 @@ with reason `quota` and nothing is deleted:
 {"outcome":"not_executed","reason":"quota","message":"This machine's VM disks may use 7168 MiB and running VMs hold 4096, which is not deleted for room; this one needs 4096. Yours: travel.buyer, idle 12 min. Close travel.buyer, which deletes its files, or expect room in about 18 min if idle VMs stay idle."}
 ```
 
+A disk that makes way for a new one is deleted only once the new one exists. If the runner dies before
+that, its next start puts the disk back.
+
 A stopped disk that a jail still holds, or that cannot be renamed, is passed over. One whose record
 cannot be read stays and counts at its file's size, or as all of `disksGiB` if that cannot be read
 either. When such disks take the room, the refusal says how much they and running VMs hold and to tell

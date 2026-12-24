@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    controller::drives::{Drives, Why},
+    controller::drives::{Drives, Moved, in_order_of_return},
     drive::FILE,
 };
 use std::path::{Path, PathBuf};
@@ -428,13 +428,124 @@ fn a_disk_taken_for_room_comes_back_as_it_was_when_the_start_fails_after_all() {
     let used = std::time::UNIX_EPOCH + Duration::from_secs(100);
     drives.touch(&key, used).unwrap();
 
-    let deleted = drives.delete(&key, Why::Room).unwrap();
+    let new = Key::of(SUBJECT, "travel", "new");
+    let moved = drives.make_way(&key, &new).unwrap();
     assert!(drives.find(&key).unwrap().is_none());
-    deleted.restore();
+    moved.restore();
     assert_eq!(drives.find(&key).unwrap().unwrap().last_used(), 100);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "files");
-    drives.delete(&key, Why::Room).unwrap().clear();
+    let moved = drives.make_way(&key, &new).unwrap();
+    moved.delete().unwrap().clear();
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_runner_killed_while_it_makes_room_loses_no_disk_that_nothing_replaced() {
+    for new_exists in [false, true] {
+        let mut s = keeping(2 * DISK_GIB).await;
+        for (vm, at) in [("travel.a", 100), ("travel.b", 200)] {
+            s.run(vm).await;
+            s.stopped(vm).await;
+            s.write(vm);
+            s.used(vm, at);
+        }
+        s.restart_with(|config| {
+            config.shapes.0[0].1.disk = std::num::NonZeroU32::new(8192).unwrap();
+        })
+        .await;
+        {
+            let controller = &s.f.controller;
+            let vm = controller.claim(SUBJECT, "travel.big", Use::Command);
+            let vm = vm.unwrap();
+            let drives = controller.drives.as_ref().unwrap();
+            let sessions = controller.sessions.lock().unwrap();
+            let new = sessions[&vm.key].drive.as_ref().unwrap();
+            let mut moved = Vec::new();
+            if new_exists {
+                controller.make_ready(drives, &sessions, new, &mut moved)
+            } else {
+                controller.make_room(drives, &sessions, new, &mut moved)
+            }
+            .unwrap();
+            assert_eq!(moved.len(), 2);
+        }
+        assert!(!s.drive(SUBJECT, "travel.a").exists());
+        assert!(!s.drive(SUBJECT, "travel.b").exists());
+
+        s.restart().await;
+        if new_exists {
+            assert_eq!(s.drives(), [s.drive(SUBJECT, "travel.big")]);
+            assert_eq!(s.stopped_names().await, ["big"]);
+        } else {
+            assert_eq!(s.stopped_names().await, ["a", "b"]);
+            assert_eq!(s.drives().len(), 2);
+            let drives = s.f.controller.drives.as_ref().unwrap();
+            for (name, used) in [("a", 100), ("b", 200)] {
+                let key = Key::of(SUBJECT, "travel", name);
+                assert_eq!(drives.find(&key).unwrap().unwrap().last_used(), used);
+                let file = std::fs::read(drives.directory(&key).join(FILE)).unwrap();
+                assert_eq!(file, "x".repeat(3 << 20).as_bytes());
+            }
+            s.run("travel.a").await;
+            assert_eq!(s.stopped_names().await, ["b"]);
+        }
+        s.stop().await;
+    }
+}
+
+fn made(drives: &Drives, name: &str, files: &str) -> Key {
+    let key = Key::of(SUBJECT, "travel", name);
+    let image = format!("guest@sha256:{}", "a".repeat(64));
+    drives.create(&key, &image, 4096).unwrap();
+    std::fs::write(drives.directory(&key).join(FILE), files).unwrap();
+    key
+}
+fn files(drives: &Drives, key: &Key) -> String {
+    std::fs::read_to_string(drives.directory(key).join(FILE)).unwrap()
+}
+
+#[test]
+fn a_runner_killed_while_it_puts_disks_back_puts_the_rest_back_at_its_next_start() {
+    for back in 0..=3 {
+        let root = tempfile::tempdir().unwrap();
+        let drives = Drives::open(root.path()).unwrap();
+        let own = made(&drives, "own", "own");
+        let others = ["a", "b"].map(|name| made(&drives, name, name));
+        let mut moved = vec![drives.make_way(&own, &own).unwrap()];
+        moved.extend(others.iter().map(|key| drives.make_way(key, &own).unwrap()));
+        in_order_of_return(moved)
+            .into_iter()
+            .take(back)
+            .for_each(Moved::restore);
+
+        let drives = Drives::open(root.path()).unwrap();
+        assert_eq!(files(&drives, &own), "own", "{back} were back");
+        for (key, name) in others.iter().zip(["a", "b"]) {
+            assert_eq!(files(&drives, key), name, "{back} were back");
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+}
+
+#[test]
+fn a_moved_disk_never_replaces_a_newer_one_of_its_vm_and_an_unreadable_one_is_left() {
+    let root = tempfile::tempdir().unwrap();
+    let drives = Drives::open(root.path()).unwrap();
+    let new = Key::of(SUBJECT, "travel", "new");
+    let key = made(&drives, "a", "old");
+    drop(drives.make_way(&key, &new).unwrap());
+    made(&drives, "a", "newer");
+    let drives = Drives::open(root.path()).unwrap();
+    assert_eq!(files(&drives, &key), "newer");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+
+    std::fs::write(drives.directory(&key).join("drive.json"), "{").unwrap();
+    drop(drives.make_way(&key, &new).unwrap());
+    let drives = Drives::open(root.path()).unwrap();
+    assert!(!drives.directory(&key).exists());
+    let left = std::fs::read_dir(root.path()).unwrap().next().unwrap();
+    let left = left.unwrap().path().join(FILE);
+    assert_eq!(std::fs::read_to_string(left).unwrap(), "newer");
 }
 
 #[tokio::test]

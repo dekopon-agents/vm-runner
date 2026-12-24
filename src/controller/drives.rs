@@ -13,9 +13,11 @@ use std::{
 };
 
 const RECORD: &str = "drive.json";
-// Neither holds a drive anyone can start on: one is not finished, the other is being deleted.
+// None is a drive anyone can start on: one is not finished, one is being deleted, and one makes way
+// for the drive its name says, and comes back if that is never made.
 const UNFINISHED: &str = ".new-";
 const DELETED: &str = ".gone-";
+const MOVED: &str = ".for-";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -134,20 +136,101 @@ struct Locked {
     _lock: File,
 }
 impl Locked {
+    // `at` is where the drive is now, `directory` where a start looks for it.
+    fn take(key: Key, directory: PathBuf, at: &Path) -> Result<Self, Error> {
+        let lock = File::open(at)?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => Error::Held,
+            TryLockError::Error(error) => Error::Io(error),
+        })?;
+        Ok(Self {
+            key,
+            directory,
+            _lock: lock,
+        })
+    }
     fn delete(self, why: Why) -> Result<Deleted, Error> {
-        let renamed = self
-            .directory
-            .with_file_name(format!("{DELETED}{}", uuid::Uuid::new_v4()));
-        fs::rename(&self.directory, &renamed)?;
+        let renamed = rename(&self.directory, DELETED)?;
         Ok(Deleted {
             drive: self,
             renamed,
             why,
         })
     }
+    fn make_way(self, new: &Key) -> Result<Moved, Error> {
+        let new = new.directory();
+        let renamed = rename(&self.directory, &format!("{MOVED}{new}-"))?;
+        Ok(Moved {
+            new: self.directory.with_file_name(new),
+            drive: self,
+            renamed,
+        })
+    }
 }
-// Renamed away, so no start finds it. Its blocks go when it is cleared, outside the registry's lock;
-// until then it can be restored, under that lock.
+fn rename(from: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let to = from.with_file_name(format!("{prefix}{}", uuid::Uuid::new_v4()));
+    fs::rename(from, &to)?;
+    Ok(to)
+}
+// Out of the way of a new drive, and deleted only once that exists. Dropped before then, it waits for
+// `Drives::open`, as it does when the runner dies.
+#[must_use]
+pub(super) struct Moved {
+    drive: Locked,
+    renamed: PathBuf,
+    new: PathBuf,
+}
+impl Moved {
+    fn is_for_its_own_vm(&self) -> bool {
+        self.drive.directory == self.new
+    }
+    pub(super) fn delete(self) -> Option<Deleted> {
+        let why = if self.is_for_its_own_vm() {
+            Why::Image
+        } else {
+            Why::Room
+        };
+        match rename(&self.renamed, DELETED) {
+            Ok(renamed) => Some(Deleted {
+                drive: self.drive,
+                renamed,
+                why,
+            }),
+            Err(error) => {
+                left_alone(&self.renamed, &error.into());
+                None
+            }
+        }
+    }
+    fn unless_exists(self, newer: &Path) -> Option<Self> {
+        match newer.try_exists() {
+            Ok(false) => return Some(self),
+            Ok(true) => {
+                if let Some(deleted) = self.delete() {
+                    deleted.clear();
+                }
+            }
+            Err(error) => left_alone(&self.renamed, &error.into()),
+        }
+        None
+    }
+    pub(super) fn restore(self) {
+        if let Err(error) = fs::rename(&self.renamed, &self.drive.directory) {
+            tracing::error!(name: "vm_runner.drive.restore_failed", target: crate::config::Category::VmLifecycle.target(), {
+                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
+                directory = %self.renamed.display(),
+                %error,
+            }, "a drive kept from deletion has the wrong name; the next start puts it back, or deletes it if there is a newer one");
+        }
+    }
+}
+// The drive whose own name the new one was to take goes back last. While that name is free, a restart
+// knows that the new one was never made.
+pub(super) fn in_order_of_return(mut moved: Vec<Moved>) -> Vec<Moved> {
+    moved.sort_by_key(Moved::is_for_its_own_vm);
+    moved
+}
+// Renamed away, so no start finds it. Its blocks go when it is cleared, outside the registry's lock.
 #[must_use]
 pub(super) struct Deleted {
     drive: Locked,
@@ -166,15 +249,6 @@ impl Deleted {
         }, "drive deleted");
         clear(&self.renamed);
     }
-    pub(super) fn restore(self) {
-        if let Err(error) = fs::rename(&self.renamed, &self.drive.directory) {
-            tracing::error!(name: "vm_runner.drive.restore_failed", target: crate::config::Category::VmLifecycle.target(), {
-                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
-                directory = %self.renamed.display(),
-                %error,
-            }, "a drive kept from deletion has the wrong name; the next start deletes it");
-        }
-    }
 }
 fn clear(renamed: &Path) {
     if let Err(error) = fs::remove_dir_all(renamed) {
@@ -185,33 +259,68 @@ fn clear(renamed: &Path) {
     }
 }
 
-// The directory is the only record of a stopped VM, so a runner that dies at any point leaves
-// nothing to reconcile. Callers hold the registry's lock from a decision to its rename.
+// The directory is the only record of a stopped VM, and its names say what a runner that died had
+// left to do. Callers hold the registry's lock from a decision to its rename.
 pub(super) struct Drives {
     root: PathBuf,
 }
 impl Drives {
     pub(super) fn open(root: &Path) -> Result<Self, Error> {
+        let mut moved = Vec::new();
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with(UNFINISHED) || name.starts_with(DELETED) {
                 clear(&entry.path());
+            } else if let Some((new, _)) = name
+                .strip_prefix(MOVED)
+                .and_then(|name| name.split_once('-'))
+                .filter(|(new, _)| is_drive(new))
+            {
+                match Self::moved(entry.path(), root.join(new)) {
+                    Ok(drive) => moved.push(drive),
+                    Err(error) => left_alone(&entry.path(), &error),
+                }
+            }
+        }
+        // All are asked before the first goes back, which may be what another made way for.
+        let waiting = moved
+            .into_iter()
+            .filter_map(|drive| {
+                let new = drive.new.clone();
+                drive.unless_exists(&new)
+            })
+            .collect();
+        for drive in in_order_of_return(waiting) {
+            let own = drive.drive.directory.clone();
+            if let Some(drive) = drive.unless_exists(&own) {
+                drive.restore();
             }
         }
         Ok(Self { root: root.into() })
     }
+    fn moved(renamed: PathBuf, new: PathBuf) -> Result<Moved, Error> {
+        let key = Self::record(&renamed)?.vm;
+        let directory = renamed.with_file_name(key.directory());
+        Ok(Moved {
+            drive: Locked::take(key, directory, &renamed)?,
+            renamed,
+            new,
+        })
+    }
     pub(super) fn directory(&self, key: &Key) -> PathBuf {
         self.root.join(key.directory())
     }
+    fn record(directory: &Path) -> Result<Record, Error> {
+        Ok(serde_json::from_slice(&fs::read(directory.join(RECORD))?)?)
+    }
     fn read(directory: &Path) -> Result<Stored, Error> {
-        let path = directory.join(RECORD);
         let Record {
             vm: key,
             image,
             disk,
-        } = serde_json::from_slice(&fs::read(&path)?)?;
+        } = Self::record(directory)?;
         if directory
             .file_name()
             .is_none_or(|name| name != key.directory().as_str())
@@ -222,7 +331,7 @@ impl Drives {
             key,
             image,
             disk,
-            used: fs::metadata(path)?.modified()?,
+            used: fs::metadata(directory.join(RECORD))?.modified()?,
         })
     }
     pub(super) fn find(&self, key: &Key) -> Result<Option<Stored>, Error> {
@@ -262,10 +371,10 @@ impl Drives {
         };
         for entry in fs::read_dir(&self.root)? {
             let directory = entry?.path();
-            let is_drive = directory.file_name().is_some_and(|name| {
-                name.len() == 64 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
-            });
-            if !is_drive {
+            if !directory
+                .file_name()
+                .is_some_and(|name| is_drive(&name.to_string_lossy()))
+            {
                 continue;
             }
             match Self::read(&directory) {
@@ -303,20 +412,17 @@ impl Drives {
     }
     fn lock(&self, key: &Key) -> Result<Locked, Error> {
         let directory = self.directory(key);
-        let lock = File::open(&directory)?;
-        lock.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => Error::Held,
-            TryLockError::Error(error) => Error::Io(error),
-        })?;
-        Ok(Locked {
-            key: key.clone(),
-            directory,
-            _lock: lock,
-        })
+        Locked::take(key.clone(), directory.clone(), &directory)
     }
     pub(super) fn delete(&self, key: &Key, why: Why) -> Result<Deleted, Error> {
         self.lock(key)?.delete(why)
     }
+    pub(super) fn make_way(&self, key: &Key, new: &Key) -> Result<Moved, Error> {
+        self.lock(key)?.make_way(new)
+    }
+}
+fn is_drive(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 // The jail gives the file its full length before the name.
 fn file_mib(directory: &Path) -> Option<u64> {
@@ -401,13 +507,12 @@ impl Controller {
             }
         }
     }
-    // Makes the drive of a VM about to start, deleting stopped ones for room.
+    // Makes the drive of a VM about to start, and then deletes the ones that made way for it.
     pub(super) fn attach(&self, session_key: &str) -> Result<(), proxy::Error> {
         let Some(drives) = &self.drives else {
             return Ok(());
         };
-        let mut deleted = Vec::new();
-        {
+        let deleted: Vec<_> = {
             let sessions = self.sessions.lock().expect("session registry poisoned");
             let session = sessions
                 .get(session_key)
@@ -416,20 +521,24 @@ impl Controller {
             let Some(drive) = &session.drive else {
                 return Ok(());
             };
-            if let Err(error) = self.make_ready(drives, &sessions, drive, &mut deleted) {
-                deleted.into_iter().for_each(Deleted::restore);
+            let mut moved = Vec::new();
+            if let Err(error) = self.make_ready(drives, &sessions, drive, &mut moved) {
+                in_order_of_return(moved)
+                    .into_iter()
+                    .for_each(Moved::restore);
                 return Err(error);
             }
-        }
+            moved.into_iter().filter_map(Moved::delete).collect()
+        };
         deleted.into_iter().for_each(Deleted::clear);
         Ok(())
     }
-    fn make_ready(
+    pub(super) fn make_ready(
         &self,
         drives: &Drives,
         sessions: &Sessions,
         drive: &Attached,
-        deleted: &mut Vec<Deleted>,
+        moved: &mut Vec<Moved>,
     ) -> Result<(), proxy::Error> {
         let key = &drive.key;
         let profile = self
@@ -441,20 +550,21 @@ impl Controller {
             if !stored.is_outdated(&self.config) {
                 return Ok(());
             }
-            deleted.push(drives.delete(key, Why::Image)?);
+            moved.push(drives.make_way(key, key)?);
         }
-        self.make_room(drives, sessions, drive.disk, deleted)?;
+        self.make_room(drives, sessions, drive, moved)?;
         drives.create(key, &profile.image, drive.disk)?;
         Ok(())
     }
     // Only drives that exist take room. A VM that was admitted and has made none may never start.
-    fn make_room(
+    pub(super) fn make_room(
         &self,
         drives: &Drives,
         sessions: &Sessions,
-        needed: u64,
-        deleted: &mut Vec<Deleted>,
+        new: &Attached,
+        moved: &mut Vec<Moved>,
     ) -> Result<(), proxy::Error> {
+        let needed = new.disk;
         let most = self.config.budget.disks_mib();
         let fits = |held: u64| held.saturating_add(needed) <= most;
         let Found { stored, unread } = drives.all()?;
@@ -495,9 +605,9 @@ impl Controller {
             if fits(total) {
                 break;
             }
-            match lock.delete(Why::Room) {
+            match lock.make_way(&new.key) {
                 Ok(renamed) => {
-                    deleted.push(renamed);
+                    moved.push(renamed);
                     total -= drive.disk;
                 }
                 Err(error) => left(&drive, error),

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     config::Requirements,
+    drive::{self, Fault},
     preconditions::{self, Stage},
 };
 use kube::{Resource, api::PostParams};
@@ -186,6 +187,13 @@ fn memory_limit(pod: &Pod) -> Option<u64> {
             let limits = container.resources.as_ref()?.limits.as_ref()?;
             Some(sum.saturating_add(mebibytes(&limits.get("memory")?.0)?))
         })
+}
+
+const DRIVE: &str = "drive";
+pub(super) fn drive_directory(pod: &Pod) -> Option<&Path> {
+    let volumes = pod.spec.as_ref()?.volumes.as_ref()?;
+    let drive = volumes.iter().find(|volume| volume.name == DRIVE)?;
+    Some(Path::new(&drive.host_path.as_ref()?.path))
 }
 
 // Every labelled pod becomes an entry, so it counts until it is gone. One this runner cannot adopt
@@ -381,6 +389,7 @@ impl Controller {
                 record("warm", &pod);
                 pod
             } else {
+                self.attach(key)?;
                 let (pod, mut secret) = session
                     .line
                     .unless_retired(self.manifests(session, &name))
@@ -440,6 +449,14 @@ impl Controller {
                 // A failed init is terminal even if a stale listener answers health.
                 if fetch_finished(&pod).is_some_and(|finished| finished.exit_code != 0) {
                     return Err(Error::Boot("fetch failed"));
+                }
+                if let Some(message) = jail_terminated(&pod).and_then(|t| t.message.as_deref())
+                    && let Ok(drive::Report { drive }) = serde_json::from_str(message)
+                {
+                    return Err(match drive {
+                        Fault::Held => Error::Boot("an earlier VM still holds its disk"),
+                        Fault::Damaged => Error::DiskDamaged,
+                    });
                 }
                 if !required.is_empty()
                     && let Some(message) = jail_terminated(&pod).and_then(|t| t.message.as_deref())
@@ -530,6 +547,9 @@ impl Controller {
         .await;
         let cause = match &result {
             Err(Error::Boot(cause)) => *cause,
+            Err(Error::DiskDamaged) => "disk damaged",
+            Err(Error::Disk(_)) => "disk not ready",
+            Err(Error::Quota(_)) => "no room for its disk",
             Err(Error::Preconditions(failures)) => {
                 let list =
                     serde_json::to_string(failures).unwrap_or_else(|error| format!("{error:?}"));
@@ -548,10 +568,10 @@ impl Controller {
         let (registered, grace) = {
             let mut sessions = self.sessions.lock().expect("session registry poisoned");
             let stored = sessions.get_mut(key).ok_or(Error::Ended)?;
-            stored.retire(EndReason::BootFailure);
+            self.retire(stored, EndReason::BootFailure);
             stored.cause = Some(cause);
             let registered = stored.pod.is_some();
-            let grace = stored.retiring.and_then(EndReason::grace);
+            let grace = stored.grace();
             (registered, grace)
         };
         // The entry is retired and its create has settled, so a close need not wait for this cleanup.
@@ -571,14 +591,12 @@ impl Controller {
                     false
                 }
             };
-        if gone {
-            let ended = {
-                let mut sessions = self.sessions.lock().expect("session registry poisoned");
-                remove_retired(&mut sessions, key, at, observed)
-            };
-            if let Some(ended) = ended {
-                ended.emit();
-            }
+        if gone && let Err(error) = self.finish_retired(key, at, observed) {
+            tracing::warn!(name: "vm_runner.boot.cleanup_failed", target: crate::config::Category::VmLifecycle.target(), {
+                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
+                vm_runner.session_id = %session.body.session_id,
+                %error,
+            }, "boot-failure drive cleanup failed");
         }
         result
     }
@@ -608,6 +626,10 @@ impl Controller {
             .find(|(n, _)| n == &profile.shape)
             .ok_or(Error::Boot("shape unavailable"))?
             .1;
+        let mut shapes = json!({&profile.shape:shape});
+        if let Some(drive) = &session.drive {
+            shapes[&profile.shape]["diskMiB"] = json!(drive.disk);
+        }
         let caller = session.subject.as_deref().ok_or(Error::Protocol)?;
         #[derive(Deserialize)]
         struct Claims {
@@ -662,7 +684,7 @@ impl Controller {
         }
         let config = json!({"listen":"0.0.0.0:8080", "jails":jail_config, "auth":{"audience":jails.controller_audience, "subjects":[jails.controller_subject],
             "issuers":[{"issuer":claims.iss,"caFile":"/kube/ca.crt","tokenFile":"/kube/token"}]},
-            "profiles":{&session.body.profile:profile}, "shapes":{&profile.shape:shape},
+            "profiles":{&session.body.profile:profile}, "shapes":shapes,
             "budget":{"memoryMiB":shape.pod_memory(),"perCaller":{"running":1}}, "telemetry":telemetry});
         files.insert(
             "config.json".into(),
@@ -711,6 +733,26 @@ impl Controller {
                 .ok_or(Error::Protocol)?
                 .push(json!(
                 {"name":"models-tls","mountPath":crate::egress::models::TLS_DIR,"readOnly":true}));
+        }
+        if let (Some(drives), Some(attached)) = (&self.drives, &session.drive) {
+            let spec = &mut pod["spec"];
+            let volumes = spec["volumes"].as_array_mut().ok_or(Error::Protocol)?;
+            for volume in volumes.iter_mut().filter(|v| v["name"] == "runtime") {
+                volume["emptyDir"]["sizeLimit"] = json!("64Mi");
+            }
+            // This VM's directory and never its parent, which holds everyone's.
+            volumes.push(json!({"name":DRIVE,"hostPath":{"path":drives.directory(&attached.key),"type":"Directory"}}));
+            let jail = &mut spec["containers"][0];
+            for (list, item) in [
+                (
+                    "volumeMounts",
+                    json!({"name":DRIVE,"mountPath":drive::MOUNT}),
+                ),
+                ("args", json!("--drive")),
+                ("args", json!(drive::MOUNT)),
+            ] {
+                jail[list].as_array_mut().ok_or(Error::Protocol)?.push(item);
+            }
         }
         let pod = serde_json::from_value(pod)?;
         Ok((

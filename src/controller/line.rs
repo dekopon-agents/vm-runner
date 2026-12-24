@@ -24,12 +24,11 @@ impl Flights {
             stops: Arc::new(Semaphore::new(STOPS as usize)),
         }
     }
-    pub(crate) fn admission(&self, method: &poem::http::Method) -> Arc<Semaphore> {
-        Arc::clone(if method == poem::http::Method::DELETE {
-            &self.stops
-        } else {
-            &self.work
-        })
+    pub(crate) fn admission(&self, method: &poem::http::Method, path: &str) -> Arc<Semaphore> {
+        use poem::http::Method;
+        let ends_a_vm =
+            method == Method::DELETE || (method == Method::POST && path.ends_with("/stop"));
+        Arc::clone(if ends_a_vm { &self.stops } else { &self.work })
     }
     pub(crate) async fn drain(&self) -> Result<(), AcquireError> {
         let _worked = self.work.acquire_many(WORK).await?;

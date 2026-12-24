@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep_until, timeout_at};
 pub(crate) mod copies;
 
+const LEAVING_POLL: Duration = Duration::from_secs(1);
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
     #[error("{0}")]
@@ -44,6 +46,8 @@ pub(super) enum Error {
     LateTurn,
     #[error("the VM is still starting and will go on; send it again in a minute")]
     StillStarting,
+    #[error("the VM is still stopping and has not started again; send it again in a minute")]
+    StillStopping,
     #[error("the VM ended while this waited; send it again to start a new one")]
     Ended,
     #[error("caller disconnected")]
@@ -52,6 +56,14 @@ pub(super) enum Error {
     Preconditions(Vec<crate::preconditions::Failure>),
     #[error("the VM did not start ({0}); send it again, and tell the operator if it fails twice")]
     Boot(&'static str),
+    #[error(
+        "the VM did not start: its disk is damaged and could not be repaired; close the VM to start again with an empty one, which deletes its files"
+    )]
+    DiskDamaged,
+    #[error(
+        "the VM's disk could not be made ready: {0}; send it again, and tell the operator if it fails twice"
+    )]
+    Disk(#[from] drives::Error),
     #[error("{0}, so the command may have run; look before you send it again")]
     Unknown(String),
     #[error("jails are not configured")]
@@ -131,7 +143,9 @@ impl Error {
             Self::Busy | Self::Ended | Self::HungUp | Self::Unavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::LateTurn | Self::StillStarting => StatusCode::GATEWAY_TIMEOUT,
+            Self::LateTurn | Self::StillStarting | Self::StillStopping => {
+                StatusCode::GATEWAY_TIMEOUT
+            }
             _ => StatusCode::BAD_GATEWAY,
         }
     }
@@ -148,11 +162,11 @@ impl Error {
             Self::Copy(refused) => refused.reason(),
             Self::Busy => "too_many_waiting",
             Self::LateTurn => "still_busy",
-            Self::StillStarting => "still_starting",
+            Self::StillStarting | Self::StillStopping => "still_starting",
             Self::Ended => "vm_ended",
             Self::HungUp => "cancelled",
             Self::Preconditions(_) => "precondition_failed",
-            Self::Boot(_) => "boot_failure",
+            Self::Boot(_) | Self::DiskDamaged => "boot_failure",
             Self::Unavailable => "unavailable",
             _ => "runner_failed",
         }
@@ -361,11 +375,18 @@ pub(super) enum Use {
     CopyOut,
 }
 impl Use {
-    pub(super) fn may_start(self, profile: &Profile) -> Result<(), Error> {
+    pub(super) fn may_start(
+        self,
+        profile: &Profile,
+        drive: Option<&Attached>,
+    ) -> Result<(), Error> {
         match self {
-            Self::CopyOut => Err(Error::NotRunning),
-            Self::CopyIn if !profile.preconditions.is_empty() => Err(Error::NeedsCommand),
-            Self::Command | Self::CopyIn => Ok(()),
+            Self::Command => Ok(()),
+            Self::CopyOut if !drive.is_some_and(|drive| drive.kept) => Err(Error::NotRunning),
+            Self::CopyIn | Self::CopyOut if !profile.preconditions.is_empty() => {
+                Err(Error::NeedsCommand)
+            }
+            Self::CopyIn | Self::CopyOut => Ok(()),
         }
     }
 }
@@ -382,6 +403,7 @@ impl Drop for InUse {
         {
             stored.in_flight -= 1;
             stored.active = now();
+            self.controller.record_use(stored);
         }
     }
 }
@@ -404,12 +426,39 @@ impl Controller {
         let key = self.find_or_reserve(&mut sessions, subject, vm, purpose)?;
         let stored = sessions.get_mut(&key).ok_or(Error::Ended)?;
         stored.in_flight += 1;
+        self.record_use(stored);
         tracing::Span::current().record("vm_runner.session_id", &stored.body.session_id);
         Ok(InUse {
             controller: Arc::clone(self),
             line: Arc::clone(&stored.line),
             key,
         })
+    }
+    // A claim that first lets this name's last VM leave its drive.
+    async fn admit(
+        self: &Arc<Self>,
+        subject: &str,
+        vm: &str,
+        purpose: Use,
+        caller: &Caller,
+        ends: Instant,
+    ) -> Result<InUse, Error> {
+        let mut look = tokio::time::interval(LEAVING_POLL);
+        loop {
+            match self.claim(subject, vm, purpose) {
+                Err(Error::StillStopping) => {}
+                claimed => return claimed,
+            }
+            tokio::select! {
+                biased;
+                () = caller.disconnected() => return Err(Error::HungUp),
+                () = sleep_until(ends) => return Err(Error::StillStopping),
+                () = async {
+                    look.tick().await;
+                    self.finish(self.leaving(subject, vm), now()).await;
+                } => {}
+            }
+        }
     }
     pub(super) async fn request(
         &self,
@@ -449,9 +498,10 @@ impl Controller {
         let cold = session.pod.is_none();
         if cold {
             let profile = self.config.profiles.get(&session.body.profile);
-            request
-                .purpose
-                .may_start(profile.ok_or(Error::Boot("profile unavailable"))?)?;
+            request.purpose.may_start(
+                profile.ok_or(Error::Boot("profile unavailable"))?,
+                session.drive.as_ref(),
+            )?;
         }
         let controller = Arc::clone(self);
         let vm = Arc::clone(&request.vm);
@@ -501,11 +551,13 @@ impl Controller {
         let caller = request.data::<Caller>().ok_or(Error::Protocol)?;
         let admitted = request.data::<Admitted>().ok_or(Error::Protocol)?;
         let request_headers = request.headers();
+        let ends = admitted.arrived + Duration::from_millis(exec.deadline_ms.into());
+        let claimed = self.admit(subject, vm, Use::Command, caller, ends).await?;
         let request = Request {
-            vm: Arc::new(self.claim(subject, vm, Use::Command)?),
+            vm: Arc::new(claimed),
             purpose: Use::Command,
             caller,
-            ends: admitted.arrived + Duration::from_millis(exec.deadline_ms.into()),
+            ends,
             admitted,
         };
         let line = &request.vm.line;
@@ -537,6 +589,11 @@ impl Controller {
         if let Some(push) = request_headers.get(push::HEADER) {
             command = command.header(push::HEADER, push);
         }
+        let ended = if self.drives.is_some() {
+            "the VM was stopped or closed"
+        } else {
+            "the VM was closed"
+        };
         let answered = async {
             let response = command.send().await.map_err(|error| {
                 let connect = error.is_connect();
@@ -559,7 +616,7 @@ impl Controller {
             biased;
             answered = answered => answered?,
             // Closing the connection makes the jail end the command.
-            () = line.retired() => return Err(Error::Unknown("the VM was closed".into())),
+            () = line.retired() => return Err(Error::Unknown(ended.into())),
             () = caller.disconnected() => return Err(Error::HungUp),
         };
         cap(&mut result);
@@ -623,11 +680,13 @@ impl Api {
                     Error::Busy
                     | Error::LateTurn
                     | Error::StillStarting
+                    | Error::StillStopping
                     | Error::Ended
                     | Error::HungUp
                     | Error::Preconditions(_)
+                    | Error::DiskDamaged
                     | Error::Boot(_) => {
-                        if let Error::Boot(_) = &error {
+                        if let Error::Boot(_) | Error::DiskDamaged = &error {
                             tracing::warn!(name: "vm_runner.exec.not_started", target: crate::config::Category::VmExec.target(), {
                                 telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
                                 cause = %error,

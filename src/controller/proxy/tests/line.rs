@@ -10,6 +10,8 @@ use poem::{
 use tokio::{sync::Semaphore, task::JoinHandle};
 use tracing::{Dispatch, instrument::WithSubscriber};
 
+mod drives;
+
 const HELD_MS: i64 = 300;
 const HELD: &str = "held";
 
@@ -26,6 +28,9 @@ struct Stack {
 }
 impl Stack {
     async fn new() -> Self {
+        Self::with(|_controller, _files| {}).await
+    }
+    async fn with(change: impl FnOnce(&mut Controller, &std::path::Path)) -> Self {
         let auth = crate::tests::Fixture::new().await;
         let mut claims = auth.claims();
         claims["sub"] = json!("system:serviceaccount:runner:controller");
@@ -73,12 +78,13 @@ impl Stack {
                 }
             }
         });
-        let f = Fixture::with_jail(
+        let mut f = Fixture::with_jail(
             endpoint.map_to_response().boxed(),
             auth.token(&claims, "ec"),
             auth.config.auth.clone(),
         )
         .await;
+        change(Arc::get_mut(&mut f.controller).unwrap(), f._files.path());
         let token = auth.token(&auth.claims(), "ec");
         let client = TestClient::new(f.api_endpoint(&auth).await)
             .default_header("Authorization", format!("Bearer {token}"));
@@ -278,7 +284,10 @@ async fn two_commands_on_one_vm_run_in_order_and_each_span_carries_its_own_wait(
 async fn a_command_that_waits_for_admission_carries_that_wait_too() {
     let s = Stack::new().await;
     let trace = Trace::new();
-    let work = s.f.controller.flights.admission(&poem::http::Method::POST);
+    let work =
+        s.f.controller
+            .flights
+            .admission(&poem::http::Method::POST, "");
     let every = u32::try_from(work.available_permits()).unwrap();
     let busy = work.acquire_many(every).await.unwrap();
     let command = s.command_in(trace.dispatch.clone(), VM, "late");
@@ -437,7 +446,10 @@ async fn a_full_line_refuses_at_once_leaves_other_vms_alone_and_reopens_when_a_w
     let (a, b) = ("travel.a", "travel.b");
     let running = s.command(a, HELD);
     until(|| s.ran() == [HELD]).await;
-    let work = s.f.controller.flights.admission(&poem::http::Method::POST);
+    let work =
+        s.f.controller
+            .flights
+            .admission(&poem::http::Method::POST, "");
     let free = work.available_permits();
     let mut waiting: Vec<_> = (0..WAITING).map(|_| s.command(a, "waiting")).collect();
     until(|| work.available_permits() == free - WAITING).await;

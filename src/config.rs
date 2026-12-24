@@ -220,7 +220,15 @@ enum Dns {
 pub(crate) struct Budget {
     #[serde(rename = "memoryMiB")]
     pub memory: NonZeroU64,
+    #[serde(default, rename = "disksGiB")]
+    pub disks: Option<NonZeroU64>,
     pub per_caller: PerCaller,
+}
+impl Budget {
+    pub fn disks_mib(&self) -> u64 {
+        self.disks
+            .map_or(u64::MAX, |disks| disks.get().saturating_mul(1024))
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -414,6 +422,9 @@ pub(crate) struct Jails {
     pub namespace: String,
     pub image: String,
     pub image_cache_host_path: PathBuf,
+    // Controller-only: a jail pod is given its own drive's directory and never this parent.
+    #[serde(default, skip_serializing)]
+    pub drives_host_path: Option<PathBuf>,
     pub controller_audience: String,
     pub controller_subject: String,
     pub token_file: PathBuf,
@@ -452,6 +463,12 @@ pub(crate) fn digest_pinned(image: &str) -> bool {
     image.split_once("@sha256:").is_some_and(|(name, hash)| {
         !name.is_empty() && hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
     })
+}
+// Two references to one digest are one image, whatever repository serves it.
+pub(crate) fn digest(image: &str) -> &str {
+    image
+        .rsplit_once("@sha256:")
+        .map_or(image, |(_, hash)| hash)
 }
 pub(crate) struct Names<T>(pub Vec<(String, T)>);
 impl<T> Names<T> {
@@ -501,6 +518,8 @@ pub enum Conflict {
     Lifetime(String),
     #[error("a VM of profile {0} takes {1} MiB, overhead included, more than budget.memoryMiB")]
     Budget(String, u64),
+    #[error("a VM of profile {0} has a disk of {1} MiB, more than budget.disksGiB")]
+    Disk(String, u64),
     #[error("egress.maxConnections exceeds 255 (Tokio blocking-pool budget): {0}")]
     EgressConnections(String),
     #[error("invalid service account subject: {0}")]
@@ -565,7 +584,17 @@ impl Config {
                     }
                 }
             }
+            if jails.drives_host_path.is_some() && self.budget.disks.is_none() {
+                errors.push(Conflict::Jails("drivesHostPath needs budget.disksGiB"));
+            }
             for (valid, field) in [
+                (
+                    jails
+                        .drives_host_path
+                        .as_ref()
+                        .is_none_or(|path| path.is_absolute()),
+                    "drivesHostPath",
+                ),
                 (!jails.namespace.is_empty(), "namespace"),
                 (digest_pinned(&jails.image), "image"),
                 (
@@ -632,12 +661,17 @@ impl Config {
             if !digest_pinned(&profile.image) {
                 errors.push(Conflict::Image(name.clone()));
             }
-            match self.shapes.get(&profile.shape).map(Shape::pod_memory) {
+            match self.shapes.get(&profile.shape) {
                 None => errors.push(Conflict::Shape(name.clone())),
-                Some(memory) if memory > self.budget.memory.get() => {
-                    errors.push(Conflict::Budget(name.clone(), memory));
+                Some(shape) => {
+                    if shape.pod_memory() > self.budget.memory.get() {
+                        errors.push(Conflict::Budget(name.clone(), shape.pod_memory()));
+                    }
+                    let disk = u64::from(shape.disk.get());
+                    if disk > self.budget.disks_mib() {
+                        errors.push(Conflict::Disk(name.clone(), disk));
+                    }
                 }
-                Some(_) => {}
             }
             if profile.idle_seconds < 60
                 || profile.max_seconds < 60

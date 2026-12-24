@@ -36,6 +36,7 @@ fn refusal(
         budget,
         subject: SUBJECT_VALUE,
         memory,
+        disk: 0,
     }
     .refusal(vms)
 }
@@ -267,6 +268,65 @@ fn a_refusal_suggests_closing_nothing_that_vms_already_closing_make_unneeded() {
 }
 
 #[test]
+fn a_refusal_says_stop_when_that_keeps_the_files_and_close_when_only_deleting_them_makes_room() {
+    let on_disk = |subject, name, idle| {
+        let mut vm = vm(subject, name, 1152, idle);
+        vm.drive = Some(Attached {
+            key: Key::of(subject, "travel", name),
+            disk: 4096,
+            kept: false,
+            then: Then::Keep,
+        });
+        vm
+    };
+    let refusal = |gib, vms: &[Session]| {
+        let mut machine = budget(2304, 9);
+        machine.disks = std::num::NonZeroU64::new(gib);
+        let refused = Claim {
+            budget: &machine,
+            subject: SUBJECT_VALUE,
+            memory: 1152,
+            disk: 4096,
+        }
+        .refusal(vms);
+        refused.map(|full| full.message)
+    };
+    let buyer = on_disk(SUBJECT_VALUE, "buyer", 725);
+    let theirs = on_disk(OTHER, "theirs", 0);
+    let message = refusal(40, &[buyer.clone(), theirs.clone()]).unwrap();
+    assert!(
+        message.ends_with(
+            "Yours: travel.buyer, idle 12 min. Stop travel.buyer, which keeps its files, or expect room in about 18 min if idle VMs stay idle."
+        ),
+        "{message}"
+    );
+    let mut busy = on_disk(SUBJECT_VALUE, "busy", 0);
+    busy.in_flight = 1;
+    let message = refusal(40, &[busy, theirs]).unwrap();
+    assert!(
+        message.contains(
+            " Stop travel.busy, which ends what it is running and keeps its files, or expect"
+        ),
+        "{message}"
+    );
+
+    assert!(refusal(8, std::slice::from_ref(&buyer)).is_none());
+    assert_eq!(
+        refusal(7, std::slice::from_ref(&buyer)).unwrap(),
+        "This machine's VM disks may use 7168 MiB and running VMs hold 4096, which is not deleted for room; \
+         this one needs 4096. Yours: travel.buyer, idle 12 min. Close travel.buyer, which deletes its files, \
+         or expect room in about 18 min if idle VMs stay idle."
+    );
+    let mut stopping = buyer;
+    stopping.retire(EndReason::Stopped);
+    let message = refusal(7, &[stopping]).unwrap();
+    assert!(
+        message.contains("Yours: travel.buyer, stopping. Expect room"),
+        "{message}"
+    );
+}
+
+#[test]
 fn another_callers_work_changes_the_wait_only_when_the_wait_depends_on_it() {
     let mut theirs = vm(OTHER, "theirs", 1152, 0);
     theirs.in_flight = 1;
@@ -486,5 +546,34 @@ fn a_profile_whose_vm_could_never_fit_is_a_conflict() {
     assert_eq!(
         config.conflicts(),
         [crate::config::Conflict::Budget("travel".into(), 1152)]
+    );
+}
+
+#[test]
+fn kept_disks_need_an_absolute_directory_and_a_limit_every_profile_fits() {
+    use crate::config::Conflict;
+    let conflicts = |directory: &str, disks: Value| {
+        let mut config: Value =
+            serde_yaml_ng::from_str(include_str!("../../../examples/vm-runner.yaml")).unwrap();
+        config["budget"]["disksGiB"] = disks;
+        config["jails"] = json!({
+            "namespace":"jails", "image":format!("runner@sha256:{}", "a".repeat(64)), "imageCacheHostPath":"/images",
+            "drivesHostPath":directory, "controllerAudience":"vm-runner-jail",
+            "controllerSubject":"system:serviceaccount:test:controller", "tokenFile":"/token"
+        });
+        let config: Config = serde_json::from_value(config).unwrap();
+        config.conflicts()
+    };
+    assert_eq!(conflicts("/drives", json!(4)), []);
+    assert_eq!(
+        conflicts("/drives", json!(3)),
+        [Conflict::Disk("travel".into(), 4096)]
+    );
+    assert_eq!(
+        conflicts("drives", Value::Null),
+        [
+            Conflict::Jails("drivesHostPath needs budget.disksGiB"),
+            Conflict::Jails("drivesHostPath")
+        ]
     );
 }

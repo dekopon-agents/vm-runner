@@ -28,20 +28,28 @@ while getent group "$gid" >/dev/null; do gid=$((gid + 1)); done
 sudo chgrp "$gid" /dev/kvm
 sudo chmod 0660 /dev/kvm
 sudo chmod 0666 /dev/net/tun
-docker run --rm --user 0:0 --group-add 1000 --cap-drop ALL \
-  --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
-  --security-opt no-new-privileges \
-  --device /dev/kvm --device /dev/net/tun \
-  --sysctl net.ipv4.ip_forward=0 \
-  --sysctl net.ipv4.ip_unprivileged_port_start=0 \
-  --sysctl net.ipv4.conf.all.rp_filter=1 \
-  --sysctl net.ipv4.conf.default.rp_filter=1 \
-  --sysctl net.ipv6.conf.all.disable_ipv6=0 \
-  --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-  --tmpfs /run/vm-runner:rw,gid=1000,mode=2770 \
-  -v "$RUNNER_TEMP/images:/images:ro" -v "$PWD:$PWD:ro" -w "$PWD" \
-  -e KVM_GUEST_IMAGE -e KVM_PR_GUEST=1 --entrypoint "$(cat "$RUNNER_TEMP/kvm-executable")" vm-runner:kvm --nocapture \
-  | tee "$RUNNER_TEMP/kvm-pr.log"
+jail=(docker run --rm --user 0:0 --group-add 1000 --cap-drop ALL
+  --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID
+  --security-opt no-new-privileges
+  --device /dev/kvm --device /dev/net/tun
+  --sysctl net.ipv4.ip_forward=0
+  --sysctl net.ipv4.ip_unprivileged_port_start=0
+  --sysctl net.ipv4.conf.all.rp_filter=1
+  --sysctl net.ipv4.conf.default.rp_filter=1
+  --sysctl net.ipv6.conf.all.disable_ipv6=0
+  --sysctl net.ipv6.conf.default.disable_ipv6=0
+  --tmpfs /run/vm-runner:rw,gid=1000,mode=2770
+  -v "$RUNNER_TEMP/images:/images:ro" -v "$PWD:$PWD:ro" -w "$PWD"
+  -e KVM_GUEST_IMAGE --entrypoint "$(cat "$RUNNER_TEMP/kvm-executable")")
+"${jail[@]}" -e KVM_PR_GUEST=1 vm-runner:kvm --nocapture | tee "$RUNNER_TEMP/kvm-pr.log"
+# One VM's disk over three starts, in a directory like the one the controller makes.
+sudo install -d -m 2770 -o 1000 -g 1000 "$RUNNER_TEMP/drive"
+for start in 1 2 3; do
+  "${jail[@]}" -e KVM_DRIVE="$start" -v "$RUNNER_TEMP/drive:/drive" vm-runner:kvm --nocapture --ignored \
+    --exact disk::a_kept_disk_brings_back_a_file_a_package_and_a_cookie_and_starts_when_full \
+    | tee "$RUNNER_TEMP/kvm-disk-$start.log"
+  grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/kvm-disk-$start.log"
+done
 receipt=$(sed -n 's/^Browser identity: //p' "$RUNNER_TEMP/kvm-pr.log" | jq -es --arg digest "sha256:$hash" '
   if length == 1 and .[0].guestDigest == $digest then .[0]
   else error("expected one browser receipt for the PR guest manifest") end')

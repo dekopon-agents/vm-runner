@@ -53,7 +53,8 @@ same name from another caller, or in another profile, is another VM.
 | `POST /v1/sessions/{profile}.{name}/exec` | starts the VM if needed, runs [one command](#commands), answers when it ends |
 | `GET`, `PUT /v1/sessions/{profile}.{name}/files/{path}` | copies [one file](#files) out or in, or lists a directory |
 | `GET /v1/sessions` | the caller's VMs, the [budget](#budget) and every profile there is |
-| `DELETE /v1/sessions/{profile}.{name}` | closes the VM |
+| `POST /v1/sessions/{profile}.{name}/stop` | ends the VM and keeps its [disk](#kept-disks), where disks are kept |
+| `DELETE /v1/sessions/{profile}.{name}` | closes the VM and deletes its files |
 
 With a `jails` configuration, `serve` uses in-cluster Kubernetes credentials and rebuilds
 its session registry from pod labels and annotations in `jails.namespace`.
@@ -88,7 +89,9 @@ admission; connect/read timeouts are 5/15 seconds.
 `{sessionId, name, profile, state, memoryMiB, ageSeconds, idleSeconds, endsInSeconds}`, with a
 `reason` for a `down` one. `sessionId` is for finding the VM in telemetry; no route takes it.
 `endsInSeconds` is when the VM ends if nobody uses it again; the reaper acts on it within ten
-seconds. For a `down` VM it is 0, or what is left of the 90-second hold described below.
+seconds. For a `down` VM it is 0, or what is left of the 90-second hold described below. Where [disks are
+kept](#kept-disks), a session also has `diskMiB` and `diskUsedMiB`, and a `stopped` list names the
+VMs that a command would start again.
 
 `profiles` is every profile in the config, in its order:
 
@@ -108,11 +111,88 @@ decides who may. A request for a VM of any other profile is answered 400 with `o
 pod is gone. A name the caller has no VM by returns 404 `unknown_session`. Kubernetes request
 failures return 502 `session_delete_failed`. If cleanup exceeds 20 seconds, the API returns 504
 `session_delete_timeout`.
-The reaper retries cleanup after either error. A close does not queue behind the VM's
+The reaper retries cleanup after either error. Where [disks are kept](#kept-disks), the name of a
+stopped VM closes the same way, and its files go. A close does not queue behind the VM's
 commands. It ends the running one, which answers `unknown`, those in line, which answer
 `not_executed` with reason `vm_ended`, and a start, whose command answers `not_executed` with reason
 `boot_failure`. The close waits in one case only: a pod create still in flight, so that the pod it
 makes is deleted too. Without `jails`, requests for a VM return 503.
+
+### Kept disks
+
+```yaml
+budget:
+  memoryMiB: 2304
+  disksGiB: 40 # all kept disks on this machine
+  perCaller: { running: 2 }
+jails:
+  drivesHostPath: /var/lib/vm-runner/drives
+```
+
+Without `jails.drivesHostPath` a VM's files end with it. With it, a VM's disk is a file in a directory
+of its own there, one for each caller, profile and name. The next command starts the VM on that disk
+with its files, installed packages and saved cookies. Memory is not kept: programs and open pages end, and the
+start that wakes a VM asks for its [login](#boot-preconditions) again.
+
+```sh
+curl -sS -X POST "$CONTROLLER/v1/sessions/travel.default/stop" -H "Authorization: Bearer $TOKEN"
+```
+
+`stop` answers 204 once the pod is gone, and again for a VM that is already stopped. It ends the
+running command, as a close does. An idle VM and one at its maximum age are stopped the same way. The
+guest first ends its programs and writes its disk, for at most 10 seconds of the pod's 20 seconds of
+grace. A guest that does not answer is stopped anyway, and the next start repairs its filesystem.
+A cookie with no expiry date ends with its browser.
+
+| Status | `error` | When |
+|---|---|---|
+| 404 | `unknown_session` | the caller has no VM by this name, or it is being closed |
+| 409 | `disk_not_kept` | disks are not kept, or this VM started before they were, so a stop would delete its files |
+| 502, 504 | `session_stop_failed`, `session_stop_timeout` | Kubernetes failed, or the pod is not gone after 30 seconds; the files are kept |
+
+`GET /v1/sessions` lists the caller's stopped VMs, with the space their disks really use:
+
+```json
+{"sessions":[],"stopped":[{"name":"default","profile":"travel","diskMiB":4096,"diskUsedMiB":310,"idleSeconds":540}],"budget":{"memoryMiB":2304,"memoryInUseMiB":0,"sessionsInUse":0,"maxSessions":2},"profiles":[{"name":"travel","opens":["https://www.google.com"],"takes":[],"memoryMiB":1152}]}
+```
+
+Three things delete a disk, and nothing else does: `DELETE`, a profile whose `image` has another
+digest than the disk was made with, and room for another disk. `disksGiB` bounds every disk together,
+each at its full size, the shape's `diskMiB` when it was made. When a new one does not fit, the
+stopped VM that was used longest ago goes first, whoever's it is. A running VM's disk never goes, and
+starting a VM on the disk it has deletes none. If that leaves too little room, the command is refused
+with reason `quota` and nothing is deleted:
+
+```json
+{"outcome":"not_executed","reason":"quota","message":"This machine's VM disks may use 7168 MiB and running VMs hold 4096, which is not deleted for room; this one needs 4096. Yours: travel.buyer, idle 12 min. Close travel.buyer, which deletes its files, or expect room in about 18 min if idle VMs stay idle."}
+```
+
+A disk that makes way for a new one is deleted only once the new one exists. If the runner dies before
+that, its next start puts the disk back.
+
+A stopped disk that a jail still holds, or that cannot be renamed, is passed over. One whose record
+cannot be read stays and counts at its file's size, or as all of `disksGiB` if that cannot be read
+either. When such disks take the room, the refusal says how much they and running VMs hold and to tell
+the operator.
+
+A stopped VM takes no memory and does not count as running. The memory refusal says to stop a VM
+instead of closing it: `Stop travel.buyer, which keeps its files, or expect room in …`. The guest sees
+the limit in `df -h /`. A full disk does not end the VM or keep it from starting, and `rm` makes room.
+A disk keeps the size it was made with when `diskMiB` changes.
+
+One pod at a time uses a disk: the jail holds a lock on it until its VMM is gone. While a VM is
+stopping, its next command waits, within its own time limit, and then answers `still_starting`. The
+directory is the only record of a stopped VM, so a runner that dies loses none.
+
+To turn it on, in this order:
+
+1. Pin a `jails.image` and profile images from releases that have this section. The jail needs
+   `--drive`. A guest image without this section's `vm-init` hangs on its second start.
+2. Make the directory on the node, owned by 1000:1000 with mode 0700. Mount it in the controller's
+   pod at the same path.
+3. Set `jails.drivesHostPath` and `budget.disksGiB`. The first needs the second, and
+   `disksGiB` alone keeps nothing. It must hold the largest configured `diskMiB`. VMs that run at
+   that moment end with their files, as before.
 
 ### Budget
 
@@ -194,7 +274,7 @@ What did not run says why, and what to do, in `message`, or in `preconditions` f
 
 | Status | `reason` | When |
 |---|---|---|
-| 200 | `still_starting` | the start used up the time limit; it goes on, so send the command again |
+| 200 | `still_starting` | the start used up the time limit, or the VM was still stopping; send the command again |
 | 200 | `still_busy` | an earlier command was still running at the time limit |
 | 200 | `too_many_waiting` | eight commands already wait for this VM |
 | 200 | `vm_ended`, `boot_failure`, `precondition_failed` | the VM was closed, did not start, or refused its login |
@@ -231,7 +311,8 @@ the mode of a file it replaces. The directory must exist. `GET` of a file stream
 answers `{"entries":[{"name":"cart.csv","type":"file","bytes":120}]}`, where `type` is `file`,
 `directory`, `link` or `other`.
 
-Copying in starts the VM, as a command does. Copying out does not. A copy cannot carry a
+Copying in starts the VM, as a command does. Copying out starts only a VM whose [disk was
+kept](#kept-disks). A copy cannot carry a
 [login](#boot-preconditions), so it does not start a VM whose profile needs one. Copies run beside a
 command, at most four at once for one VM, and each may take 240 seconds, starting included. A refusal
 has the same shape as a command's:
@@ -240,14 +321,14 @@ has the same shape as a command's:
 |---|---|---|
 | 400 | `not_a_file`, `directory_too_large` | a device or pipe, or `PUT` to a directory; a listing over 1 MiB |
 | 403 | `forbidden` | the guest user may not read or write there |
-| 404 | `not_found`, `not_running` | no such path; or no such VM to copy out of |
+| 404 | `not_found`, `not_running` | no such path; or no running or stopped VM to copy out of |
 | 409 | `needs_command`, `precondition_failed` | the VM needs a login to start, or did not get it |
 | 411 | `length_required` | a `PUT` with a body and no `Content-Length` |
 | 413 | `file_too_large` | over `jails.maxFileMiB`, with `bytes` and `maxBytes`; refused before any byte moves |
 | 501 | `guest_too_old` | the profile's guest image has no copy support; commands still run |
 | 502 | `copy_failed`, `boot_failure`, `runner_failed` | the copy broke off, the VM did not start, or the runner, the jail or Kubernetes failed |
 | 503 | `too_many_waiting`, `vm_ended`, `unavailable` | four copies already run; the VM was closed; no jails are configured |
-| 504 | `still_starting` | the start took 240 seconds |
+| 504 | `still_starting` | the start took 240 seconds, or the VM was still stopping |
 | 507 | `disk_full` | the VM's disk is full |
 
 `bad_name`, `bad_profile` and `quota` answer 400 as for a command. `{"outcome":"unknown","message":…}`
@@ -266,7 +347,8 @@ that one attempt's answer. A pod create that fails with anything but a 400, 401,
 422 (a timeout, a 5xx, a 429 or a 409) may still commit, so the VM's registry entry, with
 its pod name and its share of the budget, stays held for 90 s whatever the immediate cleanup sees. The API server cancels a create
 after at most 34 s, but etcd can still apply it after that. The reaper deletes a pod that lands
-late and frees the entry only after the hold. The name is not held: a subject with room in the
+late and frees the entry only after the hold. The name is not held, unless its [disk is
+kept](#kept-disks) and that pod could still use it: a subject with room in the
 budget can start a VM by the same name at once, and with `running: 1` it cannot start any during
 the hold. A `DELETE` during the hold returns 204 but frees no budget, and the
 VM stays `down` with reason `boot_failure` until the reaper frees it. The hold lives in
@@ -438,6 +520,7 @@ Each copy is one connection, handed to a child process with uid/gid 1000, so the
 it may open. `{"op":"files.read","path","maxBytes"}` is answered with a `file` frame and then the
 file's bytes, or with a `directory` frame. `{"op":"files.write","path","bytes"}` is answered with
 `ready`, takes that many bytes and answers `written`. A file is hashed only when it is sent.
+`{"op":"settle"}` ends the guest user's programs, writes the disk and answers `{"ok":true}`.
 A ping returns `{"ok":true}` with a `preconditions` array of installed names when present. Other platforms print `linux only` and exit 2.
 
 ## Guest toolkit
@@ -618,7 +701,8 @@ delete an affected digest directory while no jail uses it to reset a damaged ent
 
 On Linux, `vm-runnerd jail --config <file> --profile <name> --session <UUIDv7>` boots Firecracker
 with the profile's shape, a read-only cached rootfs, a fresh CA drive padded to 4 KiB, and a
-sparse scratch ext4. Mount the cache read-only at `/images` and a fresh emptyDir at
+sparse scratch ext4. With `--drive <dir>` the scratch ext4 is `<dir>/scratch.ext4`, made at the first
+start and repaired by `e2fsck` as uid 1000 at a later one. `<dir>` needs group 1000 and mode 2770. Mount the cache read-only at `/images` and a fresh emptyDir at
 `/run/vm-runner`. Supply `vm_runner.subject` via `OTEL_RESOURCE_ATTRIBUTES`. The container
 requires uid 0 with exactly `NET_ADMIN`, `SETUID`, and `SETGID`, plus `/dev/kvm` and
 `/dev/net/tun`, with default seccomp and container `allowPrivilegeEscalation: false`
@@ -644,7 +728,7 @@ and gateway-port firewall, then brings tap0 up. Node policy must permit those po
 The runtime image includes digest-verified Firecracker 1.17.0, iproute2, nftables and e2fsprogs;
 curl is removed after the Firecracker download (the guest retains curl). Fetch, tap, nftables
 and drive failures emit `vm_runner.boot` spans with a phase and bounded failure cause.
-SIGTERM kills and reaps the VM before flushing telemetry; the pod owns netns/emptyDir cleanup.
+SIGTERM kills and reaps the VM before flushing telemetry, after the guest has written a kept disk; the pod owns netns/emptyDir cleanup.
 
 The same process serves gateway DNS, HTTP and HTTPS using the CA supplied to the guest.
 The jail serves `:8080` before boot: authenticated `GET /healthz` returns 503 until the

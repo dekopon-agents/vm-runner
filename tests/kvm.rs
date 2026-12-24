@@ -6,8 +6,13 @@ use serde_json::{Value, json};
 use std::{os::unix::fs::MetadataExt, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::Command,
+    process::{Child, Command},
+    sync::oneshot,
+    task::JoinSet,
 };
+
+#[path = "kvm/disk.rs"]
+mod disk;
 
 #[tokio::test]
 async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
@@ -26,34 +31,8 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
     assert_ne!(kvm.gid(), 0);
     assert_ne!(kvm.gid(), 1000);
     assert_eq!(tun.mode() & 0o777, 0o666);
-    let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-    let point = key.public_key().as_ref();
-    let jwks = json!({"keys":[{"kty":"EC","crv":"P-256","kid":"kvm","alg":"ES256","x":B64.encode(&point[1..33]),"y":B64.encode(&point[33..])}]}).to_string();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
-    let mut peers = tokio::task::JoinSet::new();
-    peers.spawn(async move {
-        loop {
-            let (stream, _) = listener.accept().await.unwrap();
-            let body = jwks.clone();
-            let service =
-                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                    assert_eq!(req.uri().path(), "/openid/v1/jwks");
-                    let body = http_body_util::Full::new(hyper::body::Bytes::from(body.clone()));
-                    async move { Ok::<_, std::convert::Infallible>(hyper::Response::new(body)) }
-                });
-            hyper::server::conn::http1::Builder::new()
-                .keep_alive(false)
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                .await
-                .unwrap();
-        }
-    });
-    let now = jsonwebtoken::get_current_timestamp();
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-    header.kid = Some("kvm".into());
-    let token = jsonwebtoken::encode(&header, &json!({"iss":issuer,"sub":"system:serviceaccount:test:controller","aud":["vm-runner-jail"],"exp":now+1300,"iat":now,"nbf":now}), &jsonwebtoken::EncodingKey::from_ec_der(key.to_pkcs8v1().unwrap().as_ref())).unwrap();
-    let config = tempfile::NamedTempFile::new().unwrap();
+    let mut peers = JoinSet::new();
+    let (issuer, token) = controller(&mut peers).await;
     let mut value: Value =
         serde_yaml_ng::from_str(include_str!("../examples/vm-runner.yaml")).unwrap();
     value["profiles"]["travel"]["image"] = std::env::var("KVM_GUEST_IMAGE").unwrap().into();
@@ -75,45 +54,10 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         "tokenFile":"/unused",
         "models":{"upstream":format!("https://localhost:{}", received_models.port), "clientCertSecret":"unused", "subject":"test:kvm-vm"}
     });
-    tokio::fs::write(config.path(), serde_yaml_ng::to_string(&value).unwrap())
-        .await
-        .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vm-runnerd"))
-        .args(["jail", "--config"])
-        .arg(config.path())
-        .args([
-            "--profile",
-            "travel",
-            "--session",
-            "01960000-0000-7000-8000-000000000001",
-        ])
-        .env(
-            "OTEL_RESOURCE_ATTRIBUTES",
-            "vm_runner.subject=system:serviceaccount:test:controller",
-        )
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let (ready, received_ready) = tokio::sync::oneshot::channel();
-    peers.spawn(async move {
-        let mut ready = Some(ready);
-        while let Some(line) = lines.next_line().await.unwrap() {
-            println!("{line}");
-            let record: Value = serde_json::from_str(&line).expect("jail stdout must remain JSON");
-            if record["fields"]["message"] == "jail ready" {
-                ready
-                    .take()
-                    .unwrap()
-                    .send(record["fields"]["process.pid"].as_u64().unwrap())
-                    .unwrap();
-            }
-        }
-    });
+    let (_config, child, received_ready) = jail(&value, &[], &mut peers).await;
     let outcome = tokio::time::timeout(Duration::from_secs(1200), async {
         let api = reqwest::Client::builder().timeout(Duration::from_secs(260)).build().unwrap();
-        let checks = if pr_guest { Some(deliver_preconditions(&api,&token).await) } else { None };
+        let checks = if pr_guest { Some(deliver_preconditions(&api,&token,"").await.0) } else { None };
         let pid = received_ready.await.expect("jail exited before ready");
         let status = tokio::fs::read_to_string(format!("/proc/{pid}/status")).await.unwrap();
         for field in ["Uid:", "Gid:"] {
@@ -283,15 +227,7 @@ echo "peak_used_kib=$peak""#);
         }
         pid
     }).await;
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
-        nix::sys::signal::Signal::SIGTERM,
-    )
-    .unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(45), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    let status = end(child).await;
     peers.abort_all();
     while let Some(result) = peers.join_next().await {
         if let Err(error) = result {
@@ -305,7 +241,97 @@ echo "peak_used_kib=$peak""#);
         "VMM must be reaped before daemon exit"
     );
 }
-async fn deliver_preconditions(api: &reqwest::Client, token: &str) -> String {
+// The controller's token and the issuer that vouches for it.
+async fn controller(peers: &mut JoinSet<()>) -> (String, String) {
+    let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let point = key.public_key().as_ref();
+    let jwks = json!({"keys":[{"kty":"EC","crv":"P-256","kid":"kvm","alg":"ES256","x":B64.encode(&point[1..33]),"y":B64.encode(&point[33..])}]}).to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    peers.spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let body = jwks.clone();
+            let service =
+                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    assert_eq!(req.uri().path(), "/openid/v1/jwks");
+                    let body = http_body_util::Full::new(hyper::body::Bytes::from(body.clone()));
+                    async move { Ok::<_, std::convert::Infallible>(hyper::Response::new(body)) }
+                });
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        }
+    });
+    let now = jsonwebtoken::get_current_timestamp();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    header.kid = Some("kvm".into());
+    let token = jsonwebtoken::encode(&header, &json!({"iss":issuer,"sub":"system:serviceaccount:test:controller","aud":["vm-runner-jail"],"exp":now+1300,"iat":now,"nbf":now}), &jsonwebtoken::EncodingKey::from_ec_der(key.to_pkcs8v1().unwrap().as_ref())).unwrap();
+    (issuer, token)
+}
+async fn jail(
+    value: &Value,
+    args: &[&str],
+    peers: &mut JoinSet<()>,
+) -> (tempfile::NamedTempFile, Child, oneshot::Receiver<u64>) {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    tokio::fs::write(config.path(), serde_yaml_ng::to_string(value).unwrap())
+        .await
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vm-runnerd"))
+        .args(["jail", "--config"])
+        .arg(config.path())
+        .args([
+            "--profile",
+            "travel",
+            "--session",
+            "01960000-0000-7000-8000-000000000001",
+        ])
+        .args(args)
+        .env(
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "vm_runner.subject=system:serviceaccount:test:controller",
+        )
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let (ready, received_ready) = oneshot::channel();
+    peers.spawn(async move {
+        let mut ready = Some(ready);
+        while let Some(line) = lines.next_line().await.unwrap() {
+            println!("{line}");
+            let record: Value = serde_json::from_str(&line).expect("jail stdout must remain JSON");
+            if record["fields"]["message"] == "jail ready" {
+                ready
+                    .take()
+                    .unwrap()
+                    .send(record["fields"]["process.pid"].as_u64().unwrap())
+                    .unwrap();
+            }
+        }
+    });
+    (config, child, received_ready)
+}
+async fn end(mut child: Child) -> std::process::ExitStatus {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(45), child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+}
+async fn deliver_preconditions(
+    api: &reqwest::Client,
+    token: &str,
+    start: &str,
+) -> (String, Vec<String>) {
     let health = loop {
         match api
             .get("http://127.0.0.1:8080/healthz")
@@ -324,12 +350,14 @@ async fn deliver_preconditions(api: &reqwest::Client, token: &str) -> String {
     assert_eq!(health.text().await.unwrap(), "awaiting preconditions");
     let exp = jsonwebtoken::get_current_timestamp() + 180;
     let mut checks = String::from(r#"set -eu; test "$(stat -f -c %T /run/preconditions)" = tmpfs"#);
+    let mut values = Vec::new();
     let entries = ["one","two"].map(|name| {
         let value = format!("{}.{}.AA", B64.encode(r#"{"alg":"ES256"}"#),
-            B64.encode(json!({"exp":exp,"aud":"https://site.example","jti":name}).to_string()));
+            B64.encode(json!({"exp":exp,"aud":"https://site.example","jti":format!("{name}{start}")}).to_string()));
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256,value.as_bytes());
         let hash = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
         checks.push_str(&format!(r#"; test "$(stat -c %u:%g:%a /run/preconditions/{name})" = 0:1000:440; test "$(sha256sum /run/preconditions/{name})" = '{hash}  /run/preconditions/{name}'"#));
+        values.push(value.clone());
         json!({"name":name,"kind":"jwt","id":name,"value":value,"expiresAt":exp})
     });
     let response = api
@@ -347,7 +375,7 @@ async fn deliver_preconditions(api: &reqwest::Client, token: &str) -> String {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    checks
+    (checks, values)
 }
 
 const LONGEST_MS: u32 = 240_000;

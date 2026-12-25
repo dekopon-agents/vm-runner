@@ -935,3 +935,22 @@ async fn a_disk_half_made_or_half_deleted_when_the_runner_died_is_cleared_at_its
     assert_eq!(left, [s.drive(SUBJECT, VM), s.root().join("lost+found")]);
     s.stop().await;
 }
+
+#[tokio::test]
+async fn a_vm_from_before_a_restart_still_takes_commands_and_copies_both_ways() {
+    let mut s = Stack::new().await;
+    executed(s.command(VM, "before"), "before").await;
+    s.restart().await;
+    s.gate.add_permits(2);
+    let command = answer(s.command(VM, "after")).await.0.status();
+    let out = answer(s.get(VM)).await.0.status();
+    let copied_in = answer(s.put(VM)).await.0.status();
+    assert_eq!(
+        [command, out, copied_in],
+        [StatusCode::OK, StatusCode::OK, StatusCode::NO_CONTENT]
+    );
+    assert_eq!(s.ran(), ["before", "after"]);
+    assert_eq!(s.f.pods.lock().unwrap().len(), 1);
+    assert_eq!(s.pods_made().len(), 1);
+    s.stop().await;
+}

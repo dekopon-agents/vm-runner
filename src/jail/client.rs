@@ -23,8 +23,6 @@ pub(super) enum Error {
     Handshake,
     #[error("guest exchange deadline")]
     Deadline,
-    #[error("guest did not confirm the required precondition files")]
-    Preconditions(crate::preconditions::Unconfirmed),
 }
 pub(super) type Connection = BufReader<UnixStream>;
 pub(super) struct Guest {
@@ -78,34 +76,24 @@ impl Guest {
         clippy::map_err_ignore,
         reason = "Elapsed adds no cause; the boot phase records the typed deadline once"
     )]
-    pub(super) async fn ready_with(&self, required: &[String]) -> Result<(), Error> {
+    pub(super) async fn ready(&self) -> Result<(), Error> {
         #[derive(serde::Deserialize)]
         struct Pong {
             ok: bool,
-            #[serde(default)]
-            preconditions: Vec<String>,
         }
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut probe = tokio::time::interval(Duration::from_millis(100));
             loop {
                 probe.tick().await;
-                if let Ok(Pong {
-                    ok: true,
-                    preconditions,
-                }) = self.call(&Request::Ping, Duration::from_secs(1)).await
+                if let Ok(Pong { ok: true }) =
+                    self.call(&Request::Ping, Duration::from_secs(1)).await
                 {
-                    if preconditions != required {
-                        return Err(Error::Preconditions(
-                            crate::preconditions::Unconfirmed::files(required, &preconditions),
-                        ));
-                    }
                     break;
                 }
             }
-            Ok(())
         })
         .await
-        .map_err(|_| Error::Deadline)?
+        .map_err(|_| Error::Deadline)
     }
 }
 pub(super) async fn reply<T: DeserializeOwned>(stream: &mut Connection) -> Result<T, Error> {

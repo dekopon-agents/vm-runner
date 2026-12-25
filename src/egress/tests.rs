@@ -22,6 +22,7 @@ pub(crate) struct Proxy {
     pub(crate) dispatch: tracing::Dispatch,
     addr: SocketAddr,
     tls: Arc<ClientConfig>,
+    engine: Arc<Engine>,
     exporter: InMemorySpanExporter,
     logs: Arc<std::fs::File>,
     provider: SdkTracerProvider,
@@ -48,7 +49,7 @@ impl Proxy {
     async fn new(roots: RootCertStore) -> Self {
         Self::configured(roots, local_egress()).await
     }
-    async fn configured(roots: RootCertStore, egress: Egress) -> Self {
+    pub(super) async fn configured(roots: RootCertStore, egress: Egress) -> Self {
         Self::configured_with_omit(roots, egress, Default::default()).await
     }
     async fn drip(roots: RootCertStore, egress: Egress) -> Self {
@@ -148,9 +149,10 @@ impl Proxy {
             rollups: Arc::new(Mutex::new(Rollups::new())),
             models,
             logins,
+            sessions: Default::default(),
         });
         let task = tokio::spawn(
-            engine
+            Arc::clone(&engine)
                 .serve(listeners, async {
                     stopped.await.unwrap();
                 })
@@ -160,6 +162,7 @@ impl Proxy {
             dispatch,
             addr,
             tls: client_config(trust).unwrap(),
+            engine,
             exporter,
             logs,
             provider,
@@ -183,6 +186,26 @@ impl Proxy {
             logins,
         )
         .await
+    }
+    pub(crate) fn sign_ins(&self) -> session::SignIns {
+        session::SignIns(Arc::clone(&self.engine))
+    }
+    /// What the guest gets back, head and body: everything an agent in the VM could read.
+    pub(crate) async fn raw(&self, port: u16, request: &[u8]) -> Vec<u8> {
+        let mut guest = TlsConnector::from(Arc::clone(&self.tls))
+            .connect(
+                ServerName::try_from("localhost").unwrap(),
+                self.tunnel(port).await,
+            )
+            .await
+            .unwrap();
+        guest.write_all(request).await.unwrap();
+        let mut answer = Vec::new();
+        // An upgraded socket ends without TLS's own goodbye.
+        if let Err(error) = guest.read_to_end(&mut answer).await {
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+        answer
     }
     pub(crate) async fn ask(
         &self,
@@ -933,6 +956,7 @@ async fn cancelled_upstream_request_exports_abandoned_without_a_status() {
             rollups: Arc::new(Mutex::new(Rollups::new())),
             models: None,
             logins: push::Logins::new(Vec::new()).reader(),
+            sessions: Default::default(),
         };
         let (mut client, stream) = tokio::io::duplex(4096);
         client.write_all(format!("GET http://localhost:{port}/ HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes()).await.unwrap();
@@ -1146,6 +1170,7 @@ async fn idle_connection_closes_only_after_inactivity_and_reads_reset_the_deadli
         rollups: Arc::new(Mutex::new(Rollups::new())),
         models: None,
         logins: push::Logins::new(Vec::new()).reader(),
+        sessions: Default::default(),
     };
     let (mut client, stream) = tokio::io::duplex(4096);
     let mut record = ConnectionRecord::default();
@@ -1181,6 +1206,7 @@ async fn maximum_lifetime_closes_even_an_active_connection() {
         rollups: Arc::new(Mutex::new(Rollups::new())),
         models: None,
         logins: push::Logins::new(Vec::new()).reader(),
+        sessions: Default::default(),
     };
     let (mut client, stream) = tokio::io::duplex(4096);
     let mut record = ConnectionRecord::default();
@@ -2195,6 +2221,7 @@ fn splice_engine(egress: Egress) -> Engine {
         rollups: Arc::new(Mutex::new(Rollups::new())),
         models: None,
         logins: push::Logins::new(Vec::new()).reader(),
+        sessions: Default::default(),
     }
 }
 async fn spliced_socket_ends_on_timeout(

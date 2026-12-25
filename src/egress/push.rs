@@ -210,7 +210,7 @@ impl Reader {
             .ok_or(Refusal::Credential)
     }
 }
-fn canonical(host: &str) -> String {
+pub(super) fn canonical(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 fn only_placeholder(headers: &HeaderMap, host: &str) -> bool {

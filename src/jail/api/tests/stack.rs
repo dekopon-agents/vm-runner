@@ -43,6 +43,15 @@ impl Stack {
         .await
         .unwrap();
         state.mark_ready();
+        // It stands in for the jail of the first VM a test starts, whose session is made up then.
+        let first = std::sync::OnceLock::new();
+        let jail = jail.before(move |mut request| {
+            let session = request.header(SESSION_HEADER).unwrap().to_owned();
+            assert_eq!(first.get_or_init(|| session.clone()), &session);
+            let own = SESSION.parse().unwrap();
+            request.headers_mut().insert(SESSION_HEADER, own);
+            async { Ok(request) }
+        });
         let mut controller = crate::controller::proxy::tests::Fixture::with_jail(
             jail.boxed(),
             jail_token,

@@ -258,42 +258,22 @@ pub(crate) struct Health(pub Option<std::sync::Arc<std::sync::atomic::AtomicBool
 #[derive(ApiResponse)]
 enum HealthResponse {
     #[oai(status = 200)]
-    Ready(
-        PlainText<&'static str>,
-        #[oai(header = "x-dekopon-vm-session")] Option<String>,
-    ),
+    Ready(PlainText<&'static str>),
     #[oai(status = 503)]
-    Starting(
-        PlainText<&'static str>,
-        #[oai(header = "x-dekopon-vm-session")] Option<String>,
-    ),
+    Starting(PlainText<&'static str>),
 }
 #[OpenApi]
 impl Health {
     #[oai(path = "/healthz", method = "get")]
-    async fn healthz(&self, request: &Request) -> HealthResponse {
-        #[cfg(unix)]
-        let session = if let Some(gate) = request.data::<std::sync::Arc<jail::delivery::Gate>>() {
-            if gate.waiting().await {
-                return HealthResponse::Starting(
-                    PlainText(preconditions::WAITING),
-                    Some(gate.session.clone()),
-                );
-            }
-            Some(gate.session.clone())
-        } else {
-            None
-        };
-        #[cfg(not(unix))]
-        let session = None;
+    async fn healthz(&self) -> HealthResponse {
         if self
             .0
             .as_ref()
             .is_none_or(|ready| ready.load(std::sync::atomic::Ordering::Acquire))
         {
-            HealthResponse::Ready(PlainText("ok"), session)
+            HealthResponse::Ready(PlainText("ok"))
         } else {
-            HealthResponse::Starting(PlainText("starting"), session)
+            HealthResponse::Starting(PlainText("starting"))
         }
     }
 }

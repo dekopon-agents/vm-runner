@@ -297,6 +297,12 @@ impl Fixture {
         let config = Arc::get_mut(&mut controller.config).unwrap();
         config.jails.as_mut().unwrap().max_file_mib = std::num::NonZeroU32::new(mib).unwrap();
     }
+    pub(crate) fn declare(&mut self, required: crate::config::Requirements, allow: Vec<String>) {
+        let controller = Arc::get_mut(&mut self.controller).unwrap();
+        let profile = &mut Arc::get_mut(&mut controller.config).unwrap().profiles.0[0].1;
+        profile.preconditions = required;
+        profile.egress.allow = allow;
+    }
     pub(crate) fn vms(&self) -> usize {
         self.controller.sessions.lock().unwrap().len()
     }

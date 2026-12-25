@@ -1,4 +1,7 @@
-use crate::config::{Category, Names, Requirements};
+use crate::{
+    config::{Category, Names, Requirements},
+    egress::session::{Failed, SignIn, Site},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::HeaderMap;
 use poem_openapi::{Enum, Object};
@@ -8,16 +11,15 @@ use std::collections::BTreeSet;
 
 pub(crate) const HEADER: &str = "x-dekopon-vm-precondition";
 pub(crate) const SESSION: &str = "x-dekopon-vm-session";
-pub(crate) const WAITING: &str = "awaiting preconditions";
 pub(crate) const JWT: &str = "jwt";
 const LIMIT: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Enum, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[oai(rename = "PreconditionStage", rename_all = "snake_case")]
-pub(crate) enum Stage {
+enum Stage {
     Verify,
-    Deliver,
+    SignIn,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Enum, PartialEq, Eq)]
@@ -31,7 +33,10 @@ enum Code {
     Duplicate,
     Undeclared,
     ExpiresTooSoon,
-    DeliverIo,
+    NotAllowed,
+    Refused,
+    NoSession,
+    Unreachable,
 }
 
 #[derive(Debug, Deserialize, Serialize, Object, PartialEq, Eq)]
@@ -42,70 +47,55 @@ pub(crate) struct Failure {
     stage: Stage,
     code: Code,
     retryable: bool,
+    /// What the site answered the sign-in with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[oai(skip_serializing_if_is_none)]
+    status: Option<u16>,
+    /// Why. For `refused` it is what the site said, at most 4 KiB of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[oai(skip_serializing_if_is_none)]
+    message: Option<String>,
 }
 
 impl Failure {
-    pub fn is_delivery_for(&self, required: &Requirements) -> bool {
-        required.get(&self.name).is_some()
-            && *self == Self::new(&self.name, Stage::Deliver, self.code)
-    }
-
-    fn new(name: &str, stage: Stage, code: Code) -> Self {
+    fn verify(name: &str, code: Code) -> Self {
+        let message = matches!(code, Code::NotAllowed)
+            .then(|| "the login's aud must be one https origin that the profile opens".into());
         Self {
             name: name.into(),
             kind: JWT.into(),
-            stage,
+            stage: Stage::Verify,
             code,
-            retryable: matches!(code, Code::ExpiresTooSoon | Code::DeliverIo),
+            retryable: matches!(code, Code::ExpiresTooSoon),
+            status: None,
+            message,
         }
     }
-}
 
-pub(crate) fn delivery_failed(required: &Requirements) -> Vec<Failure> {
-    required
-        .keys()
-        .map(|name| Failure::new(name, Stage::Deliver, Code::DeliverIo))
-        .collect()
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Unconfirmed {
-    preconditions: Vec<usize>,
-}
-
-impl Unconfirmed {
-    pub fn files(required: &[String], installed: &[String]) -> Self {
-        let mut preconditions: Vec<_> = required
-            .iter()
-            .enumerate()
-            .filter_map(|(i, name)| (!installed.contains(name)).then_some(i))
-            .collect();
-        if preconditions.is_empty() {
-            preconditions.extend(0..required.len());
+    pub(crate) fn sign_in(name: &str, failed: Failed) -> Self {
+        let said = failed.to_string();
+        let (code, status, retryable, message) = match failed {
+            Failed::Refused(status, words) => {
+                (Code::Refused, Some(status), status.is_server_error(), words)
+            }
+            Failed::NoSession(status, _) => (Code::NoSession, Some(status), false, said),
+            Failed::Unreachable(_) => (Code::Unreachable, None, true, said),
+        };
+        Self {
+            name: name.into(),
+            kind: JWT.into(),
+            stage: Stage::SignIn,
+            code,
+            retryable,
+            status: status.map(|status| status.as_u16()),
+            message: Some(message).filter(|message| !message.is_empty()),
         }
-        Self { preconditions }
-    }
-
-    pub fn failures(&self, required: &Requirements) -> Option<Vec<Failure>> {
-        let names = required.sorted_names();
-        if self.preconditions.is_empty() || !self.preconditions.is_sorted_by(|a, b| a < b) {
-            return None;
-        }
-        self.preconditions
-            .iter()
-            .map(|&i| {
-                names
-                    .get(i)
-                    .map(|name| Failure::new(name, Stage::Deliver, Code::DeliverIo))
-            })
-            .collect()
     }
 }
 
 pub(crate) fn unused(headers: &HeaderMap) {
     if headers.contains_key(HEADER) {
-        tracing::info!(name: "vm_runner.boot.preconditions_unused", target: Category::VmLifecycle.target(), {
+        tracing::info!(name: "vm_runner.exec.preconditions_unused", target: Category::VmLifecycle.target(), {
             telemetry.detail = crate::telemetry::detail!(Category::VmLifecycle),
             outcome = "unused",
         }, "unused preconditions");
@@ -120,9 +110,18 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-pub(crate) struct Entry {
+pub(crate) struct Login {
     pub name: String,
-    pub value: String,
+    pub to: SignIn,
+}
+
+/// Which declared logins a command must bring.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Needed {
+    /// It starts the VM.
+    All,
+    /// The VM runs, so whatever it brought.
+    Any,
 }
 
 #[derive(Debug)]
@@ -133,7 +132,12 @@ enum JwtProblem {
     IssuedAt,
 }
 
-fn jwt_expiry(value: &str, now: u64) -> Result<u64, JwtProblem> {
+struct Claims {
+    exp: u64,
+    aud: Option<String>,
+}
+
+fn claims(value: &str, now: u64) -> Result<Claims, JwtProblem> {
     let (_, signature) = value.rsplit_once('.').ok_or(JwtProblem::Signature)?;
     if signature.is_empty() || URL_SAFE_NO_PAD.decode(signature).is_err() {
         return Err(JwtProblem::Signature);
@@ -159,7 +163,12 @@ fn jwt_expiry(value: &str, now: u64) -> Result<u64, JwtProblem> {
             return Err(JwtProblem::IssuedAt);
         }
     }
-    Ok(exp)
+    let mut audiences = claims.0.iter().filter(|(key, _)| key == "aud");
+    let aud = match (audiences.next(), audiences.next()) {
+        (Some((_, Value::String(aud))), None) => Some(aud.clone()),
+        _ => None,
+    };
+    Ok(Claims { exp, aud })
 }
 
 #[derive(Deserialize)]
@@ -209,44 +218,41 @@ fn decode(headers: &HeaderMap) -> Result<Vec<Received>, Vec<Code>> {
 
 pub(crate) fn verify(
     required: &Requirements,
+    allow: &[String],
     headers: &HeaderMap,
-    stage: Stage,
+    needed: Needed,
     now: u64,
-) -> Result<Vec<Entry>, Vec<Failure>> {
+) -> Result<Vec<Login>, Vec<Failure>> {
     let span = tracing::info_span!(target: Category::VmLifecycle.target(), "precondition.verify",
         telemetry.detail = crate::telemetry::detail!(Category::VmLifecycle),
-        ?stage, names = tracing::field::debug(required.keys().collect::<Vec<_>>()),
+        ?needed, names = tracing::field::debug(required.keys().collect::<Vec<_>>()),
         kinds = tracing::field::debug(required.0.iter().map(|(_,r)| &r.kind).collect::<Vec<_>>()),
         ids = tracing::field::Empty, outcome = tracing::field::Empty, json.error = tracing::field::Empty, jwt.error = tracing::field::Empty);
     span.in_scope(|| {
         let mut failures = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut entries = Vec::new();
+        let mut logins = Vec::new();
         let received = match decode(headers) {
             Ok(received) => received,
             Err(codes) => {
                 span.record("outcome", "failed");
                 return Err(required
                     .keys()
-                    .flat_map(|name| {
-                        codes
-                            .iter()
-                            .map(move |code| Failure::new(name, stage, *code))
-                    })
+                    .flat_map(|name| codes.iter().map(move |code| Failure::verify(name, *code)))
                     .collect());
             }
         };
         let mut ids = Vec::new();
         for item in received {
             let Received::Object(fields) = item else {
-                failures.push(Failure::new("", stage, Code::Malformed));
+                failures.push(Failure::verify("", Code::Malformed));
                 continue;
             };
             let string = |key| fields.get(key).and_then(Value::as_str);
             let name = string("name")
                 .filter(|name| valid_name(name))
                 .unwrap_or_default();
-            let mut fail = |code| failures.push(Failure::new(name, stage, code));
+            let mut fail = |code| failures.push(Failure::verify(name, code));
             let requirement = required.get(name);
             if !name.is_empty() {
                 if !seen.insert(name.to_owned()) {
@@ -260,13 +266,14 @@ pub(crate) fn verify(
             let id = string("id").filter(|id| valid_name(id));
             let value = string("value");
             let expires_at = fields.get("expiresAt").and_then(Value::as_u64);
-            let exp = value.and_then(|value| match jwt_expiry(value, now) {
-                Ok(exp) => Some(exp),
+            let claims = value.and_then(|value| match claims(value, now) {
+                Ok(claims) => Some(claims),
                 Err(problem) => {
                     span.record("jwt.error", tracing::field::debug(problem));
                     None
                 }
             });
+            let exp = claims.as_ref().map(|claims| claims.exp);
             if fields.0.len() != 5
                 || name.is_empty()
                 || kind.is_none()
@@ -287,20 +294,34 @@ pub(crate) fn verify(
             if let Some(id) = id {
                 ids.push((name.to_owned(), id.to_owned()));
             }
-            if let Some(value) = value {
-                entries.push(Entry {
-                    name: name.into(),
-                    value: value.into(),
-                });
-            }
+            let (Some(claims), Some(value), Some(requirement)) = (claims, value, requirement)
+            else {
+                continue;
+            };
+            let site = claims.aud.and_then(|aud| Site::opened(&aud, allow));
+            let Some(site) = site else {
+                failures.push(Failure::verify(name, Code::NotAllowed));
+                continue;
+            };
+            logins.push(Login {
+                name: name.into(),
+                to: SignIn {
+                    site,
+                    path: requirement.sign_in.clone(),
+                    cookie: requirement.cookie.clone(),
+                    login: value.into(),
+                },
+            });
         }
-        for name in required.keys().filter(|name| !seen.contains(*name)) {
-            failures.push(Failure::new(name, stage, Code::Missing));
+        if let Needed::All = needed {
+            for name in required.keys().filter(|name| !seen.contains(*name)) {
+                failures.push(Failure::verify(name, Code::Missing));
+            }
         }
         span.record("ids", tracing::field::debug(ids));
         if failures.is_empty() {
             span.record("outcome", "verified");
-            Ok(entries)
+            Ok(logins)
         } else {
             span.record("outcome", "failed");
             Err(failures)
@@ -314,15 +335,19 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     pub(crate) fn required() -> Requirements {
-        serde_json::from_value(json!({"one":{"kind":"jwt"},"two":{"kind":"jwt"}})).unwrap()
+        let one = json!({"kind":"jwt","signIn":"/sessions/pass","cookie":"_site_session"});
+        serde_json::from_value(json!({"one":one,"two":one})).unwrap()
     }
 
     pub(crate) fn entry(name: &str, exp: u64) -> Value {
+        entry_for(name, exp, &json!("https://site.example"), name)
+    }
+
+    pub(crate) fn entry_for(name: &str, exp: u64, aud: &Value, id: &str) -> Value {
         let value = format!(
             "{}.{}.AA",
             URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256"}"#),
-            URL_SAFE_NO_PAD
-                .encode(json!({"exp":exp,"aud":"https://site.example","jti":name}).to_string())
+            URL_SAFE_NO_PAD.encode(json!({"exp":exp,"aud":aud,"jti":id}).to_string())
         );
         json!({"name":name,"kind":"jwt","value":value,"id":format!("receipt-{name}"),"expiresAt":exp})
     }
@@ -331,12 +356,74 @@ pub(crate) mod tests {
         format!("v1.{}", URL_SAFE_NO_PAD.encode(entries.to_string()))
     }
 
+    fn verified(headers: &HeaderMap, needed: Needed) -> Result<Vec<Login>, Vec<Code>> {
+        let allow = [
+            "https://site.example".into(),
+            "http://plain.example".into(),
+            "https://*.family.example:8443".into(),
+        ];
+        verify(&required(), &allow, headers, needed, 100)
+            .map_err(|failures| failures.into_iter().map(|f| f.code).collect())
+    }
+
+    fn given(value: &str) -> HeaderMap {
+        HeaderMap::from_iter([(HEADER.parse().unwrap(), value.parse().unwrap())])
+    }
+
     fn codes(value: &str) -> Vec<Code> {
-        let mut headers = HeaderMap::new();
-        headers.insert(HEADER, value.parse().unwrap());
-        match verify(&required(), &headers, Stage::Verify, 100) {
-            Ok(_) => Vec::new(),
-            Err(errors) => errors.into_iter().map(|f| f.code).collect(),
+        verified(&given(value), Needed::All)
+            .err()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_running_vm_needs_no_login_and_every_one_it_is_brought_is_checked() {
+        let brought = |entries: Value| verified(&given(&header(&entries)), Needed::Any);
+        assert!(verified(&HeaderMap::new(), Needed::Any).unwrap().is_empty());
+        let logins = brought(json!([entry("two", 200)])).unwrap();
+        assert_eq!(logins[0].name, "two");
+        for (entries, code) in [
+            (json!([entry("two", 120)]), Code::ExpiresTooSoon),
+            (json!([entry("three", 200)]), Code::Undeclared),
+        ] {
+            assert_eq!(brought(entries).err().unwrap(), [code]);
+        }
+        assert_eq!(
+            verified(&HeaderMap::new(), Needed::All).err().unwrap(),
+            [Code::Missing; 2]
+        );
+    }
+
+    #[test]
+    fn a_login_is_only_for_one_exact_https_origin_that_the_profile_opens() {
+        let site = |aud: Value| {
+            let one = entry_for("one", 200, &aud, "one");
+            verified(&given(&header(&json!([one]))), Needed::Any).map(|l| l[0].to.site.to_string())
+        };
+        for (aud, origin) in [
+            ("https://site.example", "https://site.example"),
+            ("https://SITE.example.:443/", "https://site.example"),
+            (
+                "https://a.family.example:8443",
+                "https://a.family.example:8443",
+            ),
+        ] {
+            assert_eq!(site(json!(aud)).unwrap(), origin);
+        }
+        for aud in [
+            json!("https://elsewhere.example"),
+            json!("https://site.example:8443"),
+            json!("https://a.family.example"),
+            json!("https://*.family.example:8443"),
+            json!("http://plain.example"),
+            json!("https://plain.example"),
+            json!("https://site.example/path"),
+            json!("https://user@site.example"),
+            json!("site.example"),
+            json!(["https://site.example", "https://elsewhere.example"]),
+            json!(null),
+        ] {
+            assert_eq!(site(aud.clone()).unwrap_err(), [Code::NotAllowed], "{aud}");
         }
     }
 
@@ -421,12 +508,9 @@ pub(crate) mod tests {
         let mut headers = HeaderMap::new();
         headers.append(HEADER, "v1.W10".parse().unwrap());
         headers.append(HEADER, "v1.W10".parse().unwrap());
-        assert!(
-            verify(&required(), &headers, Stage::Verify, 100)
-                .err()
-                .unwrap()
-                .iter()
-                .all(|f| f.code == Code::Duplicate)
+        assert_eq!(
+            verified(&headers, Needed::Any).err().unwrap(),
+            [Code::Duplicate; 2]
         );
     }
 
@@ -448,7 +532,7 @@ pub(crate) mod tests {
         assert!(!profile.models_enabled());
         profile.models = Some(true);
         assert!(profile.models_enabled());
-        profile.preconditions = serde_json::from_value(json!({"../bad":{"kind":"bad","minRemainingSeconds":300},"two":{"kind":"jwt","minRemainingSeconds":299}})).unwrap();
+        profile.preconditions = serde_json::from_value(json!({"../bad":{"kind":"bad","minRemainingSeconds":300,"signIn":"/","cookie":"c"},"two":{"kind":"jwt","minRemainingSeconds":299,"signIn":"/in?to=home","cookie":"c"}})).unwrap();
         let errors = config
             .conflicts()
             .into_iter()

@@ -14,20 +14,10 @@ paths:
             text/plain; charset=utf-8:
               schema:
                 type: string
-          headers:
-            X-DEKOPON-VM-SESSION:
-              deprecated: false
-              schema:
-                type: string
         '503':
           description: ''
           content:
             text/plain; charset=utf-8:
-              schema:
-                type: string
-          headers:
-            X-DEKOPON-VM-SESSION:
-              deprecated: false
               schema:
                 type: string
   /v1/sessions:
@@ -481,38 +471,17 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/VmRefusal'
-  /preconditions:
-    post:
-      parameters:
-      - name: x-dekopon-vm-session
-        schema:
-          type: string
-        in: header
-        required: true
-        deprecated: false
-        explode: true
-      - name: x-dekopon-vm-precondition
-        schema:
-          type: string
-        in: header
-        required: true
-        deprecated: false
-        explode: true
-      responses:
-        '200':
-          description: ''
-        '400':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/PreconditionFailure'
   /exec:
     post:
       parameters:
       - name: x-dekopon-egress-push
+        schema:
+          type: string
+        in: header
+        required: false
+        deprecated: false
+        explode: true
+      - name: x-dekopon-vm-precondition
         schema:
           type: string
         in: header
@@ -803,6 +772,10 @@ components:
           type: string
         truncated:
           type: boolean
+        preconditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PreconditionFailure'
     Kind:
       type: string
       enum:
@@ -940,7 +913,10 @@ components:
       - duplicate
       - undeclared
       - expires_too_soon
-      - deliver_io
+      - not_allowed
+      - refused
+      - no_session
+      - unreachable
     PreconditionFailure:
       type: object
       title: PreconditionFailure
@@ -961,11 +937,18 @@ components:
           $ref: '#/components/schemas/PreconditionCode'
         retryable:
           type: boolean
+        status:
+          type: integer
+          format: uint16
+          description: What the site answered the sign-in with.
+        message:
+          type: string
+          description: Why. For `refused` it is what the site said, at most 4 KiB of it.
     PreconditionStage:
       type: string
       enum:
       - verify
-      - deliver
+      - sign_in
     Reason:
       type: string
       enum:

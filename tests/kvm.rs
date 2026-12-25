@@ -13,6 +13,8 @@ use tokio::{
 
 #[path = "kvm/disk.rs"]
 mod disk;
+#[path = "kvm/site.rs"]
+mod site;
 
 #[tokio::test]
 async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
@@ -38,9 +40,10 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
     value["profiles"]["travel"]["image"] = std::env::var("KVM_GUEST_IMAGE").unwrap().into();
     value["profiles"]["travel"]["egress"]["allow"] = json!(["https://example.com"]);
     let pr_guest = std::env::var("KVM_PR_GUEST").as_deref() == Ok("1");
+    let mut made_up = None;
     if pr_guest {
-        value["profiles"]["travel"]["preconditions"] =
-            json!({"one":{"kind":"jwt"},"two":{"kind":"jwt"}});
+        made_up = Some(site::Site::start(&mut peers).await);
+        site::declare(&mut value["profiles"]["travel"]);
         value["profiles"]["travel"]["models"] = json!(true);
         value["shapes"]["proof-1c512m"] = json!({"vcpus":1,"memoryMiB":512,"diskMiB":4096});
         value["profiles"]["travel"]["shape"] = json!("proof-1c512m");
@@ -54,10 +57,9 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         "tokenFile":"/unused",
         "models":{"upstream":format!("https://localhost:{}", received_models.port), "clientCertSecret":"unused", "subject":"test:kvm-vm"}
     });
-    let (_config, child, received_ready) = jail(&value, &[], &mut peers).await;
+    let (_config, child, received_ready) = jail(&value, &[], made_up.as_ref(), &mut peers).await;
     let outcome = tokio::time::timeout(Duration::from_secs(1200), async {
         let api = reqwest::Client::builder().timeout(Duration::from_secs(260)).build().unwrap();
-        let checks = if pr_guest { Some(deliver_preconditions(&api,&token,"").await.0) } else { None };
         let pid = received_ready.await.expect("jail exited before ready");
         let status = tokio::fs::read_to_string(format!("/proc/{pid}/status")).await.unwrap();
         for field in ["Uid:", "Gid:"] {
@@ -77,9 +79,8 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         for path in ["ip_forward", "conf/all/rp_filter", "conf/default/rp_filter", "conf/tap0/rp_filter"] {
             assert_eq!(tokio::fs::read_to_string(format!("/proc/sys/net/ipv4/{path}")).await.unwrap().trim(), if path == "ip_forward" { "0" } else { "1" });
         }
-        if let Some(checks) = checks {
-            let result = exec(&api,&token,&checks).await;
-            assert_eq!(result["stdout"],"");
+        if pr_guest {
+            site::sign_in(&api, &token, "buyer", &site::login("buyer")).await;
         }
         assert_eq!(api.get("http://127.0.0.1:8080/healthz").bearer_auth(&token).send().await.unwrap().status(), 200);
         let result = exec(&api, &token, "node -e \"require('node:dns').resolve4('example.com',(e,a)=>{if(e||JSON.stringify(a)!=='[\\\"10.0.2.1\\\"]')process.exit(1)})\" && curl --fail --http1.1 --max-time 15 https://example.com").await;
@@ -113,6 +114,7 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
                 stderr_probe_on_failure(&api, &token, "about:blank").await;
             }
             assert!(browse_ready, "browse must work before the streamed model call");
+            site::the_browser_is_signed_in_and_its_cookies_do_not_say_how(&api, &token, "buyer").await;
             let result = exec(&api, &token, "curl --fail --silent --show-error --http1.1 --max-time 15 -H 'authorization: Bearer guest-no-credential' -H 'content-type: application/json' -d '{\"model\":\"sol\",\"stream\":true,\"input\":\"Reply CANNED_SOL_OK exactly\"}' https://models.vm.internal/v1/responses").await;
             assert!(result["stdout"].as_str().unwrap().contains("CANNED_SOL_OK"), "{result}");
             let seen = received_models.requests.lock().await.recv().await.unwrap();
@@ -227,12 +229,7 @@ echo "peak_used_kib=$peak""#);
         pid
     }).await;
     let status = end(child).await;
-    peers.abort_all();
-    while let Some(result) = peers.join_next().await {
-        if let Err(error) = result {
-            assert!(error.is_cancelled());
-        }
-    }
+    stop(peers).await;
     assert!(status.success());
     let pid = outcome.unwrap();
     assert!(
@@ -273,13 +270,18 @@ async fn controller(peers: &mut JoinSet<()>) -> (String, String) {
 async fn jail(
     value: &Value,
     args: &[&str],
+    made_up: Option<&site::Site>,
     peers: &mut JoinSet<()>,
 ) -> (tempfile::NamedTempFile, Child, oneshot::Receiver<u64>) {
     let config = tempfile::NamedTempFile::new().unwrap();
     tokio::fs::write(config.path(), serde_yaml_ng::to_string(value).unwrap())
         .await
         .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vm-runnerd"))
+    let mut runner = Command::new(env!("CARGO_BIN_EXE_vm-runnerd"));
+    if let Some(made_up) = made_up {
+        runner.env(site::ROOT, made_up.root.path());
+    }
+    let mut child = runner
         .args(["jail", "--config"])
         .arg(config.path())
         .args([
@@ -303,6 +305,7 @@ async fn jail(
         let mut ready = Some(ready);
         while let Some(line) = lines.next_line().await.unwrap() {
             println!("{line}");
+            assert!(!line.contains(&site::session("")), "a log has the session");
             let record: Value = serde_json::from_str(&line).expect("jail stdout must remain JSON");
             if record["fields"]["message"] == "jail ready" {
                 ready
@@ -315,6 +318,14 @@ async fn jail(
     });
     (config, child, received_ready)
 }
+async fn stop(mut peers: JoinSet<()>) {
+    peers.abort_all();
+    while let Some(result) = peers.join_next().await {
+        if let Err(error) = result {
+            assert!(error.is_cancelled());
+        }
+    }
+}
 async fn end(mut child: Child) -> std::process::ExitStatus {
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
@@ -326,57 +337,6 @@ async fn end(mut child: Child) -> std::process::ExitStatus {
         .unwrap()
         .unwrap()
 }
-async fn deliver_preconditions(
-    api: &reqwest::Client,
-    token: &str,
-    start: &str,
-) -> (String, Vec<String>) {
-    let health = loop {
-        match api
-            .get("http://127.0.0.1:8080/healthz")
-            .bearer_auth(token)
-            .send()
-            .await
-        {
-            Ok(response) => break response,
-            Err(error) if error.is_connect() => {
-                tokio::time::sleep(Duration::from_millis(100)).await
-            }
-            Err(error) => panic!("jail health failed: {error}"),
-        }
-    };
-    assert_eq!(health.status(), 503);
-    assert_eq!(health.text().await.unwrap(), "awaiting preconditions");
-    let exp = jsonwebtoken::get_current_timestamp() + 180;
-    let mut checks = String::from(r#"set -eu; test "$(stat -f -c %T /run/preconditions)" = tmpfs"#);
-    let mut values = Vec::new();
-    let entries = ["one","two"].map(|name| {
-        let value = format!("{}.{}.AA", B64.encode(r#"{"alg":"ES256"}"#),
-            B64.encode(json!({"exp":exp,"aud":"https://site.example","jti":format!("{name}{start}")}).to_string()));
-        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256,value.as_bytes());
-        let hash = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
-        checks.push_str(&format!(r#"; test "$(stat -c %u:%g:%a /run/preconditions/{name})" = 0:1000:440; test "$(sha256sum /run/preconditions/{name})" = '{hash}  /run/preconditions/{name}'"#));
-        values.push(value.clone());
-        json!({"name":name,"kind":"jwt","id":name,"value":value,"expiresAt":exp})
-    });
-    let response = api
-        .post("http://127.0.0.1:8080/preconditions")
-        .bearer_auth(token)
-        .header(
-            "x-dekopon-vm-session",
-            "01960000-0000-7000-8000-000000000001",
-        )
-        .header(
-            "x-dekopon-vm-precondition",
-            format!("v1.{}", B64.encode(serde_json::to_vec(&entries).unwrap())),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    (checks, values)
-}
-
 const LONGEST_MS: u32 = 240_000;
 async fn exec(api: &reqwest::Client, token: &str, script: &str) -> Value {
     exec_for(api, token, script, 25_000).await

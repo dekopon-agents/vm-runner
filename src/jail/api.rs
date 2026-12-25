@@ -2,18 +2,22 @@ use super::client::Guest;
 use crate::{
     auth::Authenticator,
     caller::Caller,
-    config::Auth,
-    egress::push::{Logins, Push},
+    config::{Auth, Requirements},
+    egress::{
+        push::{Logins, Push},
+        session::SignIns,
+    },
     guest,
+    preconditions::{self, Failure, Login, Needed},
 };
 use poem::{Endpoint, EndpointExt, IntoResponse, Request, http::StatusCode};
 use poem_openapi::{Object, OpenApi, OpenApiService, Union, param::Header, payload::Json};
 use serde::Deserialize;
 use std::{
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, OnceLock, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 use tracing::Instrument;
 
 mod files;
@@ -34,12 +38,25 @@ struct Executed {
     truncated: bool,
     timed_out: bool,
 }
-#[derive(Deserialize, Object)]
+#[derive(Default, Deserialize, Object)]
 #[oai(rename = "JailNotExecuted")]
 struct NotExecuted {
     reason: String,
     #[serde(default)]
     truncated: bool,
+    // The jail's own word, never the guest's.
+    #[serde(skip)]
+    #[oai(skip_serializing_if_is_none)]
+    preconditions: Option<Vec<Failure>>,
+}
+impl From<Vec<Failure>> for Terminal {
+    fn from(failures: Vec<Failure>) -> Self {
+        Self::NotExecuted(NotExecuted {
+            reason: "precondition_failed".into(),
+            preconditions: Some(failures),
+            ..NotExecuted::default()
+        })
+    }
 }
 // Guest-only measurements never enter the controller-facing OpenAPI response.
 #[derive(Deserialize)]
@@ -126,10 +143,66 @@ fn cap(text: &mut String) -> bool {
 pub(super) struct State {
     guest: Arc<Guest>,
     logins: Logins,
+    sites: Sites,
     ready: Arc<AtomicBool>,
     stopping: watch::Sender<bool>,
 }
+// How long a site may take to answer one login; the command's own limit may leave it less.
+const SIGN_IN: Duration = Duration::from_secs(30);
+// The logins the profile declares, and the way to the sites that take them.
+#[derive(Default)]
+pub(super) struct Sites {
+    required: Requirements,
+    allow: Vec<String>,
+    sign_ins: OnceLock<SignIns>,
+}
+impl Sites {
+    pub(super) fn new(required: Requirements, allow: Vec<String>) -> Self {
+        Self {
+            required,
+            allow,
+            sign_ins: OnceLock::new(),
+        }
+    }
+    fn brought(&self, request: &Request) -> Result<Vec<Login>, Vec<Failure>> {
+        if !request.headers().contains_key(preconditions::HEADER) {
+            return Ok(Vec::new());
+        }
+        preconditions::verify(
+            &self.required,
+            &self.allow,
+            request.headers(),
+            Needed::Any,
+            jsonwebtoken::get_current_timestamp(),
+        )
+    }
+    async fn sign_in(&self, logins: &[Login], ends: Instant) -> poem::Result<Vec<Failure>> {
+        let mut failures = Vec::new();
+        for Login { name, to } in logins {
+            let sign_ins = self
+                .sign_ins
+                .get()
+                .ok_or_else(|| poem::Error::from_status(StatusCode::SERVICE_UNAVAILABLE))?;
+            let span = tracing::info_span!(target: crate::config::Category::VmLifecycle.target(), "precondition.sign_in",
+                telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmLifecycle),
+                name, site = %to.site, outcome = tracing::field::Empty);
+            let ends = ends.min(Instant::now() + SIGN_IN);
+            match sign_ins.sign_in(to, ends).instrument(span.clone()).await {
+                Ok(()) => span.record("outcome", "signed in"),
+                Err(failed) => {
+                    let outcome = failed.to_string();
+                    failures.push(Failure::sign_in(name, failed));
+                    span.record("outcome", outcome)
+                }
+            };
+        }
+        Ok(failures)
+    }
+}
 impl State {
+    pub(super) fn open(&self, sign_ins: SignIns) {
+        self.sites.sign_ins.get_or_init(|| sign_ins);
+    }
     pub(super) fn mark_ready(&self) {
         self.ready.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -138,29 +211,58 @@ impl State {
         self.ready
             .store(false, std::sync::atomic::Ordering::Release);
     }
-    async fn run(&self, input: ExecInput, caller: &Caller) -> poem::Result<Terminal> {
-        let request = guest::Request::Exec {
-            argv: input.argv,
-            stdin: input.stdin,
-            deadline_ms: input.deadline_ms,
-            env: None,
-            cwd: None,
-        };
-        let timeout = Duration::from_millis(input.deadline_ms.into()) + Duration::from_secs(10);
+    async fn run(
+        &self,
+        input: ExecInput,
+        logins: &[Login],
+        caller: &Caller,
+    ) -> poem::Result<Terminal> {
+        let limit = Duration::from_millis(input.deadline_ms.into());
+        let ends = Instant::now() + limit;
         let span = tracing::Span::current();
+        let running = async {
+            let failures = self.sites.sign_in(logins, ends).await?;
+            if !failures.is_empty() {
+                return Ok::<_, poem::Error>(Err(failures));
+            }
+            // The command has what the sign-ins left of its limit.
+            let left = match logins {
+                [] => limit,
+                _ => ends.saturating_duration_since(Instant::now()),
+            };
+            let request = guest::Request::Exec {
+                argv: input.argv,
+                stdin: input.stdin,
+                deadline_ms: u32::try_from(left.as_millis()).unwrap_or(input.deadline_ms),
+                env: None,
+                cwd: None,
+            };
+            let timeout = left + Duration::from_secs(10);
+            Ok(Ok(self
+                .guest
+                .call::<GuestTerminal>(&request, timeout)
+                .await))
+        };
         let reply = tokio::select! {
             biased;
             () = super::stopped(self.stopping.subscribe()) => {
                 return Err(poem::Error::from_status(StatusCode::BAD_GATEWAY));
             }
-            reply = self.guest.call::<GuestTerminal>(&request, timeout) => reply,
+            reply = running => reply?,
             // Dropping the exchange closes the guest connection, which kills the process group.
             () = caller.disconnected() => {
                 span.record("vm_runner.exec.outcome", "cancelled");
                 return Ok(Terminal::NotExecuted(NotExecuted {
                     reason: "cancelled".into(),
-                    truncated: false,
+                    ..NotExecuted::default()
                 }));
+            }
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(failures) => {
+                span.record("vm_runner.exec.outcome", "not-executed");
+                return Ok(failures.into());
             }
         };
         match reply {
@@ -187,19 +289,6 @@ pub(crate) use files::Api as Files;
 pub(crate) struct Api;
 #[OpenApi]
 impl Api {
-    #[oai(path = "/preconditions", method = "post")]
-    async fn deliver(
-        &self,
-        request: &Request,
-        #[oai(name = "x-dekopon-vm-session")] _session: Header<String>,
-        #[oai(name = "x-dekopon-vm-precondition")] _entries: Header<String>,
-    ) -> poem::Result<super::delivery::DeliveryResponse> {
-        let gate = request
-            .data::<Arc<super::delivery::Gate>>()
-            .ok_or_else(|| poem::Error::from_status(StatusCode::CONFLICT))?;
-        gate.accept(request.headers()).await
-    }
-
     #[oai(path = "/exec", method = "post")]
     async fn exec(
         &self,
@@ -207,9 +296,10 @@ impl Api {
         state: poem::web::Data<&Arc<State>>,
         caller: poem::web::Data<&Caller>,
         #[oai(name = "x-dekopon-egress-push")] _push: Header<Option<String>>,
+        #[oai(name = "x-dekopon-vm-precondition")] _logins: Header<Option<String>>,
         Json(input): Json<ExecInput>,
     ) -> poem::Result<Json<Terminal>> {
-        if request.data::<Arc<super::delivery::Gate>>().is_some()
+        if !state.sites.required.is_empty()
             && !state.ready.load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(poem::Error::from_status(StatusCode::SERVICE_UNAVAILABLE));
@@ -217,7 +307,12 @@ impl Api {
         if input.argv.first().is_none_or(String::is_empty) {
             return Err(poem::Error::from_status(StatusCode::BAD_REQUEST));
         }
-        if let Some(push) = Push::decode(request.headers()).map_err(poem::error::BadRequest)? {
+        let push = Push::decode(request.headers()).map_err(poem::error::BadRequest)?;
+        let logins = match state.sites.brought(request) {
+            Ok(logins) => logins,
+            Err(failures) => return Ok(Json(failures.into())),
+        };
+        if let Some(push) = push {
             state.logins.keep(push);
         }
         let span = tracing::info_span!(target: crate::config::Category::VmExec.target(), "vm_runner.exec",
@@ -229,7 +324,11 @@ impl Api {
             vm_runner.guest.timed_out = tracing::field::Empty,
             vm_runner.guest.cpu_us = tracing::field::Empty,
             vm_runner.guest.memory.peak.bytes = tracing::field::Empty);
-        state.run(input, *caller).instrument(span).await.map(Json)
+        state
+            .run(input, &logins, *caller)
+            .instrument(span)
+            .await
+            .map(Json)
     }
 }
 #[cfg(test)]
@@ -243,14 +342,14 @@ pub(super) async fn endpoint(
     crate::TracedRequests,
     Arc<State>,
 )> {
-    configured_endpoint(auth, controller_subject, guest, logins, None).await
+    configured_endpoint(auth, controller_subject, guest, logins, Sites::default()).await
 }
 pub(super) async fn configured_endpoint(
     mut auth: Auth,
     controller_subject: String,
     guest: Arc<Guest>,
     logins: Logins,
-    gate: Option<super::delivery::Gate>,
+    sites: Sites,
 ) -> super::Result<(
     impl Endpoint<Output = poem::Response>,
     crate::TracedRequests,
@@ -262,6 +361,7 @@ pub(super) async fn configured_endpoint(
     let state = Arc::new(State {
         guest,
         logins,
+        sites,
         ready: Arc::new(AtomicBool::new(false)),
         stopping: watch::channel(false).0,
     });
@@ -276,10 +376,6 @@ pub(super) async fn configured_endpoint(
     )
     .data(Arc::clone(&state))
     .boxed();
-    let endpoint = match gate {
-        Some(gate) => endpoint.data(Arc::new(gate)).boxed(),
-        None => endpoint,
-    };
     let (endpoint, requests) = crate::traced(Authorized { endpoint, auth }, 16);
     Ok((endpoint, requests, state))
 }

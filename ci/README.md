@@ -9,6 +9,9 @@ PR-built amd64 image. It requires the desktop User-Agent and Chromium hints
 observed by page JavaScript to match the HTTPS request at the test model upstream.
 The job prints one [browser receipt](../images/guest/README.md#compatibility-evidence-and-validation-boundary)
 in the log and step summary and checks its digest against the downloaded manifest.
+Its made-up site is `https://site.example`, which the test adds to the container's `/etc/hosts` and
+serves with a certificate of its own. A debug build of `vm-runnerd` also trusts the certificate in the
+file that `VM_RUNNER_TEST_ROOT` names. A release build ignores the variable.
 
 The amd64 conformance job uses disposable, digest-pinned OpenObserve 1.0.4 and
 Quickwit 0.8.2 service containers. Quickwit is started with `docker run` because

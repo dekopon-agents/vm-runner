@@ -1,5 +1,5 @@
 use super::{line::Starting, *};
-use crate::{Admitted, caller::Caller, egress::push, files};
+use crate::{Admitted, caller::Caller, egress::push, files, preconditions};
 use poem::http::StatusCode;
 use poem_openapi::{
     ApiResponse, OpenApi, Union,
@@ -53,7 +53,7 @@ pub(super) enum Error {
     #[error("caller disconnected")]
     HungUp,
     #[error("precondition_failed")]
-    Preconditions(Vec<crate::preconditions::Failure>),
+    Preconditions(Vec<preconditions::Failure>),
     #[error("the VM did not start ({0}); send it again, and tell the operator if it fails twice")]
     Boot(&'static str),
     #[error(
@@ -202,9 +202,8 @@ pub(crate) struct NotExecuted {
     reason: String,
     #[oai(skip_serializing_if_is_none)]
     message: Option<String>,
-    #[serde(skip)]
     #[oai(skip_serializing_if_is_none)]
-    preconditions: Option<Vec<crate::preconditions::Failure>>,
+    preconditions: Option<Vec<preconditions::Failure>>,
     #[serde(default)]
     #[oai(default, skip_serializing_if = "std::ops::Not::not")]
     truncated: bool,
@@ -505,7 +504,6 @@ impl Controller {
         }
         let controller = Arc::clone(self);
         let vm = Arc::clone(&request.vm);
-        let purpose = request.purpose;
         let permit = Arc::clone(&request.admitted.permit);
         let headers = headers.clone();
         let runtime = tokio::runtime::Handle::current();
@@ -518,7 +516,7 @@ impl Controller {
             tracing::dispatcher::with_default(&dispatch, || {
                 runtime.block_on(
                     controller
-                        .boot_with(&vm.key, &session, &headers, purpose, starting)
+                        .boot_with(&vm.key, &session, &headers, starting)
                         .instrument(span),
                 )
             })
@@ -588,6 +586,18 @@ impl Controller {
             .json(&exec);
         if let Some(push) = request_headers.get(push::HEADER) {
             command = command.header(push::HEADER, push);
+        }
+        let profile = vm
+            .split_once('.')
+            .and_then(|(name, _)| self.config.profiles.get(name));
+        if profile.is_none_or(|profile| profile.preconditions.is_empty()) {
+            preconditions::unused(request_headers);
+        } else {
+            for logins in request_headers.get_all(preconditions::HEADER) {
+                let mut logins = logins.clone();
+                logins.set_sensitive(true);
+                command = command.header(preconditions::HEADER, logins);
+            }
         }
         let ended = if self.drives.is_some() {
             "the VM was stopped or closed"

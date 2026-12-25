@@ -100,7 +100,7 @@ VMs that a command would start again.
 ```
 
 `opens` is the profile's `egress.allow` as written. `takes` is the sorted names of the logins under
-its [`preconditions`](#boot-preconditions), `[]` when it has none. `memoryMiB` is what one VM of it
+its [`preconditions`](#signing-a-vm-in-to-a-site), `[]` when it has none. `memoryMiB` is what one VM of it
 takes from the budget. Every caller in `auth.subjects` gets the same list. It says what exists, not
 who may start it: the runner lets each of those callers start any profile, and the broker's policy
 decides who may. A request for a VM of any other profile is answered 400 with `outcome: not_executed`,
@@ -132,7 +132,7 @@ jails:
 Without `jails.drivesHostPath` a VM's files end with it. With it, a VM's disk is a file in a directory
 of its own there, one for each caller, profile and name. The next command starts the VM on that disk
 with its files, installed packages and saved cookies. Memory is not kept: programs and open pages end, and the
-start that wakes a VM asks for its [login](#boot-preconditions) again.
+start that wakes a VM asks for its [login](#signing-a-vm-in-to-a-site) again.
 
 ```sh
 curl -sS -X POST "$CONTROLLER/v1/sessions/travel.default/stop" -H "Authorization: Bearer $TOKEN"
@@ -277,7 +277,7 @@ What did not run says why, and what to do, in `message`, or in `preconditions` f
 | 200 | `still_starting` | the start used up the time limit, or the VM was still stopping; send the command again |
 | 200 | `still_busy` | an earlier command was still running at the time limit |
 | 200 | `too_many_waiting` | eight commands already wait for this VM |
-| 200 | `vm_ended`, `boot_failure`, `precondition_failed` | the VM was closed, did not start, or refused its login |
+| 200 | `vm_ended`, `boot_failure`, `precondition_failed` | the VM was closed or did not start, or a login failed; after a failed `sign_in` the VM stays |
 | 400 | `invalid_request`, `bad_name`, `bad_profile`, `quota` | the request is wrong, or there is no room |
 | 413 | `request_too_large` | the body is over 1 MiB less 64 bytes |
 | 502, 503 | `runner_failed`, `unavailable` | the runner, the jail or Kubernetes failed; the VM is kept |
@@ -314,7 +314,7 @@ answers `{"entries":[{"name":"cart.csv","type":"file","bytes":120}]}`, where `ty
 
 Copying in starts the VM, as a command does. Copying out starts only a VM whose [disk was
 kept](#kept-disks). A copy cannot carry a
-[login](#boot-preconditions), so it does not start a VM whose profile needs one. Copies run beside a
+[login](#signing-a-vm-in-to-a-site), so it does not start a VM whose profile needs one. Copies run beside a
 command, at most four at once for one VM, and each may take 240 seconds, starting included. A refusal
 has the same shape as a command's:
 
@@ -323,7 +323,7 @@ has the same shape as a command's:
 | 400 | `not_a_file`, `directory_too_large` | a device or pipe, or `PUT` to a directory; a listing over 1 MiB |
 | 403 | `forbidden` | the guest user may not read or write there |
 | 404 | `not_found`, `not_running` | no such path; or no running or stopped VM to copy out of |
-| 409 | `needs_command`, `precondition_failed` | the VM needs a login to start, or did not get it |
+| 409 | `needs_command` | the VM needs a login to start; send a command with it first |
 | 411 | `length_required` | a `PUT` with a body and no `Content-Length` |
 | 413 | `file_too_large` | over `jails.maxFileMiB`, with `bytes` and `maxBytes`; refused before any byte moves |
 | 501 | `guest_too_old` | the profile's guest image has no copy support; commands still run |
@@ -357,63 +357,81 @@ controller memory. After a restart, a pod already there is adopted or closed, an
 later is not counted and ends at its deadline, as described above.
 Terminating pods count against the budget until confirmed gone. Jail and profile images require SHA-256 pins.
 
-### Boot preconditions
+### Signing a VM in to a site
 
-A profile may put a short-lived login in the guest. Every guest process can use or print it.
-Use a login for one site, valid for at most five minutes, and restrict the profile's egress
-to that site, or to its family of sites (`https://*.site.example`). Guest output and files pass
-through without a search for logins.
-
-For example, add these keys to a profile that allows `https://site.example` and pins a guest
-image with precondition support.
+The runner can sign a VM in to a site and hold the session itself, so neither the login nor the
+session enters the guest. Name the login in a profile that opens the site:
 
 ```yaml
 preconditions:
-  site: {kind: jwt, minRemainingSeconds: 30}
-  admin: {kind: jwt}
+  site: {kind: jwt, minRemainingSeconds: 30, signIn: /sessions/pass, cookie: _site_session}
 ```
 
-On the first authenticated exec, supply one `x-dekopon-vm-precondition` header of at most
-16,384 bytes including the `v1.` prefix. Follow the prefix with the unpadded base64url encoding
-of a JSON array. Each object has a unique declared `name`, `kind` equal to `jwt`, the compact JWT
-string in `value`, a non-secret receipt `id` and integer `expiresAt` equal to the JWT's `exp`
-in Unix seconds. Both the entry and the JWT payload must be JSON objects. Names and receipt
-IDs use 1–255 ASCII letters, digits, hyphens or underscores. Repeating a name in the profile
-is a configuration error. Repeating it in the header fails verification.
-The controller checks the entire set before pod creation and rechecks expiry immediately before
-delivery. Each JWT must be unexpired with at least `minRemainingSeconds` left (default 30,
-range 0–299). The site verifies the signature. A later exec cannot refresh the files.
-On a booted session or a profile with no preconditions the runner discards the header and
-records only that it was unused.
+`signIn` is the path that takes the login and `cookie` the name of the site's session cookie. Both
+are required. `minRemainingSeconds` is 0–299, default 30.
 
-A refusal ends the session. HTTP 200 carries every failure at the failing stage, for example
+A command brings logins in one `x-dekopon-vm-precondition` header of at most 16,384 bytes: `v1.`,
+then the unpadded base64url encoding of a JSON array.
 
 ```json
-{"outcome":"not_executed","reason":"precondition_failed","preconditions":[{"name":"site","kind":"jwt","stage":"verify","code":"missing","retryable":false}]}
+[{"name":"site","kind":"jwt","id":"receipt-1","value":"<compact JWT>","expiresAt":1767225600}]
 ```
 
-Fix `missing`, `wrong_kind`, `oversize`, `malformed`, `duplicate` and `undeclared` in the supplied
-set before starting a new session. For `expires_too_soon` or `deliver_io`, `retryable: true`
-means a fresh set on a new session may work. An image fetch can consume the remaining lifetime,
-so `expires_too_soon` can occur at either `verify` or `deliver`.
+`name` is one the profile declares, `id` a receipt that is not secret, and `expiresAt` the JWT's
+`exp`. Names and receipt IDs use 1–255 ASCII letters, digits, hyphens or underscores. A JWT is valid
+for at most five minutes, and its `aud` is one string: the site's https origin, which the profile's
+`egress.allow` must open. The site checks the signature.
 
-The jail reports HTTP 503 `awaiting preconditions` for up to `jails.preconditionWaitSeconds`
-(default 30). This wait shares the 60-second startup window after image fetch. The controller
-uses authenticated `POST /preconditions` with the same header and the jail's matching
-`x-dekopon-vm-session` ID. A jail verification refusal returns HTTP 400 with a failure array
-to the controller, which relays it in the HTTP 200 exec refusal. If the wait expires or the
-guest fails to confirm files, the jail's Kubernetes termination message lists the zero-based
-positions of the affected names in sorted order. The controller reports `deliver_io` for them.
+The command that starts a VM must bring every login its profile names, and they are checked before
+the pod exists. A command to a running VM may bring any of them, to sign in again or as someone else.
+One without the header changes nothing.
 
-Only the session's runtime `emptyDir`, memory
-and guest hold values. A read-only drive supplies `/run/preconditions/<name>` on guest tmpfs
-(mode 0440, root:1000). The guest confirms the complete file list before the first command.
-For example, `test -s /run/preconditions/site` checks the file without printing the login.
+Before the command runs, the jail sends each login once, as a `POST` to `signIn` with
+`Authorization: Bearer <login>` and no body. It goes out under the guest's own allow-list, address
+check and TLS, and a redirect is not followed. From a 2xx or 3xx answer the jail keeps the named
+cookie, in memory, until the VM ends, and drops the answer's other cookies. From then on:
 
-Verification spans carry names, kinds, receipt IDs and outcomes. A refused boot logs the failure
-list once. For these profiles even full egress telemetry omits paths, queries, request and response
-headers and body contents. The model route requires explicit `models: true` on the profile as
-well as `jails.models`. Profiles without preconditions keep the existing default.
+- Every HTTPS request from the VM to that exact host leaves with the held cookie, in place of any the
+  guest sent by that name. The guest's other cookies are untouched.
+- Every answer from that host loses that cookie before the guest, a trace or a log sees it. A new
+  value replaces the held one. An empty or deleted one ends the session, as when a page signs out. An
+  answer to a request that left with an older session changes nothing.
+
+A login that fails keeps the command from running. The answer is HTTP 200 and names every failure:
+
+```json
+{"outcome":"not_executed","reason":"precondition_failed","preconditions":[{"name":"site","kind":"jwt","stage":"sign_in","code":"refused","retryable":false,"status":401,"message":"the login was already used"}]}
+```
+
+| `stage` | `code` | What to do |
+|---|---|---|
+| `verify` | `missing`, `wrong_kind`, `oversize`, `malformed`, `duplicate`, `undeclared` | correct the header |
+| `verify` | `not_allowed` | use a login whose `aud` is one https origin the profile opens |
+| `verify` | `expires_too_soon` | get a new login; fetching an image can use up the time one had |
+| `sign_in` | `refused` | read `message`, the first 4 KiB of the site's own words, and `status` |
+| `sign_in` | `no_session` | the site answered `status` but set no such cookie; check `signIn` and `cookie` |
+| `sign_in` | `unreachable` | the site could not be reached or did not answer in time |
+
+`retryable: true` means the same command may work with a new login: `expires_too_soon`,
+`unreachable`, and `refused` with a 5xx. A failed `sign_in` leaves the VM running and its earlier
+session as it was. A site has 30 seconds to answer a login, or what is left of the command's
+`deadlineMs` if that is less, and the command has what remains.
+
+What this does not do:
+
+- A caller that hangs up during a start can leave a running VM that is not signed in. The next command
+  with a login signs it in.
+- Each host has one held cookie. It is lost when the VM ends or stops, so a VM started again on a
+  [kept disk](#kept-disks) needs a login.
+- Once the site has ended the session, a new cookie of that name reaches the guest like any other.
+- A site that repeats request headers or its session id in a page shows it to the guest. Pages are
+  not searched.
+
+Spans carry login names, kinds, receipt IDs, the site and the outcome, never its words. For these
+profiles even full egress telemetry omits paths, queries, request and response headers and body
+contents. The model route requires explicit `models: true` on the profile as well as `jails.models`.
+Profiles without `preconditions` keep the existing default, and there the runner discards the header
+and records only that it was unused.
 
 ### Logins the guest never sees
 
@@ -477,8 +495,8 @@ rotates the CA; its private key stays in memory. Upstream TLS uses WebPKI roots.
 
 HTTP/1.1 and TLS-in-CONNECT are inspected; unsupported protocols fail closed. Each inner Host
 must agree with CONNECT and TLS SNI, and every forwarded request loses W3C trace headers.
-The only credential the proxy adds is a [pushed login](#logins-the-guest-never-sees), and there is
-no HTTP/2. An HTTP/1.1 `GET` carrying `Upgrade: websocket` and a
+The only credentials the proxy adds are a [pushed login](#logins-the-guest-never-sees) and a held
+[session cookie](#signing-a-vm-in-to-a-site), and there is no HTTP/2. An HTTP/1.1 `GET` carrying `Upgrade: websocket` and a
 `Connection: upgrade` token keeps its `Upgrade`, `Connection` and `Sec-WebSocket-*` headers on
 the request and on the upstream's 101, under the same destination and allow-list checks; the
 model route never upgrades, and any other 101 is a 502. After a 101 the proxy splices the two
@@ -522,7 +540,7 @@ it may open. `{"op":"files.read","path","maxBytes"}` is answered with a `file` f
 file's bytes, or with a `directory` frame. `{"op":"files.write","path","bytes"}` is answered with
 `ready`, takes that many bytes and answers `written`. A file is hashed only when it is sent.
 `{"op":"settle"}` ends the guest user's programs, writes the disk and answers `{"ok":true}`.
-A ping returns `{"ok":true}` with a `preconditions` array of installed names when present. Other platforms print `linux only` and exit 2.
+A ping returns `{"ok":true}`. Other platforms print `linux only` and exit 2.
 
 ## Guest toolkit
 

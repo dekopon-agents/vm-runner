@@ -2,7 +2,6 @@ use super::*;
 use futures_util::FutureExt as _;
 mod login;
 mod stack;
-use crate::jail::client::Error as GuestError;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -176,7 +175,7 @@ async fn ready_guest(guest: &Guest, listener: &tokio::net::UnixListener) {
             .unwrap();
     };
     let (ready, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(guest.ready_with(&[]), peer)
+        tokio::join!(guest.ready(), peer)
     })
     .await
     .expect("one ping makes the guest ready");
@@ -587,10 +586,9 @@ async fn the_jail_api_keeps_named_browser_pages_independent_until_session_delete
 }
 
 #[tokio::test]
-async fn preconditions_wait_for_authenticated_single_delivery_and_guest_confirmation() {
-    use crate::jail::delivery::Gate;
+async fn a_command_waits_for_the_guest_and_one_with_a_bad_login_never_reaches_it() {
     use crate::preconditions::{
-        HEADER, SESSION, WAITING,
+        HEADER,
         tests::{entry, header, required},
     };
     let mut fixture = crate::tests::Fixture::new().await;
@@ -598,125 +596,47 @@ async fn preconditions_wait_for_authenticated_single_delivery_and_guest_confirma
     claims["sub"] = json!(CONTROLLER);
     claims["aud"] = json!(["vm-runner-jail"]);
     let token = format!("Bearer {}", fixture.token(&claims, "ec"));
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("guest.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let guest = Arc::new(Guest::new(socket));
-    let (gate, delivery) = Gate::new("session", required());
     let (endpoint, requests, state) = configured_endpoint(
         fixture.config.auth.clone(),
         CONTROLLER.into(),
-        Arc::clone(&guest),
+        Arc::new(Guest::new("/absent.sock".into())),
         Logins::new(Vec::new()),
-        Some(gate),
+        Sites::new(required(), vec!["https://site.example".into()]),
     )
     .await
     .unwrap();
-    let client = poem::test::TestClient::new(endpoint);
-    let exp = jsonwebtoken::get_current_timestamp() + 120;
-    let one = entry("one", exp);
-    let two = entry("two", exp);
-    let wire = header(&json!([one, two]));
-    client
-        .post("/preconditions")
-        .header(SESSION, "session")
-        .header(HEADER, &wire)
-        .send()
-        .await
-        .assert_status(StatusCode::UNAUTHORIZED);
-    let client = client.default_header("Authorization", token);
-    let waiting = client.get("/healthz").send().await;
-    waiting.assert_status(StatusCode::SERVICE_UNAVAILABLE);
-    waiting.assert_header(SESSION, "session");
-    waiting.assert_text(WAITING).await;
-    client
-        .post("/exec")
-        .body_json(&json!({"argv":["true"],"deadlineMs":1000}))
-        .send()
-        .await
-        .assert_status(StatusCode::SERVICE_UNAVAILABLE);
-    client
-        .post("/preconditions")
-        .header(SESSION, "another")
-        .header(HEADER, &wire)
-        .send()
-        .await
-        .assert_status(StatusCode::CONFLICT);
-    client
-        .post("/preconditions")
-        .header(SESSION, "session")
-        .header(HEADER, "invalid")
-        .send()
-        .await
-        .assert_status(StatusCode::BAD_REQUEST);
-    let expired = client
-        .post("/preconditions")
-        .header(SESSION, "session")
-        .header(HEADER, header(&json!([entry("one", exp - 115), two])))
-        .send()
-        .await;
-    expired.assert_status(StatusCode::BAD_REQUEST);
-    expired.assert_json(json!([{"name":"one","kind":"jwt","stage":"deliver","code":"expires_too_soon","retryable":true}])).await;
-    let post = || {
-        client
-            .post("/preconditions")
-            .header(SESSION, "session")
-            .header(HEADER, &wire)
-            .send()
+    let client = poem::test::TestClient::new(endpoint).default_header("Authorization", token);
+    let exec = async |logins: &[&str]| {
+        let mut exec = client.post("/exec");
+        for value in logins {
+            exec = exec.header(HEADER, *value);
+        }
+        let exec = exec.body_json(&json!({"argv":["true"],"deadlineMs":1000}));
+        exec.send().await
     };
-    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(post(), async {
-            delivery.await.unwrap().write(dir.path()).await.unwrap()
-        })
-    })
-    .await
-    .unwrap();
-    response.assert_status_is_ok();
-    response.assert_text("").await;
-    post().await.assert_status(StatusCode::CONFLICT);
-    let drive = tokio::fs::read(dir.path().join("preconditions"))
-        .await
-        .unwrap();
-    let expected = format!(
-        "one {}\ntwo {}\n\n",
-        one["value"].as_str().unwrap(),
-        two["value"].as_str().unwrap()
-    );
-    assert!(drive.starts_with(expected.as_bytes()));
-    assert_eq!(drive.len(), 4096);
-    client
-        .get("/healthz")
-        .send()
-        .await
-        .assert_text("starting")
-        .await;
-    for (reply, missing) in [
-        (json!({"ok":true}), json!([0, 1])),
-        (json!({"ok":true,"preconditions":["one"]}), json!([1])),
-        (json!({"ok":true,"preconditions":["two"]}), json!([0])),
-    ] {
-        let server = async {
-            let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
-            assert_eq!(frame, json!({"op":"ping"}));
-            guest::write_frame(&mut stream, &reply).await.unwrap();
-        };
-        let names = ["one".to_owned(), "two".to_owned()];
-        let ((), result) = tokio::join!(server, guest.ready_with(&names));
-        let Err(GuestError::Preconditions(unconfirmed)) = result else {
-            panic!("guest must confirm all files");
-        };
-        let log = dir.path().join("termination-log");
-        crate::jail::delivery::report(&log, &unconfirmed).await;
-        assert_eq!(
-            tokio::fs::read_to_string(log).await.unwrap(),
-            json!({"preconditions":missing}).to_string()
-        );
-        assert!(listener.accept().now_or_never().is_none());
+    let now = jsonwebtoken::get_current_timestamp();
+    let good = header(&json!([entry("one", now + 120)]));
+    for logins in [&[][..], &[good.as_str()]] {
+        exec(logins)
+            .await
+            .assert_status(StatusCode::SERVICE_UNAVAILABLE);
     }
     state.mark_ready();
-    let health = client.get("/healthz").send().await;
-    health.assert_header(SESSION, "session");
-    health.assert_text("ok").await;
+    // The absent guest leaves a started command's outcome unknown.
+    exec(&[]).await.assert_status(StatusCode::BAD_GATEWAY);
+    let old = header(&json!([entry("two", now + 5)]));
+    for (logins, names, code) in [
+        (&[old.as_str()][..], &["two"][..], "expires_too_soon"),
+        (&[&good, &good], &["one", "two"], "duplicate"),
+        (&["v1.!!"], &["one", "two"], "malformed"),
+    ] {
+        let refused = exec(logins).await;
+        refused.assert_status_is_ok();
+        let failures: Vec<_> = names.iter().map(|name| json!({"name":name,"kind":"jwt","stage":"verify","code":code,"retryable":code=="expires_too_soon"})).collect();
+        refused
+            .assert_json(json!({"outcome":"not_executed","reason":"precondition_failed","truncated":false,"preconditions":failures}))
+            .await;
+    }
     requests.drain().await.unwrap();
     fixture.tasks.shutdown().await;
 }

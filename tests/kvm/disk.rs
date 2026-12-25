@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 const DISK: &str = "/drive/scratch.ext4";
 const KEPT: &str = "kept-by-a-stopped-vm";
@@ -25,6 +26,29 @@ setsid -f python3 -m http.server 8000 --bind 127.0.0.1 --directory site > /dev/n
 curl --silent --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/ > /dev/null
 browse open http://127.0.0.1:8000/ > /dev/null";
 const FILL: &str = "! dd if=/dev/zero of=big bs=1M 2> /dev/null; sync";
+const SPACE_DEADLINE: Duration = Duration::from_secs(10);
+const HOLDERS: &str = r#"python3 -c '
+import glob, os
+unread = set()
+def look(how, path):
+    try:
+        return how(path)
+    except PermissionError:
+        unread.add(path.split("/")[2])
+    except OSError:
+        pass
+    return ""
+def text(path):
+    with open(path, errors="replace") as file:
+        return file.read()
+holders = []
+for proc in glob.glob("/proc/[0-9]*"):
+    names = [look(os.readlink, f"{proc}/fd/{fd}") for fd in look(os.listdir, proc + "/fd")]
+    names += look(text, proc + "/maps").splitlines()
+    if any(name.endswith("/big (deleted)") for name in names):
+        holders.append(proc + " " + repr(look(text, proc + "/cmdline")))
+print(len(unread), *holders, sep="\n")
+'"#;
 
 // One jail to a container, so each start is a run of its own; KVM_DRIVE says which.
 #[tokio::test]
@@ -79,15 +103,13 @@ async fn a_kept_disk_brings_back_a_file_a_package_and_a_cookie_and_starts_when_f
             assert!((900..=1024).contains(&size), "{size}");
             run(FILL).await;
             assert!(mib(&run, "avail").await < 5);
-            run("rm big").await;
-            assert!(mib(&run, "avail").await > 500);
+            delete_big(&run).await;
             run(FILL).await;
         }
         "3" => {
             kept(&run).await;
             assert!(mib(&run, "avail").await < 5);
-            run("rm big").await;
-            assert!(mib(&run, "avail").await > 500);
+            delete_big(&run).await;
         }
         other => panic!("KVM_DRIVE={other}"),
     }
@@ -111,6 +133,34 @@ async fn kept<F: Future<Output = String>>(run: &impl Fn(&str) -> F) {
 async fn mib<F: Future<Output = String>>(run: &impl Fn(&str) -> F, column: &str) -> u32 {
     let df = format!("df -BM --output={column} / | tail -1 | tr -dc 0-9");
     run(&df).await.parse().unwrap()
+}
+async fn delete_big<F: Future<Output = String>>(run: &impl Fn(&str) -> F) {
+    run("rm big").await;
+    let deleted = Instant::now();
+    let mut searched = false;
+    loop {
+        let df = run("df -BM --output=size,used,avail /").await;
+        let took = deleted.elapsed();
+        let avail = df.split_whitespace().last().unwrap();
+        let avail: u32 = avail.trim_end_matches('M').parse().unwrap();
+        assert!(
+            took <= SPACE_DEADLINE,
+            "{took:?} after big was deleted, past the {SPACE_DEADLINE:?} deadline:\n{df}"
+        );
+        if avail > 500 {
+            println!("the space of the deleted big was back after {took:?}");
+            return;
+        }
+        if !searched {
+            searched = true;
+            println!("{took:?} after big was deleted:\n{df}");
+            let found = run(HOLDERS).await;
+            let (unread, holders) = found.split_once('\n').unwrap_or((&found, ""));
+            println!("processes that have it open or mapped: [{holders}]; not readable: {unread}");
+            assert!(holders.is_empty(), "the deleted big is held by {holders}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 async fn on_disk(text: &str) -> bool {
     let grep = Command::new("grep")

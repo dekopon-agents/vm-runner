@@ -45,7 +45,7 @@ by its caller hanging up after 5 seconds, and both must leave their files and fr
 program started with `setsid` may outlive its command. 8 MiB of random bytes must go in and out
 unchanged, an interrupted copy must leave the old file, and paths, `..` and links that lead outside the
 guest user's reach must be refused. It then starts one VM three times on one kept disk. The second
-start must find a file, an installed wheel and a cookie, and `df` at the disk's size, and `rm` must work once the disk is full. The jail is then killed, and the third start must
+start must find a file, an installed wheel and a cookie, and `df` at the disk's size, and once the disk is full `rm` must give the space back within 10 seconds. The jail is then killed, and the third start must
 work on that full disk. Each start signs in as someone else, and no login or session may be on the
 disk after any of them.
 Both Guest builds check a two-minute recording, a subtitled 5× clip, frames during page loads

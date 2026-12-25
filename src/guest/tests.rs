@@ -365,14 +365,6 @@ async fn oversized_frame_is_refused_before_reading_its_body() {
 }
 
 #[tokio::test]
-async fn the_guest_withholds_confirmation_for_invalid_precondition_files() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("empty"), b"").await.unwrap();
-    fs::create_dir(dir.path().join("directory")).await.unwrap();
-    assert!(installed(dir.path()).await.unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn ping_closes_after_one_response_and_malformed_json_is_refused() {
     let (_dir, guest) = guest();
     assert_eq!(call(&guest, json!({"op":"ping"})).await, json!({"ok":true}));

@@ -42,6 +42,10 @@ impl Stack {
             let (jail, gate) = (Arc::clone(&state), Arc::clone(&opened));
             async move {
                 let path = request.uri().path().to_owned();
+                let session = request.header(crate::preconditions::SESSION).unwrap();
+                if uuid::Uuid::parse_str(session).is_err() {
+                    return StatusCode::MISDIRECTED_REQUEST.into_response();
+                }
                 if path == "/healthz" {
                     return "ok".into_response();
                 }

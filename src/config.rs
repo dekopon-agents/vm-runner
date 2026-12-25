@@ -137,6 +137,11 @@ pub(crate) struct Requirement {
     pub kind: String,
     #[serde(default = "thirty_seconds")]
     pub min_remaining_seconds: u64,
+    // Left out, each is empty here so that a conflict names both.
+    #[serde(default)]
+    pub sign_in: String,
+    #[serde(default)]
+    pub cookie: String,
 }
 fn thirty_seconds() -> u64 {
     30
@@ -436,8 +441,6 @@ pub(crate) struct Jails {
     pub max_file_mib: NonZeroU32,
     #[serde(default = "fetch_timeout")]
     pub fetch_timeout_seconds: u64,
-    #[serde(default = "thirty_seconds")]
-    pub precondition_wait_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Models>,
 }
@@ -597,10 +600,6 @@ impl Config {
                 ),
                 (!jails.namespace.is_empty(), "namespace"),
                 (digest_pinned(&jails.image), "image"),
-                (
-                    jails.precondition_wait_seconds > 0,
-                    "preconditionWaitSeconds",
-                ),
                 (jails.fetch_timeout_seconds > 0, "fetchTimeoutSeconds"),
                 (
                     jails.image_cache_host_path.is_absolute(),
@@ -652,6 +651,14 @@ impl Config {
                         requirement.min_remaining_seconds < 300,
                         ".minRemainingSeconds",
                     ),
+                    (
+                        crate::egress::session::valid_path(&requirement.sign_in),
+                        ".signIn: required, the path that takes the login, such as /sessions/pass",
+                    ),
+                    (
+                        crate::egress::session::valid_cookie(&requirement.cookie),
+                        ".cookie: required, the name of the site's session cookie",
+                    ),
                 ] {
                     if !valid {
                         errors.push(Conflict::Precondition(name.clone(), key.clone(), suffix));
@@ -700,7 +707,7 @@ impl Config {
 fn duplicate_preconditions_cannot_erase_conflicts_or_lower_the_minimum() {
     for (kind, minimum, expected) in [("bad", 300, 3), ("jwt", 299, 1)] {
         let yaml = include_str!("../examples/vm-runner.yaml").replace("    shape: pw-1c1g", &format!(
-            "    shape: pw-1c1g\n    preconditions:\n      one: {{kind: {kind}, minRemainingSeconds: {minimum}}}\n      one: {{kind: jwt, minRemainingSeconds: 0}}"
+            "    shape: pw-1c1g\n    preconditions:\n      one: {{kind: {kind}, minRemainingSeconds: {minimum}, signIn: /in, cookie: c}}\n      one: {{kind: jwt, minRemainingSeconds: 0, signIn: /in, cookie: c}}"
         ));
         let config: Config = serde_yaml_ng::from_str(&yaml).unwrap();
         let errors = config.conflicts();
@@ -717,5 +724,41 @@ fn duplicate_preconditions_cannot_erase_conflicts_or_lower_the_minimum() {
                 )));
             }
         }
+    }
+}
+
+#[test]
+fn a_login_without_a_usable_sign_in_path_and_cookie_is_refused_at_load_and_both_are_named() {
+    let messages = |given: &str| {
+        let yaml = include_str!("../examples/vm-runner.yaml").replace(
+            "    shape: pw-1c1g",
+            &format!("    shape: pw-1c1g\n    preconditions:\n      site: {{kind: jwt{given}}}"),
+        );
+        let config: Config = serde_yaml_ng::from_str(&yaml).unwrap();
+        let conflicts = config.conflicts();
+        conflicts
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let site = "invalid precondition: profiles.travel.preconditions.site";
+    let sign_in =
+        format!("{site}.signIn: required, the path that takes the login, such as /sessions/pass");
+    let cookie = format!("{site}.cookie: required, the name of the site's session cookie");
+    assert_eq!(messages(""), [sign_in.clone(), cookie.clone()]);
+    let good = ", signIn: /sessions/pass, cookie: _site_session";
+    assert!(messages(good).is_empty());
+    for bad in [
+        "sessions/pass",
+        "https://site.example/in",
+        "'/in#top'",
+        "'/a b'",
+    ] {
+        let given = format!(", signIn: {bad}, cookie: _site_session");
+        assert_eq!(messages(&given), std::slice::from_ref(&sign_in), "{bad}");
+    }
+    for bad in ["''", "_site_session=", "'a;b'", "'a b'"] {
+        let given = format!(", signIn: /in, cookie: {bad}");
+        assert_eq!(messages(&given), std::slice::from_ref(&cookie), "{bad}");
     }
 }

@@ -32,7 +32,7 @@ use tokio_rustls::{
     LazyConfigAcceptor, TlsConnector,
     rustls::{
         self, ClientConfig, RootCertStore, ServerConfig,
-        pki_types::{PrivatePkcs8KeyDer, ServerName},
+        pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, pem::PemObject},
     },
 };
 use tracing::Instrument;
@@ -45,6 +45,7 @@ use observability::{
 };
 pub(crate) mod models;
 pub(crate) mod push;
+pub(crate) mod session;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type HttpBody = UnsyncBoxBody<Bytes, Error>;
@@ -89,10 +90,7 @@ impl Ca {
         )?;
         Ok(Arc::new(config))
     }
-    fn leaf(
-        &self,
-        host: &str,
-    ) -> Result<(rustls::pki_types::CertificateDer<'static>, KeyPair), Error> {
+    fn leaf(&self, host: &str) -> Result<(CertificateDer<'static>, KeyPair), Error> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(vec![host.to_owned()])?;
         params.distinguished_name = rcgen::DistinguishedName::new();
@@ -129,6 +127,7 @@ struct Engine {
     rollups: Arc<Mutex<Rollups>>,
     models: Option<models::Route>,
     logins: push::Reader,
+    sessions: session::Sessions,
 }
 impl Engine {
     fn routes_models(&self, host: &str) -> bool {
@@ -605,6 +604,7 @@ impl Engine {
             req.headers_mut()
                 .insert(models::SESSION_HEADER, route.session());
         }
+        let sent = self.sessions.attach(&uri, req.headers_mut())?;
         *req.uri_mut() = uri.path_and_query().ok_or(RefusalError)?.as_str().parse()?;
         let mut done = false;
         exchange.phase(Phase::RequestBody);
@@ -629,6 +629,7 @@ impl Engine {
         };
         exchange.phase(Phase::ResponseBody);
         let (mut parts, incoming) = response.into_parts();
+        self.sessions.capture(&sent, &mut parts.headers);
         if parts.status == StatusCode::SWITCHING_PROTOCOLS {
             let requested = match forwarding {
                 Forwarding::Upgrade => true,
@@ -1380,7 +1381,15 @@ impl Gateway {
         models: Option<models::Route>,
         logins: push::Reader,
     ) -> Result<Self, Error> {
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // For `tests/kvm.rs`, whose made-up site no public authority vouches for.
+        if cfg!(debug_assertions)
+            && let Some(path) = std::env::var_os("VM_RUNNER_TEST_ROOT")
+        {
+            roots.add(CertificateDer::from_pem_slice(
+                &tokio::fs::read(path).await?,
+            )?)?;
+        }
         Ok(Self {
             engine: Arc::new(Engine {
                 ca,
@@ -1390,10 +1399,14 @@ impl Gateway {
                 rollups: Arc::new(Mutex::new(Rollups::new())),
                 models,
                 logins,
+                sessions: Default::default(),
             }),
             listeners: gateway::Listeners::bind(None, Some(std::net::Ipv4Addr::new(10, 0, 2, 1)))
                 .await?,
         })
+    }
+    pub(crate) fn sign_ins(&self) -> session::SignIns {
+        session::SignIns(Arc::clone(&self.engine))
     }
     pub(crate) async fn serve(self, stop: impl Future<Output = ()>) -> Result<(), Error> {
         self.engine.serve(self.listeners, stop).await
@@ -1430,6 +1443,7 @@ pub async fn run(
             models: None,
             // Nor does it take commands, so no login ever reaches it.
             logins: push::Logins::new(Vec::new()).reader(),
+            sessions: Default::default(),
         });
         engine
             .serve(

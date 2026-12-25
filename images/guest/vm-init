@@ -38,20 +38,6 @@ mount --bind /run/certs /etc/ssl/certs
 mount -t tmpfs tmpfs /usr/local/share/ca-certificates -o mode=755
 mount -t tmpfs tmpfs /home/jail/.pki -o mode=700
 mkdir /home/jail/.pki/nssdb
-if [ -b /dev/vdd ]; then
-    install -d -m 0750 -o 0 -g 1000 /run/preconditions
-    while :; do
-        IFS=' ' read -r name value
-        [ -n "$name" ] || break
-        case "$name" in *[!a-zA-Z0-9_-]*) exit 1 ;; esac
-        [ -n "$value" ]
-        file=/run/preconditions/$name
-        printf '%s' "$value" > "$file"
-        chown 0:1000 "$file"
-        chmod 0440 "$file"
-    done < /dev/vdd
-    unset value
-fi
 printf '1\n' > /proc/sys/vm/overcommit_memory
 mkdir -p /sys/fs/cgroup
 mount -t cgroup2 cgroup2 /sys/fs/cgroup || true

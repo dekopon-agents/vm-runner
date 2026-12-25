@@ -16,9 +16,7 @@ content size + 256 MiB. It downloads Firecracker CI's `vmlinux-6.1.155` and
 checks the architecture-specific SHA-256 embedded in `build.sh`.
 
 Boot with `init=/sbin/vm-init ro`, a read-only rootfs on vda, the session CA PEM
-on vdb, and a formatted scratch ext4 on vdc. For profiles with boot preconditions the jail
-attaches a read-only vdd. Init installs its logins under `/run/preconditions` on tmpfs
-as 0440 root:1000 before the agent starts. Init pivots into an overlay backed
+on vdb, and a formatted scratch ext4 on vdc. Init pivots into an overlay backed
 by scratch, mounts `/artifacts` there for uid 1000, installs system/NSS/Node
 trust in memory, and configures eth0 as 10.0.2.2/30 via 10.0.2.1, then execs Debian's `tini` as
 PID 1 with the agent as its only child. Orphans such as `browse`'s detached Chromium

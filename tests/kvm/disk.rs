@@ -63,20 +63,21 @@ async fn a_kept_disk_brings_back_a_file_a_package_and_a_cookie_and_starts_when_f
     let profile = &mut value["profiles"]["travel"];
     profile["image"] = std::env::var("KVM_GUEST_IMAGE").unwrap().into();
     profile["shape"] = json!("kept");
-    profile["preconditions"] = json!({"one":{"kind":"jwt"},"two":{"kind":"jwt"}});
+    site::declare(profile);
     value["auth"]["issuers"] = json!([{"issuer":issuer}]);
     value["jails"] = json!({
         "namespace":"test", "image":format!("vm-runner@sha256:{}", "a".repeat(64)), "imageCacheHostPath":"/images",
         "controllerAudience":"vm-runner-jail", "controllerSubject":"system:serviceaccount:test:controller",
         "tokenFile":"/unused"
     });
-    let (_config, mut child, ready) = jail(&value, &["--drive", "/drive"], &mut peers).await;
-    let api = reqwest::Client::builder()
-        .timeout(Duration::from_secs(260))
-        .build()
-        .unwrap();
-    let (checks, logins) = deliver_preconditions(&api, &token, &start).await;
+    let made_up = site::Site::start(&mut peers).await;
+    let drive = ["--drive", "/drive"];
+    let (_config, mut child, ready) = jail(&value, &drive, Some(&made_up), &mut peers).await;
+    let api = api();
     ready.await.expect("jail exited before ready");
+    let person = format!("person-{start}");
+    let login = site::login(&person);
+    site::sign_in(&api, &token, &person, &login).await;
     let run = |script: &str| {
         let script = script.to_owned();
         let (api, token) = (&api, &token);
@@ -85,14 +86,14 @@ async fn a_kept_disk_brings_back_a_file_a_package_and_a_cookie_and_starts_when_f
             result["stdout"].as_str().unwrap().trim().to_owned()
         }
     };
-    run(&checks).await;
-    assert_eq!(run("ls /run/preconditions").await, "one\ntwo");
 
     match start.as_str() {
         "1" => {
             run(WRITE).await;
             run(SITE).await;
             run("browse eval \"document.cookie = 'kept=yes; max-age=86400'\"").await;
+            site::the_browser_is_signed_in_and_its_cookies_do_not_say_how(&api, &token, &person)
+                .await;
         }
         "2" => {
             kept(&run).await;
@@ -119,10 +120,13 @@ async fn a_kept_disk_brings_back_a_file_a_package_and_a_cookie_and_starts_when_f
     } else {
         assert!(end(child).await.success());
     }
-    peers.abort_all();
+    stop(peers).await;
     assert!(on_disk(KEPT).await, "the search must find what is there");
-    for login in logins {
-        assert!(!on_disk(&login).await, "a login was written to the disk");
+    for secret in [&login, &site::session("")] {
+        assert!(
+            !on_disk(secret).await,
+            "a login or its session is on the disk"
+        );
     }
 }
 async fn kept<F: Future<Output = String>>(run: &impl Fn(&str) -> F) {

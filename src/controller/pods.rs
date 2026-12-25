@@ -1,12 +1,8 @@
 use super::*;
-use super::{
-    line::Starting,
-    proxy::{Error, Use},
-};
+use super::{line::Starting, proxy::Error};
 use crate::{
-    config::Requirements,
     drive::{self, Fault},
-    preconditions::{self, Stage},
+    preconditions::{self, Needed},
 };
 use kube::{Resource, api::PostParams};
 use serde::Deserialize;
@@ -60,94 +56,6 @@ fn boot_window(pod: &Pod, fetch_seconds: u64, now: u64) -> Result<(), Error> {
     }
     Ok(())
 }
-enum Delivery {
-    Unneeded,
-    Verified,
-    Recovered,
-    Delivered,
-}
-
-impl Delivery {
-    fn begin(
-        session: &Session,
-        required: &Requirements,
-        headers: &hyper::HeaderMap,
-    ) -> Result<Self, Error> {
-        if required.is_empty() {
-            preconditions::unused(headers);
-            return Ok(Self::Unneeded);
-        }
-        if session.pod.is_none() {
-            preconditions::verify(required, headers, Stage::Verify, now())
-                .map_err(Error::Preconditions)?;
-            return Ok(Self::Verified);
-        }
-        match session.body.state {
-            SessionState::Pending => Ok(Self::Recovered),
-            SessionState::Ready => {
-                preconditions::unused(headers);
-                Ok(Self::Delivered)
-            }
-        }
-    }
-
-    async fn health(
-        &self,
-        mut response: reqwest::Response,
-        id: &str,
-        required: &Requirements,
-    ) -> Result<Health, Error> {
-        let status = response.status().as_u16();
-        if !matches!(status, 200 | 503) {
-            return Err(Error::Status(status));
-        }
-        if matches!(self, Self::Unneeded) {
-            return Ok(if status == 200 {
-                Health::Ready
-            } else {
-                Health::Starting
-            });
-        }
-        let failed = || Error::Preconditions(preconditions::delivery_failed(required));
-        if response
-            .headers()
-            .get(preconditions::SESSION)
-            .is_none_or(|value| value != id)
-        {
-            return Err(failed());
-        }
-        if status == 200 {
-            return if matches!(self, Self::Verified) {
-                Err(failed())
-            } else {
-                Ok(Health::Ready)
-            };
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > preconditions::WAITING.len() {
-                return Err(failed());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        match body.as_slice() {
-            b"starting" => Ok(Health::Starting),
-            body if body == preconditions::WAITING.as_bytes()
-                && !matches!(self, Self::Delivered) =>
-            {
-                Ok(Health::Awaiting)
-            }
-            _ => Err(failed()),
-        }
-    }
-}
-
-enum Health {
-    Ready,
-    Starting,
-    Awaiting,
-}
-
 #[derive(Clone, Copy)]
 enum Unadoptable {
     Metadata,
@@ -299,53 +207,8 @@ impl Controller {
     pub(super) async fn boot(&self, key: &str, session: &Session) -> Result<url::Url, Error> {
         let (_connected, caller) = crate::caller::Caller::connect();
         let (_turn, starting) = session.line.command(&caller).await?;
-        self.boot_with(
-            key,
-            session,
-            &hyper::HeaderMap::new(),
-            Use::Command,
-            starting,
-        )
-        .await
-    }
-
-    async fn deliver(
-        &self,
-        address: &url::Url,
-        id: &str,
-        required: &Requirements,
-        headers: &hyper::HeaderMap,
-    ) -> Result<(), Error> {
-        let request = self
-            .request(reqwest::Method::POST, address.join("preconditions")?, PROBE)
-            .await?;
-        preconditions::verify(required, headers, Stage::Deliver, now())
-            .map_err(Error::Preconditions)?;
-        let mut value = headers
-            .get(preconditions::HEADER)
-            .ok_or(Error::Protocol)?
-            .clone();
-        value.set_sensitive(true);
-        let response = request
-            .header(preconditions::SESSION, id)
-            .header(preconditions::HEADER, value)
-            .send()
-            .await?;
-        if response.status().as_u16() == 400 {
-            let failures: Vec<preconditions::Failure> = super::proxy::json(response).await?;
-            if failures.is_empty()
-                || !failures
-                    .iter()
-                    .all(|failure| failure.is_delivery_for(required))
-            {
-                return Err(Error::Protocol);
-            }
-            return Err(Error::Preconditions(failures));
-        }
-        if response.status().as_u16() != 200 {
-            return Err(Error::Status(response.status().as_u16()));
-        }
-        Ok(())
+        self.boot_with(key, session, &hyper::HeaderMap::new(), starting)
+            .await
     }
 
     pub(super) async fn boot_with(
@@ -353,7 +216,6 @@ impl Controller {
         key: &str,
         session: &Session,
         headers: &hyper::HeaderMap,
-        purpose: Use,
         // A reap or close may retire this entry, but cannot free it until this is dropped.
         starting: Starting,
     ) -> Result<url::Url, Error> {
@@ -375,11 +237,16 @@ impl Controller {
                     Error::Boot(cause)
                 }
             };
-            let required = &self.config.profiles.0.iter()
-                .find(|(name, _)| name == &session.body.profile)
-                .ok_or(Error::Boot("profile unavailable"))?
-                .1.preconditions;
-            let mut delivery = Delivery::begin(session, required, headers)?;
+            let profile = self
+                .config
+                .profiles
+                .get(&session.body.profile)
+                .ok_or(Error::Boot("profile unavailable"))?;
+            if session.pod.is_none() && !profile.preconditions.is_empty() {
+                let (required, allow) = (&profile.preconditions, &profile.egress.allow);
+                preconditions::verify(required, allow, headers, Needed::All, now())
+                    .map_err(Error::Preconditions)?;
+            }
             let mut pod = if session.pod.is_some() {
                 let pod = session
                     .line
@@ -458,54 +325,26 @@ impl Controller {
                         Fault::Damaged => Error::DiskDamaged,
                     });
                 }
-                if !required.is_empty()
-                    && let Some(message) = jail_terminated(&pod).and_then(|t| t.message.as_deref())
-                    && let Ok(unconfirmed) = serde_json::from_str::<preconditions::Unconfirmed>(message)
-                    && let Some(failures) = unconfirmed.failures(required)
-                {
-                    return Err(Error::Preconditions(failures));
-                }
                 if let Some(address) = self.address(&pod)? {
                     // A Ready pod can precede the jail listener or the guest's ping. Only
                     // these startup states are retried; auth and other failures propagate.
                     match self
-                        .request(reqwest::Method::GET, address.join("healthz")?, PROBE)
+                        .request(
+                            &session.body.session_id,
+                            reqwest::Method::GET,
+                            address.join("healthz")?,
+                            PROBE,
+                        )
                         .await?
                         .send()
                         .await
                         .map_err(Error::from)
                     {
-                        Ok(response) => {
-                            let id = &session.body.session_id;
-                            match delivery.health(response, id, required).await? {
-                                Health::Ready => {
-                                    if matches!(delivery, Delivery::Recovered) {
-                                        preconditions::unused(headers);
-                                    }
-                                    return Ok(address);
-                                }
-                                Health::Starting => {}
-                                // Only a command brings the login, and this VM can still wait for one.
-                                Health::Awaiting if !matches!(purpose, Use::Command) => {
-                                    return Err(Error::NeedsCommand);
-                                }
-                                Health::Awaiting => {
-                                    boot_window(&pod, fetch_seconds, now())?;
-                                    if matches!(delivery, Delivery::Recovered) {
-                                        preconditions::verify(required, headers, Stage::Verify, now())
-                                            .map_err(Error::Preconditions)?;
-                                    }
-                                    self.deliver(&address, id, required, headers).await.map_err(|error| match error {
-                                        Error::Preconditions(_) => error,
-                                        other => {
-                                            tracing::Span::current().record("error", tracing::field::display(other));
-                                            Error::Preconditions(preconditions::delivery_failed(required))
-                                        }
-                                    })?;
-                                    delivery = Delivery::Delivered;
-                                }
-                            }
-                        }
+                        Ok(response) => match response.status().as_u16() {
+                            200 => return Ok(address),
+                            503 => {}
+                            status => return Err(Error::jail(status)),
+                        },
                         Err(Error::Http {
                             connect: true,
                             timeout: false,
@@ -670,9 +509,6 @@ impl Controller {
         let mut jail_config = serde_json::to_value(jails)?;
         jail_config["tokenFile"] = json!("/kube/token");
         let settings = jail_config.as_object_mut().ok_or(Error::Protocol)?;
-        if profile.preconditions.is_empty() {
-            settings.remove("preconditionWaitSeconds");
-        }
         if !profile.models_enabled() {
             settings.remove("models");
         } else if jails.models.is_some() {

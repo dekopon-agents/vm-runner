@@ -24,27 +24,30 @@ the design; read the section your change touches.
 - Egress fails closed: every resolved address is global unicast unless a profile's
   `egress.allowPrivate` names it, the origin allow-list still applies, and unsupported protocols are
   refused. The proxy strips W3C trace headers.
-- The only credential the proxy adds is a bearer login pushed with an exec, over HTTPS, in place of
-  the guest's placeholder, on the host and exact paths the push names. It lives in the jail's memory
-  and never reaches the guest, a response, a log or a span.
-- A profile may put a short-lived login in the guest. Every guest process can use or print it.
-  Keep values out of runner telemetry, responses, pod specs and Secrets. Guest output and files
-  pass through unchanged. The image pins every download by version and per-arch sha256.
+- The proxy adds two credentials, both only over HTTPS. One is a bearer login pushed with an exec, in
+  place of the guest's placeholder, on the host and exact paths the push names. The other is the
+  session cookie of a site the jail signed the VM in to, on that exact host, in place of any cookie
+  the guest sent by that name.
+- A pushed login, a sign-in login and the session it buys live in the jail's memory. They never reach
+  the guest, a response, a log, a span, a pod spec, a Secret or a disk. Guest output and files pass
+  through unchanged, so a site that prints its session id shows it to the guest.
+- The image pins every download by version and per-arch sha256.
 
 ## Build and verify
 
 A PR passes `Test (ubuntu-24.04)`, `Test (ubuntu-24.04-arm)`, `Image (…)`, `OTLP conformance`,
 `kvm`, `Guest (…)` and `KVM PR guest` (after successful PR Guest builds, the amd64 PR-built artifact with a local fake) before merge.
-`KVM PR guest` checks two precondition files on guest tmpfs with its first command. It lists
-`/artifacts` at least once while each recording command runs, and every sampled entry must match the final
-listing. One command must run for 200 seconds and answer once. One is ended at its time limit and one
+`KVM PR guest` signs its VM in to a made-up HTTPS site with its first command. The browser must open
+a page as that person, its cookie list must not have the session, and `/run/preconditions` must not
+exist. It lists `/artifacts` at least once while each recording command runs, and every sampled entry
+must match the final listing. One command must run for 200 seconds and answer once. One is ended at its time limit and one
 by its caller hanging up after 5 seconds, and both must leave their files and free the VM. Only a
 program started with `setsid` may outlive its command. 8 MiB of random bytes must go in and out
 unchanged, an interrupted copy must leave the old file, and paths, `..` and links that lead outside the
 guest user's reach must be refused. It then starts one VM three times on one kept disk. The second
-start must find a file, an installed wheel and a cookie, only its own logins, and `df` at the disk's
-size, and once the disk is full `rm` must give the space back within 10 seconds. The jail is then killed, and the third start must
-work on that full disk. No login may be on the disk after any of them.
+start must find a file, an installed wheel and a cookie, and `df` at the disk's size, and once the disk is full `rm` must give the space back within 10 seconds. The jail is then killed, and the third start must
+work on that full disk. Each start signs in as someone else, and no login or session may be on the
+disk after any of them.
 Both Guest builds check a two-minute recording, a subtitled 5× clip, frames during page loads
 and after a popup closes, browser loss and a full scratch disk. KVM PR guest reports
 encode time and sampled memory use for a five-minute recording on 1 vCPU and 512 MiB. Run `Test`'s steps before a push (Linux, with `tini` installed):

@@ -90,8 +90,6 @@ enum Response {
     },
     Pong {
         ok: bool,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        preconditions: Vec<String>,
     },
 }
 
@@ -138,29 +136,6 @@ pub async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), Er
 pub const COPY: &str = "copy";
 pub fn copy() -> Result<(), Error> {
     files::work()
-}
-
-async fn installed(path: &Path) -> io::Result<Vec<String>> {
-    use std::os::unix::fs::MetadataExt;
-    let mut files = match tokio::fs::read_dir(path).await {
-        Ok(files) => files,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut names = Vec::new();
-    while let Some(file) = files.next_entry().await? {
-        let meta = file.metadata().await?;
-        if meta.is_file()
-            && meta.len() > 0
-            && meta.uid() == 0
-            && meta.gid() == 1000
-            && meta.mode() & 0o777 == 0o440
-        {
-            names.push(file.file_name().to_string_lossy().into_owned());
-        }
-    }
-    names.sort();
-    Ok(names)
 }
 
 impl Guest {
@@ -255,15 +230,9 @@ impl Guest {
                     .await
                     .map_err(io::Error::other)?;
                 ended?;
-                Ok(Some(Response::Pong {
-                    ok: true,
-                    preconditions: Vec::new(),
-                }))
+                Ok(Some(Response::Pong { ok: true }))
             }
-            Request::Ping => Ok(Some(Response::Pong {
-                ok: true,
-                preconditions: installed(Path::new("/run/preconditions")).await?,
-            })),
+            Request::Ping => Ok(Some(Response::Pong { ok: true })),
         }
     }
 }

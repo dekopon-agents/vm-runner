@@ -186,7 +186,7 @@ directory is the only record of a stopped VM, so a runner that dies loses none.
 
 To turn it on, in this order:
 
-1. Pin a `jails.image` and profile images from releases that have this section. The jail needs
+1. Pin `jails.image` to 0.10.0 or later and profile images to `guest-v0.11.0` or later. The jail needs
    `--drive`. A guest image without this section's `vm-init` hangs on its second start.
 2. Make the directory on the node, owned by 1000:1000 with mode 0700. Mount it in the controller's
    pod at the same path.

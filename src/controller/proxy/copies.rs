@@ -118,7 +118,7 @@ impl Controller {
             .append_pair("maxBytes", &max_bytes.to_string());
         let response = self
             .request(
-                &copying.vm.key,
+                &copying.vm.session,
                 reqwest::Method::GET,
                 copying.url.clone(),
                 copying.left,
@@ -176,7 +176,7 @@ impl Controller {
         let body: http_body_util::combinators::BoxBody<_, _> = body.into();
         let response = self
             .request(
-                &copying.vm.key,
+                &copying.vm.session,
                 reqwest::Method::PUT,
                 copying.url.clone(),
                 copying.left,

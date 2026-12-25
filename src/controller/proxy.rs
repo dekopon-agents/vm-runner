@@ -403,6 +403,8 @@ impl Use {
 pub(super) struct InUse {
     controller: Arc<Controller>,
     pub(super) key: String,
+    // Not the key, which is the pod's name for a VM from before a restart.
+    pub(super) session: String,
     pub(super) line: Arc<line::Line>,
 }
 impl Drop for InUse {
@@ -440,6 +442,7 @@ impl Controller {
         Ok(InUse {
             controller: Arc::clone(self),
             line: Arc::clone(&stored.line),
+            session: stored.body.session_id.clone(),
             key,
         })
     }
@@ -593,7 +596,7 @@ impl Controller {
         }
         let mut command = self
             .request(
-                &request.vm.key,
+                &request.vm.session,
                 reqwest::Method::POST,
                 address.join("exec")?,
                 left + Duration::from_secs(15),

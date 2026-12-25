@@ -203,6 +203,7 @@ impl Fixture {
                 .unwrap();
             });
         } else {
+            let started = Arc::clone(&pods);
             tasks.spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
@@ -210,11 +211,15 @@ impl Fixture {
                 let token_file = token_file.clone();
                 let counter = Arc::clone(&counter);
                 let health = Arc::clone(&health);
+                let started = Arc::clone(&started);
                 let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                     let token_file = token_file.clone();
                     let counter = Arc::clone(&counter);
                     let health = Arc::clone(&health);
+                    let started = Arc::clone(&started);
                     async move {
+                        let session = request.headers()[crate::preconditions::SESSION].to_str().unwrap();
+                        assert!(started.lock().unwrap().contains_key(&format!("vm-runner-{session}")));
                         let token = tokio::fs::read_to_string(token_file).await.unwrap();
                         assert_eq!(request.headers()["authorization"], format!("Bearer {}", token.trim()));
                         let mut response = hyper::Response::builder();
@@ -311,6 +316,14 @@ impl Fixture {
         let vm = format!("travel.{name}");
         let claimed = self.controller.claim(SUBJECT, &vm, Use::Command);
         claimed.unwrap().key.clone()
+    }
+    // Reserves `travel.default` as the session that a test's jail was started for.
+    pub(crate) fn reserve_as(&self, session: &str) {
+        let key = self.reserved("default");
+        let mut sessions = self.controller.sessions.lock().unwrap();
+        let mut stored = sessions.remove(&key).unwrap();
+        stored.body.session_id = session.into();
+        sessions.insert(session.into(), stored);
     }
     async fn exec(&self, vm: &str) -> Result<ExecResult, Error> {
         let (_connected, caller) = Caller::connect();

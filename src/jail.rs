@@ -351,6 +351,7 @@ pub async fn run(
     .await?;
     let runtime = tokio::runtime::Handle::current();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let session = session.to_owned();
     // One joined lifecycle worker owns the VMM and synchronous span exports through shutdown.
     let lifecycle = async move {
         let logins = crate::egress::push::Logins::new(selected.egress.allow.clone());
@@ -367,6 +368,7 @@ pub async fn run(
                 let (endpoint, requests, state) = api::configured_endpoint(
                     config.auth,
                     controller_subject,
+                    session,
                     Arc::clone(&guest),
                     logins,
                     sites,

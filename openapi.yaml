@@ -772,6 +772,8 @@ components:
           type: string
         truncated:
           type: boolean
+        message:
+          type: string
         preconditions:
           type: array
           items:
@@ -943,7 +945,9 @@ components:
           description: What the site answered the sign-in with.
         message:
           type: string
-          description: Why. For `refused` it is what the site said, at most 4 KiB of it.
+          description: |-
+            Why. For `refused` it is what the site said, at most 4 KiB of it, and for `no_session` it ends
+            with that. A copy of the login in it reads `[login]`.
     PreconditionStage:
       type: string
       enum:

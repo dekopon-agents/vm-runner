@@ -329,7 +329,12 @@ impl Controller {
                     // A Ready pod can precede the jail listener or the guest's ping. Only
                     // these startup states are retried; auth and other failures propagate.
                     match self
-                        .request(reqwest::Method::GET, address.join("healthz")?, PROBE)
+                        .request(
+                            &session.body.session_id,
+                            reqwest::Method::GET,
+                            address.join("healthz")?,
+                            PROBE,
+                        )
                         .await?
                         .send()
                         .await
@@ -338,7 +343,7 @@ impl Controller {
                         Ok(response) => match response.status().as_u16() {
                             200 => return Ok(address),
                             503 => {}
-                            status => return Err(Error::Status(status)),
+                            status => return Err(Error::jail(status)),
                         },
                         Err(Error::Http {
                             connect: true,

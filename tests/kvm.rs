@@ -59,7 +59,7 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
     });
     let (_config, child, received_ready) = jail(&value, &[], made_up.as_ref(), &mut peers).await;
     let outcome = tokio::time::timeout(Duration::from_secs(1200), async {
-        let api = reqwest::Client::builder().timeout(Duration::from_secs(260)).build().unwrap();
+        let api = api();
         let pid = received_ready.await.expect("jail exited before ready");
         let status = tokio::fs::read_to_string(format!("/proc/{pid}/status")).await.unwrap();
         for field in ["Uid:", "Gid:"] {
@@ -284,12 +284,7 @@ async fn jail(
     let mut child = runner
         .args(["jail", "--config"])
         .arg(config.path())
-        .args([
-            "--profile",
-            "travel",
-            "--session",
-            "01960000-0000-7000-8000-000000000001",
-        ])
+        .args(["--profile", "travel", "--session", SESSION])
         .args(args)
         .env(
             "OTEL_RESOURCE_ATTRIBUTES",
@@ -337,6 +332,23 @@ async fn end(mut child: Child) -> std::process::ExitStatus {
         .unwrap()
         .unwrap()
 }
+const SESSION: &str = "01960000-0000-7000-8000-000000000001";
+/// A caller of the jail that `jail` starts, which answers for its own session alone.
+fn api() -> reqwest::Client {
+    let session = reqwest::header::HeaderValue::from_static(SESSION);
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(260))
+        .default_headers(
+            [(
+                reqwest::header::HeaderName::from_static("x-dekopon-vm-session"),
+                session,
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .build()
+        .unwrap()
+}
 const LONGEST_MS: u32 = 240_000;
 async fn exec(api: &reqwest::Client, token: &str, script: &str) -> Value {
     exec_for(api, token, script, 25_000).await
@@ -378,10 +390,7 @@ async fn assert_browser_identity(api: &reqwest::Client, token: &str, upstream: &
     };
     assert_eq!(single("host"), format!("localhost:{}", upstream.port));
     assert_eq!(single("x-dekopon-vm-subject"), "test:kvm-vm");
-    assert_eq!(
-        single("x-dekopon-vm-session"),
-        "01960000-0000-7000-8000-000000000001"
-    );
+    assert_eq!(single("x-dekopon-vm-session"), SESSION);
     for name in ["authorization", "proxy-authorization", "cookie"] {
         assert!(!headers.contains_key(name), "unexpected {name}");
     }

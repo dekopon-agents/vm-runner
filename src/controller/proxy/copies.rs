@@ -41,7 +41,7 @@ impl Received {
     }
 }
 struct Copying {
-    _vm: Arc<InUse>,
+    vm: Arc<InUse>,
     _place: tokio::sync::OwnedSemaphorePermit,
     url: url::Url,
     left: Duration,
@@ -50,7 +50,7 @@ async fn refusal(response: reqwest::Response) -> Error {
     let status = response.status().as_u16();
     match json::<files::Refused>(response).await {
         Ok(refused) => refused.into(),
-        Err(_not_a_refusal) => Error::Status(status),
+        Err(_not_a_refusal) => Error::jail(status),
     }
 }
 fn unconfirmed(error: Error) -> Error {
@@ -95,7 +95,7 @@ impl Controller {
         let mut url = address.join("files")?;
         url.query_pairs_mut().append_pair("path", path);
         Ok(Copying {
-            _vm: request.vm,
+            vm: request.vm,
             _place: place,
             url,
             left: request.ends.saturating_duration_since(Instant::now()),
@@ -117,7 +117,12 @@ impl Controller {
             .query_pairs_mut()
             .append_pair("maxBytes", &max_bytes.to_string());
         let response = self
-            .request(reqwest::Method::GET, copying.url.clone(), copying.left)
+            .request(
+                &copying.vm.key,
+                reqwest::Method::GET,
+                copying.url.clone(),
+                copying.left,
+            )
             .await?
             .send()
             .await?;
@@ -170,7 +175,12 @@ impl Controller {
             .await?;
         let body: http_body_util::combinators::BoxBody<_, _> = body.into();
         let response = self
-            .request(reqwest::Method::PUT, copying.url.clone(), copying.left)
+            .request(
+                &copying.vm.key,
+                reqwest::Method::PUT,
+                copying.url.clone(),
+                copying.left,
+            )
             .await?
             .header("Content-Length", bytes)
             .header("Content-Type", "application/octet-stream")

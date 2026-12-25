@@ -64,7 +64,7 @@ pub(crate) enum Failed {
     #[error("the site answered {0}")]
     Refused(StatusCode, String),
     #[error("the site answered {0} and set no {1} cookie")]
-    NoSession(StatusCode, String),
+    NoSession(StatusCode, String, String),
     #[error("the site could not be reached: {0}")]
     Unreachable(#[from] Error),
 }
@@ -213,13 +213,7 @@ impl SignIns {
     /// Sends the login once and holds the session the site answers with. A failure leaves an
     /// earlier session as it was.
     pub(crate) async fn sign_in(&self, to: &SignIn, ends: Instant) -> Result<(), Failed> {
-        let (status, mut headers, words) = self.present(to, ends).await?;
-        if !(status.is_success() || status.is_redirection()) {
-            return Err(Failed::Refused(status, words));
-        }
-        let Some(Set::To(value)) = take(&mut headers, &to.cookie) else {
-            return Err(Failed::NoSession(status, to.cookie.clone()));
-        };
+        let value = self.present(to, ends).await??;
         let name = to.cookie.clone();
         self.0.sessions.0.send_modify(|sessions| {
             sessions.insert(to.site.host.clone(), Held { name, value });
@@ -227,11 +221,7 @@ impl SignIns {
         Ok(())
     }
 
-    async fn present(
-        &self,
-        to: &SignIn,
-        ends: Instant,
-    ) -> Result<(StatusCode, HeaderMap, String), Error> {
+    async fn present(&self, to: &SignIn, ends: Instant) -> Result<Result<Vec<u8>, Failed>, Error> {
         let uri: Uri = format!("{}{}", to.site, to.path).parse()?;
         let mut bearer = HeaderValue::try_from(format!("Bearer {}", to.login))?;
         bearer.set_sensitive(true);
@@ -250,8 +240,19 @@ impl SignIns {
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         let exchange = async {
             let answer = timeout_at(ends, sender.send_request(request)).await??;
-            let (parts, body) = answer.into_parts();
-            Ok((parts.status, parts.headers, words(body, ends).await))
+            let (mut parts, body) = answer.into_parts();
+            let status = parts.status;
+            let taken = status.is_success() || status.is_redirection();
+            // The page of a site that signed the VM in is not waited for.
+            if taken && let Some(Set::To(value)) = take(&mut parts.headers, &to.cookie) {
+                return Ok(Ok(value));
+            }
+            let words = words(body, &to.login, ends).await;
+            Ok(Err(if taken {
+                Failed::NoSession(status, to.cookie.clone(), words)
+            } else {
+                Failed::Refused(status, words)
+            }))
         };
         tokio::pin!(driver, exchange);
         tokio::select! {
@@ -264,18 +265,35 @@ impl SignIns {
 }
 
 // The status is the answer. A page that stalls or breaks off only shortens its words.
-async fn words(mut body: Incoming, ends: Instant) -> String {
+async fn words(mut body: Incoming, login: &str, ends: Instant) -> String {
     let mut bytes = Vec::new();
-    while bytes.len() < WORDS
+    while bytes.len() < WORDS + login.len()
         && let Ok(Some(Ok(frame))) = timeout_at(ends, body.frame()).await
     {
         if let Some(data) = frame.data_ref() {
             bytes.extend_from_slice(data);
         }
     }
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut text = without(&String::from_utf8_lossy(&bytes), login);
     text.truncate(text.floor_char_boundary(WORDS));
     text
+}
+
+// HTML, JSON and URL escapes leave a JWT as it was, but the site may have cut it short. Its first
+// part names only the algorithm and key, so it marks where a copy starts.
+fn without(text: &str, login: &str) -> String {
+    let (head, rest) = login.split_at(login.find('.').map_or(login.len(), |dot| dot + 1));
+    let mut parts = text.split(head);
+    let mut kept = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        kept.push_str("[login]");
+        kept.push_str(part.strip_prefix(rest).unwrap_or_else(|| {
+            part.trim_start_matches(|c: char| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+            })
+        }));
+    }
+    kept
 }
 
 #[cfg(test)]

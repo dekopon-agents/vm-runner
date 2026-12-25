@@ -126,6 +126,29 @@ async fn answer(
             let body = StreamBody::new(futures_util::StreamExt::chain(said, stalls));
             return site.status(403).body(body.boxed_unsync()).unwrap();
         }
+        "/stalls" => {
+            let stalls = StreamBody::new(futures_util::stream::pending());
+            return sets("secret-stalls; path=/")
+                .status(302)
+                .body(stalls.boxed_unsync())
+                .unwrap();
+        }
+        "/echoes" => {
+            let sent = parts.headers[header::AUTHORIZATION].to_str().unwrap();
+            let login = sent.strip_prefix("Bearer ").unwrap();
+            let words = format!(r#"{{"error":"no key for {login}.","sent":"{sent}"}}"#);
+            return site.status(500).body(page(words)).unwrap();
+        }
+        "/echoes-late" => {
+            let sent = parts.headers[header::AUTHORIZATION].to_str().unwrap();
+            let words = format!("{}{sent} is spent", "x".repeat(4000));
+            return site.status(403).body(page(words)).unwrap();
+        }
+        "/echoes-part" => {
+            let sent = parts.headers[header::AUTHORIZATION].to_str().unwrap();
+            let words = format!("{}… is spent", &sent[..sent.len() - 1]);
+            return site.status(403).body(page(words)).unwrap();
+        }
         "/empty" => return site.status(404).body(page("")).unwrap(),
         "/plain" => site,
         "/gone" => sets("secret-gone; Max-Age=0"),
@@ -204,12 +227,16 @@ struct Vm<'a> {
 }
 impl Vm<'_> {
     async fn sign_in_at(&self, path: &str, person: &str, ends: Duration) -> Result<(), Failed> {
+        self.sign_in_with(path, login(person, &self.site.origin()), ends)
+            .await
+    }
+    async fn sign_in_with(&self, path: &str, login: String, ends: Duration) -> Result<(), Failed> {
         let origin = self.site.origin();
         let to = SignIn {
             site: Site::opened(&origin, std::slice::from_ref(&origin)).unwrap(),
             path: path.into(),
             cookie: "_site_session".into(),
-            login: login(person, &origin),
+            login,
         };
         let sign_ins = self.proxy.sign_ins();
         sign_ins.sign_in(&to, Instant::now() + ends).await
@@ -255,7 +282,11 @@ fn cookies(asked: &Asked) -> Vec<&[u8]> {
 async fn a_login_is_posted_once_with_no_body_and_the_redirect_is_not_followed() {
     let site = MadeUp::new().await;
     let vm = site.vm().await;
-    vm.sign_in("buyer").await.unwrap();
+    let login = login("buyer", &site.origin());
+    let limit = Duration::from_secs(10);
+    vm.sign_in_with("/sessions/pass", login.clone(), limit)
+        .await
+        .unwrap();
     let asked = site.asked();
     let [
         Asked {
@@ -272,10 +303,7 @@ async fn a_login_is_posted_once_with_no_body_and_the_redirect_is_not_followed() 
     assert_eq!(headers[header::CONTENT_LENGTH], "0");
     assert_eq!(headers[header::HOST], format!("localhost:{}", site.port));
     let sent: Vec<_> = headers.get_all(header::AUTHORIZATION).iter().collect();
-    assert_eq!(
-        sent,
-        [&format!("Bearer {}", login("buyer", &site.origin()))]
-    );
+    assert_eq!(sent, [&format!("Bearer {login}")]);
     assert!(!headers.contains_key(header::COOKIE));
 }
 
@@ -441,31 +469,44 @@ async fn a_sign_in_that_fails_says_why_and_the_earlier_session_stays() {
         serde_json::to_value(failure).unwrap()
     };
     let long = "é".repeat(2048);
+    let echoed = r#"{"error":"no key for [login].","sent":"Bearer [login]"}"#;
+    let late = format!("{}Bearer [login] is spent", "x".repeat(4000));
     for (path, code, status, retryable, message) in [
         ("/down", "refused", Some(503), true, Some("back soon")),
         ("/long", "refused", Some(403), false, Some(long.as_str())),
         ("/broken", "refused", Some(403), false, Some("no such")),
         ("/empty", "refused", Some(404), false, None),
+        ("/echoes", "refused", Some(500), true, Some(echoed)),
+        ("/echoes-late", "refused", Some(403), false, Some(&late)),
+        (
+            "/echoes-part",
+            "refused",
+            Some(403),
+            false,
+            Some("Bearer [login]… is spent"),
+        ),
         (
             "/plain",
             "no_session",
             Some(200),
             false,
-            Some("the site answered 200 OK and set no _site_session cookie"),
+            Some("the site answered 200 OK and set no _site_session cookie: hello stranger"),
         ),
         (
             "/gone",
             "no_session",
             Some(200),
             false,
-            Some("the site answered 200 OK and set no _site_session cookie"),
+            Some("the site answered 200 OK and set no _site_session cookie: hello stranger"),
         ),
         (
             "/silent",
             "unreachable",
             None,
             true,
-            Some("the site could not be reached: deadline has elapsed"),
+            Some(
+                "the site could not be reached: deadline has elapsed; send the command again with a new login",
+            ),
         ),
     ] {
         let mut expected = serde_json::json!({"name":"site","kind":"jwt","stage":"sign_in","code":code,"retryable":retryable});
@@ -479,6 +520,18 @@ async fn a_sign_in_that_fails_says_why_and_the_earlier_session_stays() {
         assert_eq!(vm.person().await, "buyer");
     }
     vm.leaves_no_trace().await;
+}
+
+#[tokio::test]
+async fn a_site_that_signs_the_vm_in_and_never_ends_its_page_is_not_waited_for() {
+    let site = MadeUp::new().await;
+    let vm = site.vm().await;
+    let signs_in = vm.sign_in_at("/stalls", "buyer", Duration::from_secs(60));
+    let done = tokio::time::timeout(Duration::from_secs(20), signs_in).await;
+    done.expect("the page was waited for").unwrap();
+    vm.send("/home", b"").await;
+    let last = site.asked().pop().unwrap();
+    assert_eq!(cookies(&last), [b"_site_session=secret-stalls"]);
 }
 
 #[tokio::test]

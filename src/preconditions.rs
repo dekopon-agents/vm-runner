@@ -51,7 +51,8 @@ pub(crate) struct Failure {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[oai(skip_serializing_if_is_none)]
     status: Option<u16>,
-    /// Why. For `refused` it is what the site said, at most 4 KiB of it.
+    /// Why. For `refused` it is what the site said, at most 4 KiB of it, and for `no_session` it ends
+    /// with that. A copy of the login in it reads `[login]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[oai(skip_serializing_if_is_none)]
     message: Option<String>,
@@ -78,8 +79,18 @@ impl Failure {
             Failed::Refused(status, words) => {
                 (Code::Refused, Some(status), status.is_server_error(), words)
             }
-            Failed::NoSession(status, _) => (Code::NoSession, Some(status), false, said),
-            Failed::Unreachable(_) => (Code::Unreachable, None, true, said),
+            Failed::NoSession(status, _, words) => {
+                let message = match words.as_str() {
+                    "" => said,
+                    words => format!("{said}: {words}"),
+                };
+                (Code::NoSession, Some(status), false, message)
+            }
+            // The site may have taken the login before it went silent.
+            Failed::Unreachable(_) => {
+                let message = format!("{said}; send the command again with a new login");
+                (Code::Unreachable, None, true, message)
+            }
         };
         Self {
             name: name.into(),
@@ -231,7 +242,7 @@ pub(crate) fn verify(
     span.in_scope(|| {
         let mut failures = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut logins = Vec::new();
+        let mut logins: Vec<Login> = Vec::new();
         let received = match decode(headers) {
             Ok(received) => received,
             Err(codes) => {
@@ -303,6 +314,14 @@ pub(crate) fn verify(
                 failures.push(Failure::verify(name, Code::NotAllowed));
                 continue;
             };
+            // Under two names it would be sent twice.
+            if logins
+                .iter()
+                .any(|login| login.name != name && login.to.login == value)
+            {
+                failures.push(Failure::verify(name, Code::Duplicate));
+                continue;
+            }
             logins.push(Login {
                 name: name.into(),
                 to: SignIn {
@@ -392,6 +411,14 @@ pub(crate) mod tests {
             verified(&HeaderMap::new(), Needed::All).err().unwrap(),
             [Code::Missing; 2]
         );
+    }
+
+    #[test]
+    fn one_login_under_two_names_is_refused_so_it_is_never_sent_twice() {
+        let one = entry("one", 200);
+        let mut two = entry("two", 200);
+        two["value"] = one["value"].clone();
+        assert_eq!(codes(&header(&json!([one, two]))), [Code::Duplicate]);
     }
 
     #[test]

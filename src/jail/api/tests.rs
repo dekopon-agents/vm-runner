@@ -6,6 +6,8 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const CONTROLLER: &str = "system:serviceaccount:test:controller";
+pub(super) const SESSION: &str = "01960000-0000-7000-8000-000000000001";
+const SESSION_HEADER: &str = crate::preconditions::SESSION;
 
 #[tokio::test]
 async fn only_a_guest_that_wrote_its_disk_counts_as_settled() {
@@ -142,6 +144,7 @@ async fn jail_refuses_a_c4_valid_non_controller_token_as_unknown_subject() {
     .await
     .unwrap();
     let response = poem::test::TestClient::new(endpoint)
+        .default_header(SESSION_HEADER, SESSION)
         .post("/exec")
         .header("Authorization", token)
         .body_json(&json!({"argv":["true"],"deadlineMs":25000}))
@@ -201,7 +204,7 @@ async fn healthz_returns_503_until_the_guest_is_ready() {
     )
     .await
     .unwrap();
-    let client = poem::test::TestClient::new(endpoint);
+    let client = poem::test::TestClient::new(endpoint).default_header(SESSION_HEADER, SESSION);
     let starting = client
         .get("/healthz")
         .header("Authorization", &token)
@@ -239,7 +242,7 @@ async fn guest_streams_and_reason_are_capped_at_64_kib_with_truncated() {
     )
     .await
     .unwrap();
-    let client = poem::test::TestClient::new(endpoint);
+    let client = poem::test::TestClient::new(endpoint).default_header(SESSION_HEADER, SESSION);
     let multibyte = format!("{}🦀", "x".repeat(65535));
     let cases = [
         (
@@ -288,7 +291,8 @@ async fn health_and_copies_answer_while_all_exec_admission_capacity_is_saturated
     .await
     .unwrap();
     state.mark_ready();
-    let client = Arc::new(poem::test::TestClient::new(endpoint));
+    let client =
+        Arc::new(poem::test::TestClient::new(endpoint).default_header(SESSION_HEADER, SESSION));
     let mut posts = tokio::task::JoinSet::new();
     for _ in 0..16 {
         let client = Arc::clone(&client);
@@ -359,7 +363,7 @@ async fn a_command_reaches_the_guest_once_with_the_deadline_it_was_sent_with() {
     .await
     .unwrap();
     state.mark_ready();
-    let client = poem::test::TestClient::new(endpoint);
+    let client = poem::test::TestClient::new(endpoint).default_header(SESSION_HEADER, SESSION);
     let post = |token: &str, deadline_ms: u32| {
         client
             .post("/exec")
@@ -415,6 +419,7 @@ async fn shutdown_ends_a_running_exec_without_an_answer_and_refuses_new_ones() {
     .await
     .unwrap();
     let client = poem::test::TestClient::new(endpoint)
+        .default_header(SESSION_HEADER, SESSION)
         .default_header("Authorization", format!("Bearer {token}"));
     let input = json!({"argv":["echo","ok"],"deadlineMs":25_000});
     let post = client.post("/exec").body_json(&input).send();
@@ -470,7 +475,7 @@ async fn the_jail_api_keeps_named_browser_pages_independent_until_session_delete
         if req.method() == poem::http::Method::POST {
             assert_eq!(req.uri().to_string(), "/exec");
             assert!(req.header("x-dekopon-vm-subject").is_none());
-            assert!(req.header("x-dekopon-vm-session").is_none());
+            assert_eq!(req.header("x-dekopon-vm-session"), Some(SESSION));
             seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         async { Ok(req) }
@@ -481,6 +486,7 @@ async fn the_jail_api_keeps_named_browser_pages_independent_until_session_delete
         auth.config.auth.clone(),
     )
     .await;
+    fixture.reserve_as(SESSION);
     let client = poem::test::TestClient::new(fixture.api_endpoint(&auth).await).default_header(
         "Authorization",
         format!("Bearer {}", auth.token(&auth.claims(), "ec")),
@@ -599,13 +605,16 @@ async fn a_command_waits_for_the_guest_and_one_with_a_bad_login_never_reaches_it
     let (endpoint, requests, state) = configured_endpoint(
         fixture.config.auth.clone(),
         CONTROLLER.into(),
+        SESSION.into(),
         Arc::new(Guest::new("/absent.sock".into())),
         Logins::new(Vec::new()),
         Sites::new(required(), vec!["https://site.example".into()]),
     )
     .await
     .unwrap();
-    let client = poem::test::TestClient::new(endpoint).default_header("Authorization", token);
+    let client = poem::test::TestClient::new(endpoint)
+        .default_header(SESSION_HEADER, SESSION)
+        .default_header("Authorization", token);
     let exec = async |logins: &[&str]| {
         let mut exec = client.post("/exec");
         for value in logins {

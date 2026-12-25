@@ -49,10 +49,7 @@ async fn a_kept_disk_brings_back_a_file_a_package_and_a_cookie_and_starts_when_f
     let made_up = site::Site::start(&mut peers).await;
     let drive = ["--drive", "/drive"];
     let (_config, mut child, ready) = jail(&value, &drive, Some(&made_up), &mut peers).await;
-    let api = reqwest::Client::builder()
-        .timeout(Duration::from_secs(260))
-        .build()
-        .unwrap();
+    let api = api();
     ready.await.expect("jail exited before ready");
     let person = format!("person-{start}");
     let login = site::login(&person);

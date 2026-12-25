@@ -274,7 +274,7 @@ What did not run says why, and what to do, in `message`, or in `preconditions` f
 
 | Status | `reason` | When |
 |---|---|---|
-| 200 | `still_starting` | the start used up the time limit, or the VM was still stopping; send the command again |
+| 200 | `still_starting` | the start or a sign-in used up the time limit, or the VM was still stopping; send the command again, as `message` says |
 | 200 | `still_busy` | an earlier command was still running at the time limit |
 | 200 | `too_many_waiting` | eight commands already wait for this VM |
 | 200 | `vm_ended`, `boot_failure`, `precondition_failed` | the VM was closed or did not start, or a login failed; after a failed `sign_in` the VM stays |
@@ -405,17 +405,19 @@ A login that fails keeps the command from running. The answer is HTTP 200 and na
 
 | `stage` | `code` | What to do |
 |---|---|---|
-| `verify` | `missing`, `wrong_kind`, `oversize`, `malformed`, `duplicate`, `undeclared` | correct the header |
+| `verify` | `missing`, `wrong_kind`, `oversize`, `malformed`, `duplicate`, `undeclared` | correct the header; `duplicate` is one name twice, or one login under two names |
 | `verify` | `not_allowed` | use a login whose `aud` is one https origin the profile opens |
 | `verify` | `expires_too_soon` | get a new login; fetching an image can use up the time one had |
 | `sign_in` | `refused` | read `message`, the first 4 KiB of the site's own words, and `status` |
-| `sign_in` | `no_session` | the site answered `status` but set no such cookie; check `signIn` and `cookie` |
+| `sign_in` | `no_session` | the site answered `status` but set no such cookie; read its words in `message`, then check `signIn` and `cookie` |
 | `sign_in` | `unreachable` | the site could not be reached or did not answer in time |
 
 `retryable: true` means the same command may work with a new login: `expires_too_soon`,
 `unreachable`, and `refused` with a 5xx. A failed `sign_in` leaves the VM running and its earlier
 session as it was. A site has 30 seconds to answer a login, or what is left of the command's
-`deadlineMs` if that is less, and the command has what remains.
+`deadlineMs` if that is less, and the command has what remains. With nothing left it does not run, and
+the answer is `still_starting`: the login has been used, so send the command again without it. Where
+the site's words repeat the login, `message` has `[login]` instead.
 
 What this does not do:
 
@@ -752,7 +754,10 @@ SIGTERM kills and reaps the VM before flushing telemetry, after the guest has wr
 The same process serves gateway DNS, HTTP and HTTPS using the CA supplied to the guest.
 The jail serves `:8080` before boot: authenticated `GET /healthz` returns 503 until the
 guest answers `ping`, then 200. Tokens must have audience `vm-runner-jail` and exactly the subject
-from `jails.controllerSubject`; C4's `auth.subjects` grants no jail access.
+from `jails.controllerSubject`; C4's `auth.subjects` grants no jail access. Every request names its VM's
+session in `x-dekopon-vm-session`, and a jail started for another one answers 421 and does nothing, so
+a command or login sent to a dead pod's reused address is not acted on. The caller gets `runner_failed`
+and may send it again.
 `POST /exec {argv, stdin?, deadlineMs}` answers when the command ends, or at `deadlineMs` (at most
 240000) with `timedOut: true`. Guest stdout, stderr and refusal reasons are capped
 at 64 KiB each on a UTF-8 boundary, setting `truncated: true` when cut. The jail sends

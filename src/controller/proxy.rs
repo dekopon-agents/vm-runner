@@ -76,6 +76,10 @@ pub(super) enum Error {
     Kubernetes(u16),
     #[error("jail returned status {0}")]
     Status(u16),
+    #[error(
+        "another VM answered at this VM's address, so nothing was done and a login was not used; send it again"
+    )]
+    AnotherVm,
     #[error("jail transport failed (timeout={timeout}, connect={connect})")]
     Http { timeout: bool, connect: bool },
     #[error("configuration I/O failed ({0:?})")]
@@ -130,6 +134,12 @@ impl From<reqwest::Error> for Error {
     }
 }
 impl Error {
+    pub(super) fn jail(status: u16) -> Self {
+        match status {
+            421 => Self::AnotherVm,
+            status => Self::Status(status),
+        }
+    }
     fn status(&self) -> StatusCode {
         match self {
             Self::Invalid(_) | Self::BadName | Self::BadProfile { .. } | Self::Quota(_) => {
@@ -459,8 +469,10 @@ impl Controller {
             }
         }
     }
+    // Only the jail that was started for `session` takes the request.
     pub(super) async fn request(
         &self,
+        session: &str,
         method: reqwest::Method,
         url: url::Url,
         timeout: Duration,
@@ -473,7 +485,10 @@ impl Controller {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()?;
-        let mut request = client.request(method, url).bearer_auth(token);
+        let mut request = client
+            .request(method, url)
+            .bearer_auth(token)
+            .header(preconditions::SESSION, session);
         let mut headers = std::collections::HashMap::new();
         use opentelemetry::propagation::TextMapPropagator;
         use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -578,6 +593,7 @@ impl Controller {
         }
         let mut command = self
             .request(
+                &request.vm.key,
                 reqwest::Method::POST,
                 address.join("exec")?,
                 left + Duration::from_secs(15),
@@ -619,7 +635,7 @@ impl Controller {
                     .await
                     .map_err(|error| Error::Unknown(error.to_string())),
                 502 => Err(Error::Unknown("the VM stopped answering".into())),
-                status => Err(Error::Status(status)),
+                status => Err(Error::jail(status)),
             }
         };
         let mut result = tokio::select! {

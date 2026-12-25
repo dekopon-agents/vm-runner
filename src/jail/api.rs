@@ -44,18 +44,21 @@ struct NotExecuted {
     reason: String,
     #[serde(default)]
     truncated: bool,
-    // The jail's own word, never the guest's.
+    // These two are the jail's own word, never the guest's.
+    #[serde(skip)]
+    #[oai(skip_serializing_if_is_none)]
+    message: Option<String>,
     #[serde(skip)]
     #[oai(skip_serializing_if_is_none)]
     preconditions: Option<Vec<Failure>>,
 }
-impl From<Vec<Failure>> for Terminal {
+impl From<Vec<Failure>> for NotExecuted {
     fn from(failures: Vec<Failure>) -> Self {
-        Self::NotExecuted(NotExecuted {
+        Self {
             reason: "precondition_failed".into(),
             preconditions: Some(failures),
-            ..NotExecuted::default()
-        })
+            ..Self::default()
+        }
     }
 }
 // Guest-only measurements never enter the controller-facing OpenAPI response.
@@ -211,37 +214,49 @@ impl State {
         self.ready
             .store(false, std::sync::atomic::Ordering::Release);
     }
+    // The guest starts a program before it looks at the time, so one with no time left is not sent.
+    async fn dispatch(
+        &self,
+        input: ExecInput,
+        deadline_ms: u32,
+    ) -> Result<Result<GuestTerminal, super::client::Error>, NotExecuted> {
+        if deadline_ms == 0 {
+            return Err(NotExecuted {
+                reason: "still_starting".into(),
+                message: Some("the time limit ran out before the command could run; a login it brought has been used, so send the command again without it".into()),
+                ..NotExecuted::default()
+            });
+        }
+        let request = guest::Request::Exec {
+            argv: input.argv,
+            stdin: input.stdin,
+            deadline_ms,
+            env: None,
+            cwd: None,
+        };
+        let timeout = Duration::from_millis(deadline_ms.into()) + Duration::from_secs(10);
+        Ok(self.guest.call(&request, timeout).await)
+    }
     async fn run(
         &self,
         input: ExecInput,
         logins: &[Login],
         caller: &Caller,
     ) -> poem::Result<Terminal> {
-        let limit = Duration::from_millis(input.deadline_ms.into());
-        let ends = Instant::now() + limit;
+        let ends = Instant::now() + Duration::from_millis(input.deadline_ms.into());
         let span = tracing::Span::current();
         let running = async {
             let failures = self.sites.sign_in(logins, ends).await?;
             if !failures.is_empty() {
-                return Ok::<_, poem::Error>(Err(failures));
+                return Ok::<_, poem::Error>(Err(failures.into()));
             }
             // The command has what the sign-ins left of its limit.
             let left = match logins {
-                [] => limit,
-                _ => ends.saturating_duration_since(Instant::now()),
+                [] => input.deadline_ms,
+                _ => u32::try_from(ends.saturating_duration_since(Instant::now()).as_millis())
+                    .unwrap_or(input.deadline_ms),
             };
-            let request = guest::Request::Exec {
-                argv: input.argv,
-                stdin: input.stdin,
-                deadline_ms: u32::try_from(left.as_millis()).unwrap_or(input.deadline_ms),
-                env: None,
-                cwd: None,
-            };
-            let timeout = left + Duration::from_secs(10);
-            Ok(Ok(self
-                .guest
-                .call::<GuestTerminal>(&request, timeout)
-                .await))
+            Ok(self.dispatch(input, left).await)
         };
         let reply = tokio::select! {
             biased;
@@ -260,9 +275,9 @@ impl State {
         };
         let reply = match reply {
             Ok(reply) => reply,
-            Err(failures) => {
+            Err(refused) => {
                 span.record("vm_runner.exec.outcome", "not-executed");
-                return Ok(failures.into());
+                return Ok(Terminal::NotExecuted(refused));
             }
         };
         match reply {
@@ -310,7 +325,7 @@ impl Api {
         let push = Push::decode(request.headers()).map_err(poem::error::BadRequest)?;
         let logins = match state.sites.brought(request) {
             Ok(logins) => logins,
-            Err(failures) => return Ok(Json(failures.into())),
+            Err(failures) => return Ok(Json(Terminal::NotExecuted(failures.into()))),
         };
         if let Some(push) = push {
             state.logins.keep(push);
@@ -342,11 +357,21 @@ pub(super) async fn endpoint(
     crate::TracedRequests,
     Arc<State>,
 )> {
-    configured_endpoint(auth, controller_subject, guest, logins, Sites::default()).await
+    let sites = Sites::default();
+    configured_endpoint(
+        auth,
+        controller_subject,
+        tests::SESSION.into(),
+        guest,
+        logins,
+        sites,
+    )
+    .await
 }
 pub(super) async fn configured_endpoint(
     mut auth: Auth,
     controller_subject: String,
+    session: String,
     guest: Arc<Guest>,
     logins: Logins,
     sites: Sites,
@@ -376,13 +401,19 @@ pub(super) async fn configured_endpoint(
     )
     .data(Arc::clone(&state))
     .boxed();
-    let (endpoint, requests) = crate::traced(Authorized { endpoint, auth }, 16);
+    let authorized = Authorized {
+        endpoint,
+        auth,
+        session,
+    };
+    let (endpoint, requests) = crate::traced(authorized, 16);
     Ok((endpoint, requests, state))
 }
 
 struct Authorized {
     endpoint: poem::endpoint::BoxEndpoint<'static, poem::Response>,
     auth: Authenticator,
+    session: String,
 }
 impl Endpoint for Authorized {
     type Output = poem::Response;
@@ -398,6 +429,11 @@ impl Endpoint for Authorized {
                     .with_status(StatusCode::UNAUTHORIZED)
                     .into_response(),
                 ));
+            }
+            // Every jail takes the controller's token, and a dead pod's address may be another's by now.
+            if req.header(preconditions::SESSION) != Some(&self.session) {
+                tracing::Span::current().record("vm_runner.auth.reason", "another_session");
+                return Ok(Some(StatusCode::MISDIRECTED_REQUEST.into_response()));
             }
             if req.method() == poem::http::Method::POST {
                 // Reserve space for the C6 op/env/cwd envelope added to the C4 request.

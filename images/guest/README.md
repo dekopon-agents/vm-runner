@@ -81,8 +81,9 @@ The Guest image workflow builds both architectures on PRs without publishing. It
 `KVM PR guest` job requires hosted `/dev/kvm` and boots the amd64 artifact against a
 local fake. It also checks upgrades from the PR guest and the published 0.11.0 guest.
 The regular `kvm` workflow still boots a pinned release.
-An owner-pushed annotated `guest-v*` tag on main additionally publishes
-`ghcr.io/dekopon-agents/vm-runner-guest:v*`. Each platform manifest has two
+[Release guest from main](../../README.md#release-builds) tags the selected source
+as `guest-vX.Y.Z`. That tag alone sets the version of
+`ghcr.io/dekopon-agents/vm-runner-guest:vX.Y.Z`. Each platform manifest has two
 annotated layers (zstd ext4 and kernel); the OCI index advertises both platforms
 and is provenance-attested. Profiles must use its digest, not its tag.
 
@@ -111,8 +112,8 @@ Use these checks when validating a particular site.
   browser stays signed in on a [kept disk](../../README.md#kept-disks).
   Do not import desktop passwords, cookies, tokens or keychain material. A human
   verification requirement needs an owner interaction path, not a CAPTCHA solver.
-- Publish only an owner-authorized version, then review the deployment digest
-  change and verify a new authorized test session. Source, image publication,
+- Review the deployment digest against the guest release notes and verify
+  a new authorized test session. Source, image publication,
   deployed pin and successful site access are different claims.
 
 ## Small offline toolkit

@@ -29,27 +29,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify annotated tag at main HEAD
-        id: tag
-        run: |
-          set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
-          git fetch --no-tags origin main:refs/remotes/origin/main
-          git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
-          [[ "$(git cat-file -t "refs/tags/$tag")" == tag ]]
-          [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$GITHUB_SHA" ]]
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          [[ "$(git rev-parse origin/main)" == "$GITHUB_SHA" ]]
-          version=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "vm-runner") | .version')
-          [[ "$tag" == "v$version" ]]
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Wait for CI check runs at the release SHA
+      - name: Verify the annotated tag and wait for CI on its source
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 ci/verify_release_ci.py
+      - name: Match the tag to the runner package
+        id: tag
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "vm-runner") | .version')
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
     needs: verify
@@ -143,6 +134,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Find the last published runner
+        id: notes
+        run: python3 ci/release_notes.py
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: digest-*
@@ -177,9 +174,13 @@ jobs:
           subject-name: ghcr.io/dekopon-agents/vm-runner
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
-      - name: Publish binaries and checksums
+      - name: Publish binaries, checksums and the image digest
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+          PREVIOUS: ${{ steps.notes.outputs.previous }}
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c ./*.sha256)
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
-            --generate-notes dist/*
+            --generate-notes --notes-start-tag "$PREVIOUS" \
+            --notes "$(printf '## Container images\n\n- %s:%s@%s' "$IMAGE" "$VERSION" "$DIGEST")" dist/*

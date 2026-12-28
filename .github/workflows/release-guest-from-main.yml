@@ -1,0 +1,34 @@
+name: Release guest from main
+run-name: ${{ inputs.publish_commit && 'publish' || 'preview' }} ${{ inputs.version }} from ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full source commit on main
+        type: string
+        required: true
+      version:
+        description: X.Y.Z
+        type: string
+        required: true
+      publish_commit:
+        description: Commit from release-preview (leave empty to preview)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    uses: dekopon-agents/provider-workflows/.github/workflows/release-from-main.yml@main
+    with:
+      sha: ${{ inputs.sha }}
+      version: ${{ inputs.version }}
+      publish_commit: ${{ inputs.publish_commit }}
+      package: "-"
+      tag_prefix: guest-v
+    secrets:
+      DEKOPON_RELEASE_APP_ID: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
+      DEKOPON_RELEASE_APP_KEY: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}

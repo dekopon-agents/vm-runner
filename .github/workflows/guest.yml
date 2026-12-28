@@ -21,26 +21,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      - name: Require annotated tag on main and successful CI
+          persist-credentials: false
+      - name: Verify the annotated tag and wait for CI on its source
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          git fetch --force origin "+$GITHUB_REF:$GITHUB_REF"
-          test "$(git cat-file -t "$GITHUB_REF")" = tag
-          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$(git rev-parse origin/main)"
-          for ((attempt=0; attempt<60; attempt++)); do
-            suites=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" \
-              --jq '.workflow_runs[].check_suite_id' | jq -s .)
-            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100&filter=latest" \
-              --jq '.check_runs[]' | jq -s --argjson suites "$suites" \
-              '[.[] | select(.app.slug == "github-actions" and (.check_suite.id as $id | $suites | index($id)))]')
-            if jq -e 'length > 0 and all(.status == "completed" and (.conclusion == "success" or .conclusion == "skipped"))' <<< "$runs"; then
-              exit 0
-            fi
-            jq '.[] | {name,status,conclusion}' <<< "$runs"
-            sleep 20
-          done
-          exit 1
+        run: python3 ci/verify_release_ci.py
 
   build:
     needs: verify
@@ -116,7 +101,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: read
+      contents: write
       packages: write
       id-token: write
       attestations: write
@@ -124,6 +109,9 @@ jobs:
       REPOSITORY: ghcr.io/dekopon-agents/vm-runner-guest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: oras-project/setup-oras@931fc544afc94506508c2dadf2679cb0ae65b964
         with:
           version: 1.3.4
@@ -149,10 +137,33 @@ jobs:
           oras manifest index create "$REPOSITORY:$version" "${digests[@]}" \
             --annotation org.dekopon.vm-runner.guest.rootfs=rootfs.ext4 \
             --annotation org.dekopon.vm-runner.guest.kernel=vmlinux
-          echo "digest=$(oras resolve "$REPOSITORY:$version")" >> "$GITHUB_OUTPUT"
+          digest=$(oras resolve "$REPOSITORY:$version")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@9d57eef8c06cd9d6b433effeeb7a6a77b3ff94ad
         with:
           subject-name: ghcr.io/dekopon-agents/vm-runner-guest
           subject-digest: ${{ steps.publish.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
+      - name: Publish the guest digest and changed files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.publish.outputs.version }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          previous=$(git tag --merged HEAD --sort=-version:refname --list 'guest-v*' |
+            awk -v tag="$GITHUB_REF_NAME" '$0 == tag { seen = 1; next }
+              seen && /^guest-v[0-9]+\.[0-9]+\.[0-9]+$/ { print; exit }')
+          if [[ -z "$previous" ]]; then
+            echo "No previous guest tag found for $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          printf '## Container images\n\n- %s:%s@%s\n\n' "$REPOSITORY" "$VERSION" "$DIGEST" > notes.md
+          printf '## Guest files changed since %s\n\n' "$previous" >> notes.md
+          git diff --name-only --no-renames "$previous" HEAD -- images/guest src/bin/vm-guest-agent.rs \
+            src/guest.rs src/guest | sed 's/^/- /' >> notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --latest=false --notes-file notes.md

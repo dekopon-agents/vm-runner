@@ -56,3 +56,17 @@ Artifacts contain process logs, public CA certificates, generated config and
 asserted search evidence; header files are removed after each proxy invocation.
 CI prints evidence and service/process logs, then removes its Quickwit container;
 GitHub owns cleanup of the OpenObserve service.
+
+## Release checks
+
+`release-from-main.yml` (runner) and `release-guest-from-main.yml` (guest) call the shared
+`release-from-main.yml` for [preview and publication](../README.md#release-builds).
+The run name includes `preview` or `publish`, the version and the full source SHA.
+
+On a tag push, `release.yml` and `guest.yml` use `verify_release_ci.py` to check that the
+annotated tag, event SHA and checkout agree. A commit reachable from `origin/main` uses its
+own CI results, even after the branch advances. A release commit outside that history must
+have one parent on `main`. It can update only `CHANGELOG.md` and the runner version in
+`Cargo.toml`, `Cargo.lock` and `openapi.yaml`. In that case the parent supplies the CI results.
+Both workflows wait up to 20 minutes for the selected commit's `ci.yml` checks.
+The runner tag must also match the package version.

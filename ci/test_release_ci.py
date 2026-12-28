@@ -1,4 +1,7 @@
 import unittest
+from contextlib import chdir
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import verify_release_ci as release
@@ -7,6 +10,94 @@ import verify_release_ci as release
 def check(name="test", status="completed", conclusion="success", suite=1, app="github-actions"):
     return dict(name=name, status=status, conclusion=conclusion,
                 check_suite={"id": suite}, app={"slug": app})
+
+
+def versions(version):
+    package = f'name = "vm-runner"\nversion = "{version}"\n'
+    return {"Cargo.toml": "[package]\n" + package, "Cargo.lock": "[[package]]\n" + package,
+            "openapi.yaml": f"info:\n  version: {version}\n"}
+
+
+class ReleaseSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
+        release.git("init", "-q", "-b", "main")
+        release.git("config", "user.name", "test")
+        release.git("config", "user.email", "test@example.com")
+        release.git("remote", "add", "origin", ".")
+        self.base = self.commit({"src.rs": "original", **versions("1.2.2")})
+        self.tip = self.commit({"README.md": "new"})
+
+    def commit(self, files, *parents):
+        for name, text in files.items():
+            Path(name).write_text(text)
+        release.git("add", ".")
+        if parents:
+            args = [arg for parent in parents for arg in ("-p", parent)]
+            return release.git("commit-tree", release.git("write-tree"), *args, "-m", "release")
+        release.git("commit", "-qm", "source")
+        return release.git("rev-parse", "HEAD")
+
+    def verify(self, sha, tag="v1.2.3", *, lightweight=False):
+        release.git("checkout", "-q", "--detach", sha)
+        if lightweight:
+            release.git("tag", tag)
+        else:
+            release.git("tag", "-a", tag, "-m", tag)
+        release.verify_release("owner/repo", tag, sha)
+
+    def test_a_green_main_commit_passes_at_the_tip_and_after_main_advances(self):
+        with patch.object(release, "ci_checks", return_value=[check()]) as checks:
+            self.verify(self.tip)
+            checks.assert_called_once_with("owner/repo", self.tip)
+            checks.reset_mock()
+            self.verify(self.base, "guest-v2.0.0")
+            checks.assert_called_once_with("owner/repo", self.base)
+
+    def test_a_release_commit_uses_its_green_parent_on_main(self):
+        sha = self.commit({**versions("1.2.3"), "CHANGELOG.md": "notes"}, self.tip)
+        with patch.object(release, "ci_checks", return_value=[check()]) as checks:
+            self.verify(sha)
+        checks.assert_called_once_with("owner/repo", self.tip)
+
+    def test_a_release_cannot_change_source_files(self):
+        with self.assertRaisesRegex(SystemExit, "unexpected files: src.rs"):
+            self.verify(self.commit({"src.rs": "changed"}, self.tip))
+
+    def test_a_version_bump_cannot_also_change_dependencies(self):
+        files = versions("1.2.3")
+        files["Cargo.toml"] += '\n[dependencies]\nexample = "2"\n'
+        with self.assertRaisesRegex(SystemExit, "only set the vm-runner version to 1.2.3 in Cargo.toml"):
+            self.verify(self.commit(files, self.tip))
+
+    def test_a_release_cannot_use_a_parent_outside_main(self):
+        parent = self.commit({"src.rs": "changed"}, self.tip)
+        with self.assertRaisesRegex(SystemExit, f"parent {parent} is not on main"):
+            self.verify(self.commit(versions("1.2.3"), parent))
+
+    def test_a_release_cannot_have_two_parents(self):
+        with self.assertRaisesRegex(SystemExit, "exactly one parent"):
+            self.verify(self.commit(versions("1.2.3"), self.tip, self.base))
+
+    def test_a_release_is_refused_when_its_parents_ci_failed(self):
+        with patch.object(release, "ci_checks", return_value=[check(conclusion="failure")]), \
+                patch.object(release.time, "monotonic", side_effect=[0, 1200]), \
+                self.assertRaisesRegex(SystemExit, f"CI did not pass for {self.tip}"):
+            self.verify(self.commit(versions("1.2.3"), self.tip))
+
+    def test_a_lightweight_tag_cannot_release_a_main_commit(self):
+        with self.assertRaisesRegex(SystemExit, "must be an annotated tag"):
+            self.verify(self.tip, lightweight=True)
+
+    def test_a_moved_tag_cannot_release_the_event_commit(self):
+        release.git("tag", "-a", "guest-v2.0.0", self.base, "-m", "guest")
+        with self.assertRaisesRegex(SystemExit, f"must both point to {self.tip}"):
+            release.verify_release("owner/repo", "guest-v2.0.0", self.tip)
+
+    def test_both_release_lines_require_a_bare_three_part_version(self):
+        for tag in ("guest-vlatest", "guest-v01.2.3", "v1.2", "v1.2.3-rc"):
+            with self.subTest(tag=tag), self.assertRaisesRegex(SystemExit, "Invalid release tag"):
+                release.verify_release("owner/repo", tag, self.tip)
 
 
 class ReleaseCiTests(unittest.TestCase):

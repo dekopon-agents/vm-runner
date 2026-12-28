@@ -162,7 +162,10 @@ async fn answer(
 }
 impl MadeUp {
     pub(crate) async fn new() -> Self {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        Self::for_hosts(vec!["localhost".into()]).await
+    }
+    pub(crate) async fn for_hosts(hosts: Vec<String>) -> Self {
+        let cert = rcgen::generate_simple_self_signed(hosts).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

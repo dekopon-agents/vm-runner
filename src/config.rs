@@ -155,7 +155,16 @@ enum Browser {
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Egress {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub resolve_as: Option<String>,
     pub allow: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "one_site_of"
+    )]
+    pub one_site_of: Option<String>,
     #[serde(default)]
     pub allow_private: Vec<ipnet::IpNet>,
     #[serde(default = "egress_idle")]
@@ -166,6 +175,9 @@ pub(crate) struct Egress {
     pub max_connections: NonZeroU32,
     #[serde(rename = "dns")]
     _dns: Dns,
+}
+fn one_site_of<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(|name| Some(name.to_ascii_lowercase()))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AllowScheme {
@@ -515,6 +527,10 @@ pub enum Conflict {
         "egress allow entry in profile {0} must be http://host[:port] or https://host[:port]: {1}"
     )]
     EgressAllow(String, String),
+    #[error("profiles.{0}.egress.oneSiteOf must be a plain domain such as previews.example.com")]
+    SiteDomain(String),
+    #[error("profiles.{0}.egress.oneSiteOf requires a precondition with signIn")]
+    SiteLogin(String),
     #[error(
         "idleSeconds and maxSeconds must be from 60 to 2147483647, with idleSeconds <= maxSeconds: {0}"
     )]
@@ -693,6 +709,18 @@ impl Config {
             if profile.egress.allow.is_empty() {
                 errors.push(Conflict::EmptyAllow(name.clone()));
             }
+            if let Some(domain) = &profile.egress.one_site_of {
+                if !domain.contains('.')
+                    || domain.ends_with('.')
+                    || domain.contains('_')
+                    || tokio_rustls::rustls::pki_types::DnsName::try_from(domain.as_str()).is_err()
+                {
+                    errors.push(Conflict::SiteDomain(name.clone()));
+                }
+                if profile.preconditions.is_empty() {
+                    errors.push(Conflict::SiteLogin(name.clone()));
+                }
+            }
             for entry in &profile.egress.allow {
                 if allow_entry(entry).is_none() {
                     errors.push(Conflict::EgressAllow(name.clone(), entry.clone()));
@@ -760,5 +788,57 @@ fn a_login_without_a_usable_sign_in_path_and_cookie_is_refused_at_load_and_both_
     for bad in ["''", "_site_session=", "'a;b'", "'a b'"] {
         let given = format!(", signIn: /in, cookie: {bad}");
         assert_eq!(messages(&given), std::slice::from_ref(&cookie), "{bad}");
+    }
+}
+
+#[test]
+fn one_site_of_requires_a_plain_domain_and_a_declared_sign_in_together() {
+    let profile = |domain: &str, preconditions: &str| {
+        let yaml = include_str!("../examples/vm-runner.yaml").replace(
+            "    egress:",
+            &format!(
+                "    preconditions: {{{preconditions}}}\n    egress:\n      oneSiteOf: {domain}"
+            ),
+        );
+        serde_yaml_ng::from_str::<Config>(&yaml).unwrap()
+    };
+    let login = "site: {kind: jwt, signIn: /in, cookie: session}";
+    let valid = profile("Previews.Example.com", login);
+    assert!(valid.conflicts().is_empty());
+    let serialized = serde_json::to_value(&valid.profiles.0[0].1).unwrap();
+    assert_eq!(serialized["egress"]["oneSiteOf"], "previews.example.com");
+    let missing = Conflict::SiteLogin("travel".into());
+    assert_eq!(profile("previews.example.com", "").conflicts(), [missing]);
+    assert!(matches!(
+        profile("previews.example.com", "site: {kind: jwt, cookie: session}")
+            .conflicts()
+            .as_slice(),
+        [Conflict::Precondition(_, _, suffix)] if suffix.starts_with(".signIn:")
+    ));
+    for invalid in [
+        "''",
+        "null",
+        "https://example.com",
+        "'*.example.com'",
+        "example.com:443",
+        "example.com/path",
+        "example",
+        "example..com",
+        "example.com.",
+        "-bad.example.com",
+        "bad-.example.com",
+        "a_b.example.com",
+        "127.0.0.1",
+        "'[::1]'",
+        &format!("{}.example.com", "a".repeat(64)),
+    ] {
+        assert_eq!(
+            profile(invalid, "").conflicts(),
+            [
+                Conflict::SiteDomain("travel".into()),
+                Conflict::SiteLogin("travel".into())
+            ],
+            "{invalid}"
+        );
     }
 }

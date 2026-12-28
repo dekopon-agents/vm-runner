@@ -503,10 +503,16 @@ local launcher metadata, not guest-provided identity. Replace the example sessio
 Trust the newly written `ca.pem` in the guest and configure its explicit HTTP proxy. Restarting
 rotates the CA; its private key stays in memory. Upstream TLS uses WebPKI roots.
 
+The only credentials the jail's proxy adds are a [pushed login](#logins-the-guest-never-sees)
+and a held [session cookie](#signing-a-vm-in-to-a-site). Standalone `vm-runnerd egress` takes no VM
+commands on either `--listen` or `--gateway`, so it receives no logins and can never select
+a site under `egress.oneSiteOf`. In the [preview example](#when-a-preview-returns-nxdomain),
+CONNECT to `pr-1.previews.example.com:443` gets HTTP 403 and gateway DNS returns NXDOMAIN
+even though `allow` matches.
+
 HTTP/1.1 and TLS-in-CONNECT are inspected; unsupported protocols fail closed. Each inner Host
 must agree with CONNECT and TLS SNI, and every forwarded request loses W3C trace headers.
-The only credentials the proxy adds are a [pushed login](#logins-the-guest-never-sees) and a held
-[session cookie](#signing-a-vm-in-to-a-site), and there is no HTTP/2. An HTTP/1.1 `GET` carrying `Upgrade: websocket` and a
+There is no HTTP/2. An HTTP/1.1 `GET` carrying `Upgrade: websocket` and a
 `Connection: upgrade` token keeps its `Upgrade`, `Connection` and `Sec-WebSocket-*` headers on
 the request and on the upstream's 101, under the same destination and allow-list checks; the
 model route never upgrades, and any other 101 is a 502. After a 101 the proxy splices the two
@@ -677,14 +683,35 @@ firewall; this command does not configure networking.
 
 The DNS stub never queries upstream: allowed A names receive the gateway address (TTL 30),
 allowed AAAA names receive NOERROR with no answers, and disallowed names or other types receive
-NXDOMAIN. Each question emits `egress.dns` with its ASCII name, type and final decision;
-malformed queries and frames emit `refused:protocol`, and QR=1 packets are never answered.
+NXDOMAIN. For `oneSiteOf`, see [When a preview returns NXDOMAIN](#when-a-preview-returns-nxdomain).
+The DEBUG span `egress.dns` records the question's ASCII name, type and final decision.
+Malformed queries and frames emit `refused:protocol`, and QR=1 packets are never answered.
 UDP replies are limited to 512 bytes; per-datagram I/O failures do not stop the stub.
 DNS only answers usable peer addresses in the gateway's /30 (tests supply an explicit loopback
 peer set); port-zero datagrams are dropped. Unspecified, broadcast, multicast and loopback
 `--gateway` values are rejected alongside all configuration conflicts. TCP DNS has a 10-second
 idle timeout and shares the connection cap and maximum lifetime with HTTP/TLS. Both gateway HTTP ports use the same fail-closed classifier and upstream address
 policy as the explicit proxy; origin-form HTTP uses Host, and TLS uses SNI checked against Host.
+
+### When a preview returns NXDOMAIN
+
+Take a profile with `egress.oneSiteOf: previews.example.com` and an `egress.allow` entry of
+`https://*.previews.example.com`. Both lookups below return NXDOMAIN with
+`egress.decision` set to `refused:site` on the `egress.dns` span. To tell them apart, find the
+`egress.refused` log by `dns.question.name` and read `egress.refused.reason`. This log remains
+available at `drip` even when the DEBUG span is absent.
+
+- Looking up `pr-1.previews.example.com` before sign-in gives
+  `Sign in to a site under previews.example.com first.` [Sign the VM in](#signing-a-vm-in-to-a-site)
+  to `https://pr-1.previews.example.com` with its next command. Standalone `vm-runnerd egress`
+  always stays in this state because it takes no commands.
+- Looking up `pr-2.previews.example.com` after selecting `pr-1` gives
+  `This VM is on pr-1.previews.example.com. Start a new VM for another site.`
+  The first verified login in the family selects the site before the POST, even if the
+  POST fails. Use the current VM for `pr-1` or start a new VM and sign it in to `pr-2`.
+
+For `pr-1` and its subdomains, DNS still checks the host against `allow`. Requests and
+logins must match the scheme, host and port.
 
 ## Model route (`jails.models`)
 

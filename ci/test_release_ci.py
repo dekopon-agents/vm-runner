@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import release_notes
 import verify_release_ci as release
 
 
@@ -98,6 +99,35 @@ class ReleaseSourceTests(unittest.TestCase):
         for tag in ("guest-vlatest", "guest-v01.2.3", "v1.2", "v1.2.3-rc"):
             with self.subTest(tag=tag), self.assertRaisesRegex(SystemExit, "Invalid release tag"):
                 release.verify_release("owner/repo", tag, self.tip)
+
+    def test_guest_notes_include_changes_from_an_unpublished_tag(self):
+        release.git("tag", "guest-v0.11.0")
+        Path("images/guest").mkdir(parents=True)
+        Path("src").mkdir()
+        self.commit({"images/guest/build.sh": "new", "src/files.rs": "new", "Cargo.lock": "new"})
+        release.git("tag", "guest-v0.11.1")
+        self.commit({"README.md": "unrelated"})
+        release.git("tag", "guest-v0.11.2")
+        with patch.object(release_notes, "api_pages", return_value=[
+            [{"tag_name": "v1.0.0", "draft": False, "published_at": "2026-03-01T00:00:00Z"},
+             {"tag_name": "guest-v0.11.1", "draft": True, "published_at": None}],
+        ]):
+            previous = release_notes.previous_release("owner/repo", "guest-v0.11.2")
+        self.assertEqual(release_notes.guest_changes(previous),
+                         "## Guest files changed since guest-v0.11.0\n\n"
+                         "- Cargo.lock\n- images/guest/build.sh\n- src/files.rs\n")
+
+    def test_each_image_uses_its_last_publication_across_release_pages(self):
+        with patch.object(release_notes, "api_pages", return_value=[
+            [{"tag_name": "guest-v1.2.0", "draft": False, "published_at": "2026-01-01T00:00:00Z"},
+             {"tag_name": "v2.0.0", "draft": False, "published_at": "2026-03-01T00:00:00Z"}],
+            [{"tag_name": "guest-v1.3.0", "draft": False, "published_at": "2026-02-01T00:00:00Z"}],
+        ]):
+            self.assertEqual(release_notes.previous_release("owner/repo", "guest-v1.4.0"), "guest-v1.3.0")
+            self.assertEqual(release_notes.previous_release("owner/repo", "v2.0.1"), "v2.0.0")
+            for tag in ("guest-v1.3.0", "v2.0.0"):
+                with self.assertRaisesRegex(SystemExit, f"A release already exists for {tag}"):
+                    release_notes.previous_release("owner/repo", tag)
 
 
 class ReleaseCiTests(unittest.TestCase):

@@ -134,6 +134,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Find the last published runner
+        id: notes
+        run: python3 ci/release_notes.py
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: digest-*
@@ -171,8 +177,10 @@ jobs:
       - name: Publish binaries, checksums and the image digest
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
+          PREVIOUS: ${{ steps.notes.outputs.previous }}
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c ./*.sha256)
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
-            --generate-notes --notes "$(printf '## Container images\n\n- %s:%s@%s' "$IMAGE" "$VERSION" "$DIGEST")" dist/*
+            --generate-notes --notes-start-tag "$PREVIOUS" \
+            --notes "$(printf '## Container images\n\n- %s:%s@%s' "$IMAGE" "$VERSION" "$DIGEST")" dist/*

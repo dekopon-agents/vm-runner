@@ -70,3 +70,8 @@ have one parent on `main`. It can update only `CHANGELOG.md` and the runner vers
 `Cargo.toml`, `Cargo.lock` and `openapi.yaml`. In that case the parent supplies the CI results.
 Both workflows wait up to 20 minutes for the selected commit's `ci.yml` checks.
 The runner tag must also match the package version.
+
+Before tagging an image, `release_notes.py` checks GitHub releases for that image. It stops
+if the tag already has a release and uses the most recently published release for the notes.
+Drafts and tags left by failed builds do not advance the comparison. The first guest comparison
+starts at `guest-v0.11.0`, the last guest published before guest releases had GitHub notes.

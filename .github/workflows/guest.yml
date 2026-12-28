@@ -98,6 +98,7 @@ jobs:
   publish:
     needs: [verify, build]
     if: startsWith(github.ref, 'refs/tags/guest-v')
+    concurrency: guest-release
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -112,6 +113,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: List changes since the last published guest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release_notes.py
       - uses: oras-project/setup-oras@931fc544afc94506508c2dadf2679cb0ae65b964
         with:
           version: 1.3.4
@@ -154,16 +159,7 @@ jobs:
           DIGEST: ${{ steps.publish.outputs.digest }}
         run: |
           set -euo pipefail
-          previous=$(git tag --merged HEAD --sort=-version:refname --list 'guest-v*' |
-            awk -v tag="$GITHUB_REF_NAME" '$0 == tag { seen = 1; next }
-              seen && /^guest-v[0-9]+\.[0-9]+\.[0-9]+$/ { print; exit }')
-          if [[ -z "$previous" ]]; then
-            echo "No previous guest tag found for $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
           printf '## Container images\n\n- %s:%s@%s\n\n' "$REPOSITORY" "$VERSION" "$DIGEST" > notes.md
-          printf '## Guest files changed since %s\n\n' "$previous" >> notes.md
-          git diff --name-only --no-renames "$previous" HEAD -- images/guest src/bin/vm-guest-agent.rs \
-            src/guest.rs src/guest | sed 's/^/- /' >> notes.md
+          cat guest-changes.md >> notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
             --latest=false --notes-file notes.md

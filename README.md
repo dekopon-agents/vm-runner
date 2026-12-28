@@ -675,11 +675,12 @@ The Dockerfile takes a prebuilt `vm-runnerd` in its build context, uses digest-p
 trixie-slim with CA certificates, and defaults to uid/gid 1000; no compiler is included.
 
 The release job picks independent versions for the runner and guest. Neither needs a version PR.
+Choose a source on `main` that contains these workflows. GitHub runs the tag build from that source.
 Run **Release runner from main** or **Release guest from main** on `main` twice.
 
 1. Supply the full source commit as `sha` and a bare `X.Y.Z` as `version`. Leave `publish_commit`
-   empty. Check `source`, `version` and the previous version of that image in the `release-preview`
-   artifact. The preview publishes nothing.
+   empty. Check `source` and `version` in the `release-preview` artifact. Its `previous` field
+   gives the version of the latest matching tag. The preview publishes nothing.
 2. Repeat those inputs with the preview's `commit` as `publish_commit`. The release App pushes
    an annotated tag only if the commit matches. The runner's `vX.Y.Z` tags a new commit with
    updated Cargo and OpenAPI versions, leaving `main` unchanged. The guest's `guest-vX.Y.Z`
@@ -689,7 +690,8 @@ After [source CI passes](ci/README.md#release-checks), each GitHub release lists
 multi-architecture index under **Container images**. The runner publishes
 `ghcr.io/dekopon-agents/vm-runner:X.Y.Z` with binaries and checksums. The guest publishes
 `ghcr.io/dekopon-agents/vm-runner-guest:vX.Y.Z` and lists the guest files changed since the
-previous guest tag. Pin images by the digest in those notes.
+last published guest, including changes from builds that failed after tagging.
+Pin images by the digest in those notes.
 
 ## Gateway egress
 

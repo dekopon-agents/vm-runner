@@ -163,7 +163,13 @@ async fn network(work: &Path) -> Result<()> {
     .await
 }
 
-fn vm_config(image: &Path, work: &Path, scratch: &Path, shape: &Shape) -> serde_json::Value {
+fn vm_config(
+    image: &Path,
+    digest: &str,
+    work: &Path,
+    scratch: &Path,
+    shape: &Shape,
+) -> serde_json::Value {
     let limiter = |bytes_per_second: u64| json!({"bandwidth": {"size": bytes_per_second, "refill_time": 1000}});
     let net = limiter(u64::from(shape.net_mbps.get()) * 1_000_000 / 8);
     let drives = [
@@ -172,7 +178,7 @@ fn vm_config(image: &Path, work: &Path, scratch: &Path, shape: &Shape) -> serde_
         json!({"drive_id": "scratch", "path_on_host": scratch, "is_root_device": false, "is_read_only": false, "rate_limiter": limiter(u64::from(shape.disk_mbps.get()) * 1_000_000)}),
     ];
     json!({
-        "boot-source": {"kernel_image_path": image.join("vmlinux"), "boot_args": "console=ttyS0 reboot=k panic=1 init=/sbin/vm-init ro"},
+        "boot-source": {"kernel_image_path": image.join("vmlinux"), "boot_args": format!("console=ttyS0 reboot=k panic=1 init=/sbin/vm-init ro VM_RUNNER_IMAGE={digest}")},
         "drives": drives,
         "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "tap0", "rx_rate_limiter": net, "tx_rate_limiter": net}],
         "vsock": {"guest_cid": 3, "uds_path": work.join("guest.sock")},
@@ -244,6 +250,7 @@ async fn firecracker_exit(status: std::process::ExitStatus, work: &Path) -> Erro
 }
 async fn launch(
     image: &Path,
+    digest: &str,
     work: &Path,
     shape: &Shape,
     pem: &str,
@@ -262,7 +269,7 @@ async fn launch(
         let config = work.join("vm.json");
         shared_file(
             &config,
-            &serde_json::to_vec(&vm_config(image, work, &scratch, shape))?,
+            &serde_json::to_vec(&vm_config(image, digest, work, &scratch, shape))?,
         )
         .await?;
         // Kubernetes mounts a separately bounded emptyDir here; direct jail runs create it.
@@ -433,7 +440,7 @@ pub async fn run(
                 })
             });
             let child = tokio::select! {
-                child = launch(&image, &work, &shape, &pem, drive.as_ref()) => child?,
+                child = launch(&image, crate::config::digest(&selected.image), &work, &shape, &pem, drive.as_ref()) => child?,
                 _ = &mut shutdown => return Ok(()),
             };
             let pid = child.id();
@@ -728,6 +735,7 @@ mod tests {
         .unwrap();
         let value = vm_config(
             Path::new("/images/test"),
+            &"a".repeat(64),
             Path::new("/run/vm-runner"),
             Path::new("/drive/scratch.ext4"),
             &shape,
@@ -755,6 +763,7 @@ mod tests {
             serde_json::from_value(json!({"vcpus":2,"memoryMiB":1024,"diskMiB":4096})).unwrap();
         let value = vm_config(
             Path::new("/images/test"),
+            &"a".repeat(64),
             Path::new("/run/vm-runner"),
             Path::new("/drive/scratch.ext4"),
             &shape,
@@ -778,7 +787,10 @@ mod tests {
         assert_eq!(value["vsock"]["uds_path"], "/run/vm-runner/guest.sock");
         assert_eq!(
             value["boot-source"]["boot_args"],
-            "console=ttyS0 reboot=k panic=1 init=/sbin/vm-init ro"
+            format!(
+                "console=ttyS0 reboot=k panic=1 init=/sbin/vm-init ro VM_RUNNER_IMAGE={}",
+                "a".repeat(64)
+            )
         );
     }
 }

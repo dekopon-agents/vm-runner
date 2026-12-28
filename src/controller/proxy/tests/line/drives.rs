@@ -396,7 +396,7 @@ async fn a_start_that_cannot_get_enough_room_deletes_nobodys_disk() {
 }
 
 #[tokio::test]
-async fn a_disk_of_another_image_stays_when_its_replacement_finds_no_room() {
+async fn a_disk_of_another_image_needs_no_room_to_start() {
     let s = keeping(DISK_GIB).await;
     s.run(VM).await;
     s.stopped(VM).await;
@@ -409,8 +409,7 @@ async fn a_disk_of_another_image_stays_when_its_replacement_finds_no_room() {
     std::fs::create_dir(s.root().join("0".repeat(64))).unwrap();
 
     let vm = s.f.controller.claim(SUBJECT, VM, Use::Command).unwrap();
-    let refused = s.f.controller.attach(&vm.key);
-    assert!(matches!(refused, Err(Error::Quota(_))));
+    s.f.controller.attach(&vm.key).unwrap();
     assert!(disk.exists());
     assert_eq!(s.drives().len(), 2);
     drop(vm);
@@ -734,13 +733,15 @@ async fn an_end_the_caller_did_not_ask_for_keeps_the_disk() {
 }
 
 #[tokio::test]
-async fn a_disk_goes_once_its_profile_has_another_image_and_no_vm_is_on_it() {
+async fn a_changed_image_keeps_both_a_stopped_disk_and_one_still_in_use() {
     let mut s = keeping(40).await;
     s.run(VM).await;
     s.run("travel.stopped").await;
     s.stopped("travel.stopped").await;
     s.run("big.stopped").await;
     s.stopped("big.stopped").await;
+    let running = s.write(VM);
+    let stopped = s.write("travel.stopped");
     let mut big = None;
     s.restart_with(|config| {
         config.profiles.0[0].1.image = format!("moved/guest@sha256:{}", "0".repeat(64));
@@ -757,11 +758,18 @@ async fn a_disk_goes_once_its_profile_has_another_image_and_no_vm_is_on_it() {
         config.profiles.0.extend(big);
     })
     .await;
-    assert!(!s.drive(SUBJECT, "travel.stopped").exists());
-    assert_eq!(s.stopped_names().await, ["stopped"]);
-    assert!(s.drive(SUBJECT, VM).exists(), "its VM still runs");
+    assert_eq!(s.stopped_names().await, ["stopped", "stopped"]);
     s.stopped(VM).await;
-    assert!(!s.drive(SUBJECT, VM).exists());
+    for vm in [VM, "travel.stopped"] {
+        s.run(vm).await;
+    }
+    assert!(running.exists());
+    assert!(stopped.exists());
+    answer(s.close(VM))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    assert!(!running.exists());
+    assert!(stopped.exists());
     s.stop().await;
 }
 
@@ -777,6 +785,7 @@ async fn a_drive_keeps_the_size_it_was_made_with() {
     s.run(VM).await;
     s.stopped(VM).await;
     s.restart_with(|config| {
+        config.profiles.0[0].1.image = format!("guest@sha256:{}", "c".repeat(64));
         config.shapes.0[0].1.disk = std::num::NonZeroU32::new(8192).unwrap();
     })
     .await;
@@ -804,8 +813,16 @@ async fn copying_out_starts_a_stopped_vm_unless_it_needs_a_login() {
     refused(&s, StatusCode::NOT_FOUND, "not_running").await;
     s.run(VM).await;
     s.stopped(VM).await;
+    let original = s.write(VM);
+    for digest in ["c", "d"] {
+        s.restart_with(|config| {
+            config.profiles.0[0].1.image = format!("guest@sha256:{}", digest.repeat(64));
+        })
+        .await;
+    }
     s.gate.add_permits(1);
     let copied = answer(s.get(VM)).await;
+    assert!(original.exists());
     copied.assert_status_is_ok();
     copied.assert_text("abcdef").await;
     assert_eq!(s.pods_made().len(), 2);

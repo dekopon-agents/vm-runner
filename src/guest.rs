@@ -113,7 +113,7 @@ struct Executed {
 struct Guest {
     home: PathBuf,
     identity: Option<(u32, u32)>,
-    exec: Mutex<()>,
+    exec: Mutex<Option<PathBuf>>,
     copies: files::Worker,
 }
 
@@ -123,7 +123,7 @@ pub async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), Er
         .get_or_init(|| Guest {
             home: "/home/jail".into(),
             identity: Some((1000, 1000)),
-            exec: Mutex::new(()),
+            exec: Mutex::new(std::env::var_os("VM_RUNNER_RESET").map(PathBuf::from)),
             copies: files::Worker {
                 program: "/usr/local/bin/vm-guest-agent".into(),
                 args: &[COPY],
@@ -186,7 +186,7 @@ impl Guest {
                     return Err(Error::InvalidExec);
                 }
                 tokio::pin!(disconnected);
-                let _exec = tokio::select! {
+                let mut pending_reset = tokio::select! {
                     biased;
                     () = &mut disconnected => return Ok(None),
                     lock = self.exec.lock() => lock,
@@ -211,15 +211,30 @@ impl Guest {
                 if let Some((uid, gid)) = self.identity {
                     command.uid(uid).gid(gid);
                 }
-                execute(
+                let Some(mut result) = execute(
                     command,
                     stdin,
                     deadline_ms,
                     Path::new("/sys/fs/cgroup"),
                     disconnected,
                 )
-                .await
-                .map(|result| result.map(Response::Exec))
+                .await?
+                else {
+                    return Ok(None);
+                };
+                if let Some(marker) = pending_reset.take() {
+                    result.stderr.insert_str(0, "Guest image changed. Your files were kept. System changes, including installed packages, were removed.\n");
+                    if result.stderr.len() > OUTPUT_CAP {
+                        result
+                            .stderr
+                            .truncate(result.stderr.floor_char_boundary(OUTPUT_CAP));
+                        result.truncated = true;
+                    }
+                    if let Err(error) = tokio::fs::remove_file(marker).await {
+                        eprintln!("could not clear the guest image change notice: {error}");
+                    }
+                }
+                Ok(Some(Response::Exec(result)))
             }
             Request::Settle => {
                 let ended = match self.identity {

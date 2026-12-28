@@ -54,3 +54,51 @@ receipt=$(sed -n 's/^Browser identity: //p' "$RUNNER_TEMP/kvm-pr.log" | jq -es -
   if length == 1 and .[0].guestDigest == $digest then .[0]
   else error("expected one browser receipt for the PR guest manifest") end')
 printf '### Browser identity (amd64 Firecracker)\n\n~~~json\n%s\n~~~\n' "$receipt" >> "$GITHUB_STEP_SUMMARY"
+
+upgrade_start() {
+  local disk=$1 image=$2 step=$3
+  local log="$RUNNER_TEMP/$disk-$step.log"
+  if [[ $step == write ]]; then
+    sudo install -d -m 2770 -o 1000 -g 1000 "$RUNNER_TEMP/$disk"
+  fi
+  KVM_GUEST_IMAGE="$image" "${jail[@]}" -e KVM_DRIVE="$step" -v "$RUNNER_TEMP/$disk:/drive" \
+    vm-runner:kvm --nocapture --ignored --exact disk::a_new_image_keeps_user_files_and_replaces_the_system \
+    | tee "$log"
+  grep -q 'test result: ok. 1 passed' "$log"
+}
+
+images="$RUNNER_TEMP/images"
+repository=${KVM_GUEST_IMAGE%@*}
+legacy="$repository@sha256:2131d60e186838b3050435404b5f11a9653ebc3bb63d44cc6d54d835219c3be5"
+target/debug/vm-runnerd fetch-image --digest "$legacy" --cache "$images"
+upgrade_start current "$KVM_GUEST_IMAGE" write
+upgrade_start current "$KVM_GUEST_IMAGE" same
+upgrade_start legacy "$legacy" write
+upgrade_start legacy "$legacy" same
+upgrade_start interrupted "$legacy" write
+
+fixture="$RUNNER_TEMP/fixture"
+mv "$images/sha256-$hash-x86_64" "$fixture"
+rootfs="$fixture/rootfs.ext4"
+printf 'new system\n' > "$RUNNER_TEMP/system-change"
+debugfs -w -R "write $RUNNER_TEMP/system-change /tmp/system-change" "$rootfs"
+test "$(debugfs -R 'cat /tmp/system-change' "$rootfs")" = 'new system'
+changed=$(sha256sum "$rootfs" | cut -d' ' -f1)
+mv "$fixture" "$images/sha256-$changed-x86_64"
+upgrade_start current "$repository@sha256:$changed" copy
+for disk in current legacy; do
+  upgrade_start "$disk" "$repository@sha256:$changed" changed
+  upgrade_start "$disk" "$repository@sha256:$changed" again
+done
+
+mv "$images/sha256-$changed-x86_64" "$fixture"
+sed '/^        sync -f \.$/a\
+        if [ ! -e .paused ]; then touch .paused; sync -f .; echo "layer reset paused" > /dev/console; sleep 60; fi' \
+  images/guest/vm-layer > "$RUNNER_TEMP/paused"
+chmod 755 "$RUNNER_TEMP/paused"
+debugfs -w -R 'rm /usr/sbin/vm-layer' "$rootfs"
+debugfs -w -R "write $RUNNER_TEMP/paused /usr/sbin/vm-layer" "$rootfs"
+paused=$(sha256sum "$rootfs" | cut -d' ' -f1)
+mv "$fixture" "$images/sha256-$paused-x86_64"
+upgrade_start interrupted "$repository@sha256:$paused" interrupt
+upgrade_start interrupted "$repository@sha256:$paused" changed

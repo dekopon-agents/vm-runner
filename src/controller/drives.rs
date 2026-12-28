@@ -1,6 +1,6 @@
 use super::{Controller, Disk, Session, StoppedVm, budget, proxy};
 use crate::{
-    config::{Config, Profile, Shape, digest},
+    config::{Shape, digest},
     drive::FILE,
 };
 use serde::{Deserialize, Serialize};
@@ -72,18 +72,11 @@ struct Record {
 
 pub(super) struct Stored {
     pub(super) key: Key,
-    image: String,
     // What it may grow to, set when it was made.
     pub(super) disk: u64,
     used: SystemTime,
 }
 impl Stored {
-    pub(super) fn is_outdated(&self, config: &Config) -> bool {
-        config
-            .profiles
-            .get(&self.key.profile)
-            .is_some_and(|profile| digest(&profile.image) != self.image)
-    }
     pub(super) fn last_used(&self) -> u64 {
         self.used
             .duration_since(UNIX_EPOCH)
@@ -117,14 +110,12 @@ pub(super) struct Attached {
 pub(super) enum Why {
     Closed,
     Room,
-    Image,
 }
 impl Why {
     const fn label(self) -> &'static str {
         match self {
             Self::Closed => "closed",
             Self::Room => "room",
-            Self::Image => "image_changed",
         }
     }
 }
@@ -185,16 +176,11 @@ impl Moved {
         self.drive.directory == self.new
     }
     pub(super) fn delete(self) -> Option<Deleted> {
-        let why = if self.is_for_its_own_vm() {
-            Why::Image
-        } else {
-            Why::Room
-        };
         match rename(&self.renamed, DELETED) {
             Ok(renamed) => Some(Deleted {
                 drive: self.drive,
                 renamed,
-                why,
+                why: Why::Room,
             }),
             Err(error) => {
                 left_alone(&self.renamed, &error.into());
@@ -316,11 +302,7 @@ impl Drives {
         Ok(serde_json::from_slice(&fs::read(directory.join(RECORD))?)?)
     }
     fn read(directory: &Path) -> Result<Stored, Error> {
-        let Record {
-            vm: key,
-            image,
-            disk,
-        } = Self::record(directory)?;
+        let Record { vm: key, disk, .. } = Self::record(directory)?;
         if directory
             .file_name()
             .is_none_or(|name| name != key.directory().as_str())
@@ -329,7 +311,6 @@ impl Drives {
         }
         Ok(Stored {
             key,
-            image,
             disk,
             used: fs::metadata(directory.join(RECORD))?.modified()?,
         })
@@ -417,6 +398,7 @@ impl Drives {
     pub(super) fn delete(&self, key: &Key, why: Why) -> Result<Deleted, Error> {
         self.lock(key)?.delete(why)
     }
+    #[cfg(test)]
     pub(super) fn make_way(&self, key: &Key, new: &Key) -> Result<Moved, Error> {
         self.lock(key)?.make_way(new)
     }
@@ -467,7 +449,6 @@ impl Controller {
         &self,
         sessions: &Sessions,
         key: Key,
-        profile: &Profile,
         shape: &Shape,
     ) -> Result<Option<Attached>, proxy::Error> {
         let Some(drives) = &self.drives else {
@@ -476,9 +457,7 @@ impl Controller {
         if is_attached(sessions, &key) {
             return Err(proxy::Error::StillStopping);
         }
-        let stored = drives
-            .find(&key)?
-            .filter(|stored| digest(&profile.image) == stored.image);
+        let stored = drives.find(&key)?;
         Ok(Some(Attached {
             disk: stored
                 .as_ref()
@@ -546,11 +525,8 @@ impl Controller {
             .profiles
             .get(&key.profile)
             .ok_or(proxy::Error::Boot("profile unavailable"))?;
-        if let Some(stored) = drives.find(key)? {
-            if !stored.is_outdated(&self.config) {
-                return Ok(());
-            }
-            moved.push(drives.make_way(key, key)?);
+        if drives.find(key)?.is_some() {
+            return Ok(());
         }
         self.make_room(drives, sessions, drive, moved)?;
         drives.create(key, &profile.image, drive.disk)?;
@@ -632,14 +608,8 @@ impl Controller {
             return Ok(None);
         }
         // A start refused before its drive was made leaves none.
-        let Some(stored) = drives.find(key)? else {
-            return Ok(None);
-        };
-        if *then == Then::Delete {
+        if *then == Then::Delete && drives.find(key)?.is_some() {
             return drives.delete(key, Why::Closed).map(Some);
-        }
-        if stored.is_outdated(&self.config) {
-            return drives.delete(key, Why::Image).map(Some);
         }
         Ok(None)
     }
@@ -655,21 +625,6 @@ impl Controller {
             return Ok(None);
         }
         drives.delete(key, Why::Closed).map(Some)
-    }
-    pub(super) fn delete_outdated(&self) -> Result<(), Error> {
-        let Some(drives) = &self.drives else {
-            return Ok(());
-        };
-        let sessions = self.sessions.lock().expect("session registry poisoned");
-        for stored in drives.all()?.stored {
-            if stored.is_outdated(&self.config) && !is_attached(&sessions, &stored.key) {
-                match drives.delete(&stored.key, Why::Image) {
-                    Ok(deleted) => deleted.clear(),
-                    Err(error) => left_alone(&drives.directory(&stored.key), &error),
-                }
-            }
-        }
-        Ok(())
     }
     pub(super) fn stopped_vms(
         &self,

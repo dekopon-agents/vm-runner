@@ -22,7 +22,7 @@ async fn ask(guest: &Guest, copy: &Copy) -> (CopyReply, DuplexStream) {
     let guest = Guest {
         home: guest.home.clone(),
         identity: None,
-        exec: tokio::sync::Mutex::new(()),
+        exec: tokio::sync::Mutex::new(None),
         copies: worker(),
     };
     tokio::spawn(async move {

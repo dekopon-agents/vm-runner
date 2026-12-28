@@ -13,6 +13,12 @@ Its made-up site is `https://site.example`, which the test adds to the container
 serves with a certificate of its own. A debug build of `vm-runnerd` also trusts the certificate in the
 file that `VM_RUNNER_TEST_ROOT` names. A release build ignores the variable.
 
+The same job starts kept disks on both the PR guest and the published guest 0.11.0.
+A copy of the PR image with one changed system file must show the new file, preserve home,
+artifacts and scratch files with their owners and modes, and start Chromium. A copy-only start
+leaves the notice for the first command. A separate fixture pauses after the reset has reached
+disk and before the new digest is written. The job kills that VM and checks the next start.
+
 The amd64 conformance job uses disposable, digest-pinned OpenObserve 1.0.4 and
 Quickwit 0.8.2 service containers. Quickwit is started with `docker run` because
 GitHub's service syntax cannot pass its required `run` subcommand. Version 0.8.2

@@ -152,6 +152,7 @@ struct Tunnel {
 enum Refusal {
     HostMismatch,
     NotAllowed,
+    Site,
     Protocol,
     Address,
     Dns,
@@ -163,6 +164,7 @@ impl Refusal {
         match self {
             Self::HostMismatch => "refused:host_mismatch",
             Self::NotAllowed => "refused:not_allowed",
+            Self::Site => "refused:site",
             Self::Protocol => "refused:protocol",
             Self::Address => "refused:address",
             Self::Dns => "refused:dns",
@@ -516,8 +518,11 @@ impl Engine {
         let result = async {
             let standard = tracing::enabled!(target: "egress.connect", tracing::Level::DEBUG);
             let started = Instant::now();
+            let lookup = host.trim_matches(['[', ']']);
+            #[cfg(test)]
+            let lookup = self.egress.resolve_as.as_deref().unwrap_or(lookup);
             let addresses = resolved_addresses(
-                tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await,
+                tokio::net::lookup_host((lookup, port)).await,
                 &self.egress.allow_private,
             )?;
             if standard {
@@ -724,22 +729,36 @@ impl Engine {
         exchange.headers(req.headers(), HeaderSide::Request, &self.omit.headers);
         let head = req.method() == hyper::Method::HEAD;
         let mut spliced = None;
-        let decision = destination(&req, tunnel, |host, scheme, port| {
-            allowed_destination(host, scheme, port, &self.egress.allow) || self.routes_models(host)
-        })
-        .and_then(|uri| {
+        let authorize = || {
+            let uri = destination(&req, tunnel, |host, scheme, port| {
+                allowed_destination(host, scheme, port, &self.egress.allow)
+                    || self.routes_models(host)
+            })?;
             let login = if req.method() == hyper::Method::CONNECT {
                 None
             } else {
                 self.logins.login(&uri, req.headers())?
             };
             Ok((uri, login))
-        });
+        };
+        let names = [
+            req.uri().host(),
+            header_host.as_ref().map(|authority| authority.host()),
+            tunnel.and_then(|t| t.sni.as_deref()),
+        ];
+        let site = names
+            .into_iter()
+            .flatten()
+            .try_for_each(|name| self.check_site(name, session::Access::Visit));
+        let decision = match site {
+            Err(reason) => Err((Refusal::Site, reason.to_string())),
+            Ok(()) => authorize().map_err(|reason| (reason, format!("egress refused: {host}"))),
+        };
         let (response, outcome, error) = match decision {
-            Err(reason) => {
+            Err((reason, message)) => {
                 exchange.refuse(reason);
                 (
-                    reply(StatusCode::FORBIDDEN, format!("egress refused: {host}")),
+                    reply(StatusCode::FORBIDDEN, message),
                     Outcome::Refused(reason),
                     None,
                 )

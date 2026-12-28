@@ -76,6 +76,7 @@ impl Failure {
     pub(crate) fn sign_in(name: &str, failed: Failed) -> Self {
         let said = failed.to_string();
         let (code, status, retryable, message) = match failed {
+            Failed::Site(_) => (Code::NotAllowed, None, false, said),
             Failed::Refused(status, words) => {
                 (Code::Refused, Some(status), status.is_server_error(), words)
             }

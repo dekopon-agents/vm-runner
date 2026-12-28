@@ -8,7 +8,11 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use k8s_openapi::jiff::{Timestamp, fmt::rfc2822};
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 use tokio::{
     sync::watch,
     time::{Instant, timeout_at},
@@ -61,6 +65,8 @@ pub(crate) struct SignIn {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Failed {
+    #[error(transparent)]
+    Site(#[from] SiteRefusal),
     #[error("the site answered {0}")]
     Refused(StatusCode, String),
     #[error("the site answered {0} and set no {1} cookie")]
@@ -77,7 +83,50 @@ struct Held {
 
 /// The session cookie of each host the VM is signed in to, in the jail's memory only.
 #[derive(Default)]
-pub(super) struct Sessions(watch::Sender<BTreeMap<String, Held>>);
+pub(super) struct Sessions(watch::Sender<BTreeMap<String, Held>>, OnceLock<String>);
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SiteRefusal {
+    #[error("Sign in to a site under {0} first.")]
+    Unbound(String),
+    #[error("This VM is on {0}. Start a new VM for another site.")]
+    Other(String),
+}
+
+pub(super) enum Access {
+    Visit,
+    SignIn,
+}
+
+impl Engine {
+    pub(super) fn check_site(&self, host: &str, access: Access) -> Result<(), SiteRefusal> {
+        let Some(family) = &self.egress.one_site_of else {
+            return Ok(());
+        };
+        let host = canonical(host);
+        let Some(prefix) = host.strip_suffix(family) else {
+            return Ok(());
+        };
+        let label = match prefix.strip_suffix('.') {
+            // Hickory escapes a dot inside a single DNS label as `\.`.
+            Some(labels) => labels
+                .rsplit('.')
+                .next()
+                .filter(|label| !label.is_empty() && !labels.contains(r"\.")),
+            None if prefix.is_empty() => None,
+            None => return Ok(()),
+        };
+        let Sessions(_, chosen) = &self.sessions;
+        if let (Access::SignIn, Some(label)) = (access, label) {
+            chosen.get_or_init(|| label.to_owned());
+        }
+        match chosen.get() {
+            Some(site) if label == Some(site.as_str()) => Ok(()),
+            Some(site) => Err(SiteRefusal::Other(format!("{site}.{family}"))),
+            None => Err(SiteRefusal::Unbound(family.clone())),
+        }
+    }
+}
 
 /// Where a request went, and the session it left with.
 pub(super) struct Sent {
@@ -213,6 +262,7 @@ impl SignIns {
     /// Sends the login once and holds the session the site answers with. A failure leaves an
     /// earlier session as it was.
     pub(crate) async fn sign_in(&self, to: &SignIn, ends: Instant) -> Result<(), Failed> {
+        self.0.check_site(&to.site.host, Access::SignIn)?;
         let value = self.present(to, ends).await??;
         let name = to.cookie.clone();
         self.0.sessions.0.send_modify(|sessions| {

@@ -102,6 +102,7 @@ impl Listeners {
 pub(super) enum Decision {
     Allowed,
     Host,
+    Site(super::session::SiteRefusal),
     Type,
     Protocol,
     Address,
@@ -111,6 +112,7 @@ impl Decision {
         match self {
             Self::Allowed => "allowed",
             Self::Host => "refused:host",
+            Self::Site(_) => super::Refusal::Site.decision(),
             Self::Type => "refused:type",
             Self::Protocol => "refused:protocol",
             Self::Address => "refused:address",
@@ -152,7 +154,10 @@ fn answer(engine: &Engine, packet: &[u8], gateway: Ipv4Addr) -> Result<Option<Ve
     for question in &query.queries {
         let name = question.name().to_ascii();
         let kind = question.query_type();
-        let decision = if !(allowed(&name, &engine.egress.allow) || engine.routes_models(&name)) {
+        let decision = if let Err(reason) = engine.check_site(&name, super::session::Access::Visit)
+        {
+            Decision::Site(reason)
+        } else if !(allowed(&name, &engine.egress.allow) || engine.routes_models(&name)) {
             Decision::Host
         } else if question.query_class() != DNSClass::IN
             || !matches!(kind, RecordType::A | RecordType::AAAA)
@@ -165,8 +170,17 @@ fn answer(engine: &Engine, packet: &[u8], gateway: Ipv4Addr) -> Result<Option<Ve
             rollups.dns(&name, !matches!(decision, Decision::Allowed));
         }
         if !matches!(decision, Decision::Allowed) {
+            let reason = match &decision {
+                Decision::Site(reason) => Some(tracing::field::display(reason)),
+                Decision::Allowed
+                | Decision::Host
+                | Decision::Type
+                | Decision::Protocol
+                | Decision::Address => None,
+            };
             tracing::info!(name: "egress.refused", target: crate::config::Category::EgressDrop.target(), {
                 telemetry.detail = crate::telemetry::detail!(crate::config::Category::EgressDrop),
+                egress.refused.reason = reason,
                 dns.question.name = %cut_text(&name), egress.decision = decision.as_str(), egress.refused.count = 1_i64,
             }, "egress.refused");
         }

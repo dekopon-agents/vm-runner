@@ -6,6 +6,9 @@ use hickory_proto::{
 use std::net::Ipv4Addr;
 use tokio::net::UdpSocket;
 
+#[path = "one_site_tests.rs"]
+mod one_site;
+
 struct Gateway {
     proxy: Proxy,
     dns: SocketAddr,
@@ -24,6 +27,22 @@ impl Gateway {
         dns_peers: std::collections::HashSet<IpAddr>,
         models: Option<models::Route>,
     ) -> Self {
+        Self::with_upstream(
+            egress,
+            dns_peers,
+            models,
+            RootCertStore::empty(),
+            push::Logins::new(Vec::new()).reader(),
+        )
+        .await
+    }
+    async fn with_upstream(
+        egress: Egress,
+        dns_peers: std::collections::HashSet<IpAddr>,
+        models: Option<models::Route>,
+        roots: RootCertStore,
+        logins: push::Reader,
+    ) -> Self {
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let https = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let https_addr = https.local_addr().unwrap();
@@ -41,7 +60,7 @@ impl Gateway {
         };
         let exporter = InMemorySpanExporter::default();
         let proxy = Proxy::with_listeners(
-            RootCertStore::empty(),
+            roots,
             egress,
             exporter.clone(),
             exporter,
@@ -49,7 +68,7 @@ impl Gateway {
             Default::default(),
             None,
             models,
-            push::Logins::new(Vec::new()).reader(),
+            logins,
         )
         .await;
         Self {

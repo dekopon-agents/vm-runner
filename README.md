@@ -382,6 +382,13 @@ then the unpadded base64url encoding of a JSON array.
 for at most five minutes, and its `aud` is one string: the site's https origin, which the profile's
 `egress.allow` must open. The site checks the signature.
 
+A profile with a `signIn` login can set `egress.oneSiteOf: previews.example.com` and list
+`https://*.previews.example.com` in `allow`. Nothing in the family opens or resolves until the
+first verified login in it. A login for `pr-1.previews.example.com` or `admin.pr-1.previews.example.com`
+selects `pr-1` before the POST, even if sign-in fails. Within the family only that site and its
+subdomains can then open or take logins, still subject to `allow`. Other domains are unchanged.
+Start a new VM to change sites.
+
 The command that starts a VM must bring every login its profile names, and they are checked before
 the pod exists. A command to a running VM may bring any of them, to sign in again or as someone else.
 One without the header changes nothing.
@@ -408,6 +415,7 @@ A login that fails keeps the command from running. The answer is HTTP 200 and na
 | `verify` | `missing`, `wrong_kind`, `oversize`, `malformed`, `duplicate`, `undeclared` | correct the header; `duplicate` is one name twice, or one login under two names |
 | `verify` | `not_allowed` | use a login whose `aud` is one https origin the profile opens |
 | `verify` | `expires_too_soon` | get a new login; fetching an image can use up the time one had |
+| `sign_in` | `not_allowed` | use the site named in `message` or start a new VM. The login was not sent |
 | `sign_in` | `refused` | read `message`, the first 4 KiB of the site's own words, and `status` |
 | `sign_in` | `no_session` | the site answered `status` but set no such cookie; read its words in `message`, then check `signIn` and `cookie` |
 | `sign_in` | `unreachable` | the site could not be reached or did not answer in time |

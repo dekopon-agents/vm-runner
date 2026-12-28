@@ -164,7 +164,13 @@ The first command reports the reset in one line on stderr, even if a file copy w
 Upgrade the controller and jail before changing the guest image. They can keep running guest
 0.11.0 until then. Its disks keep their files on the first start with the new guest.
 
-Only `DELETE` and making room for another disk delete a disk. `disksGiB` bounds every disk together,
+**Keep the upgraded controller in place after changing the guest image.** A disk created with
+image digest A still records A after the VM starts with digest B. If the VM is stopped and its
+profile still specifies B, controller 0.10.0 can delete the disk and its files on startup because
+the digests differ.
+
+The upgraded controller deletes a disk only on `DELETE` or to make room for another disk.
+`disksGiB` bounds every disk together,
 each at its full size, the shape's `diskMiB` when it was made. When a new one does not fit, the
 stopped VM that was used longest ago goes first, whoever's it is. A running VM's disk never goes, and
 starting a VM on the disk it has deletes none. If that leaves too little room, the command is refused

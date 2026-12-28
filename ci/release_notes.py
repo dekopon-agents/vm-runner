@@ -25,7 +25,8 @@ def previous_release(repo, tag):
 def guest_changes(previous):
     paths = git("diff", "--name-only", "--no-renames", f"refs/tags/{previous}", "HEAD", "--",
                 "images/guest", "src/bin/vm-guest-agent.rs", "src/guest.rs", "src/guest",
-                "src/files.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+                "src/config.rs", "src/files.rs", "src/telemetry.rs",
+                "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
     changes = "\n".join(f"- {path}" for path in paths.splitlines())
     return f"## Guest files changed since {previous}\n\n{changes or 'No guest files changed.'}\n"
 

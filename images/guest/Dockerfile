@@ -78,7 +78,7 @@ COPY --chmod=0755 claude-wrapper /usr/local/bin/claude
 RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core python3-websockets \
     && rm -rf /var/lib/apt/lists/*
 COPY --chmod=0755 vm-guest-agent /usr/local/bin/vm-guest-agent
-COPY --chmod=0755 vm-init /sbin/vm-init
+COPY --chmod=0755 vm-init vm-layer /usr/sbin/
 COPY --chmod=0755 browse /usr/local/bin/browse
 COPY --chmod=0755 record-cdp film /usr/local/bin/
 COPY video.py /usr/local/bin/

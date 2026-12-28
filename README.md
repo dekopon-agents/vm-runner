@@ -130,7 +130,7 @@ jails:
 ```
 
 Without `jails.drivesHostPath` a VM's files end with it. With it, a VM's disk is a file in a directory
-of its own there, one for each caller, profile and name. The next command starts the VM on that disk
+of its own there, one for each caller, profile and name. On the same guest image the VM starts again
 with its files, installed packages and saved cookies. Memory is not kept: programs and open pages end, and the
 start that wakes a VM asks for its [login](#signing-a-vm-in-to-a-site) again.
 
@@ -156,8 +156,15 @@ A cookie with no expiry date ends with its browser.
 {"sessions":[],"stopped":[{"name":"default","profile":"travel","diskMiB":4096,"diskUsedMiB":310,"idleSeconds":540}],"budget":{"memoryMiB":2304,"memoryInUseMiB":0,"sessionsInUse":0,"maxSessions":2},"profiles":[{"name":"travel","opens":["https://www.google.com"],"takes":[],"memoryMiB":1152}]}
 ```
 
-Three things delete a disk, and nothing else does: `DELETE`, a profile whose `image` has another
-digest than the disk was made with, and room for another disk. `disksGiB` bounds every disk together,
+When the profile's guest image digest changes, the next start keeps `/home/jail`, `/artifacts` and
+the rest of `/scratch` outside the system layer. The new image supplies the system. Reinstall any
+system packages you added. A virtual environment in home survives but may need rebuilding.
+The first command reports the reset in one line on stderr, even if a file copy woke the VM first.
+
+Upgrade the controller and jail before changing the guest image. They can keep running guest
+0.11.0 until then. Its disks keep their files on the first start with the new guest.
+
+Only `DELETE` and making room for another disk delete a disk. `disksGiB` bounds every disk together,
 each at its full size, the shape's `diskMiB` when it was made. When a new one does not fit, the
 stopped VM that was used longest ago goes first, whoever's it is. A running VM's disk never goes, and
 starting a VM on the disk it has deletes none. If that leaves too little room, the command is refused
@@ -186,8 +193,8 @@ directory is the only record of a stopped VM, so a runner that dies loses none.
 
 To turn it on, in this order:
 
-1. Pin `jails.image` to 0.10.0 or later and profile images to `guest-v0.11.0` or later. The jail needs
-   `--drive`. A guest image without this section's `vm-init` hangs on its second start.
+1. Pin `jails.image` to a jail that passes the guest digest to init. Pin profile images to
+   `guest-v0.11.0` or later. Guests older than 0.11.0 hang on their second start.
 2. Make the directory on the node, owned by 1000:1000 with mode 0700. Mount it in the controller's
    pod at the same path.
 3. Set `jails.drivesHostPath` and `budget.disksGiB`. The first needs the second, and

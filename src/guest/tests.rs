@@ -10,7 +10,7 @@ pub(super) fn guest_at(home: PathBuf) -> Guest {
     Guest {
         home,
         identity: None,
-        exec: Mutex::new(()),
+        exec: Mutex::new(None),
         copies: files::tests::worker(),
     }
 }
@@ -93,6 +93,95 @@ async fn call(guest: &Guest, request: Value) -> Value {
 
 fn exec(script: &str) -> Value {
     json!({"op":"exec", "argv":["/bin/sh", "-c", script], "deadlineMs":1_200_000})
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_layer_reset_keeps_home_in_place_and_retries_until_the_new_image_is_recorded() {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let scratch = tempfile::tempdir().unwrap();
+    let disk = scratch.path();
+    let start = |digest: &str| {
+        std::process::Command::new("sh")
+            .arg("images/guest/vm-layer")
+            .arg(disk)
+            .env("VM_RUNNER_IMAGE", digest)
+            .output()
+            .unwrap()
+    };
+    let first = "a".repeat(64);
+    let next = "b".repeat(64);
+    let notice = disk.join(".vm-reset");
+    assert!(start(&first).status.success());
+    assert!(!notice.exists());
+
+    let home = disk.join("upper/home/jail");
+    let file = home.join(".saved");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(&file, "mine").unwrap();
+    let inode = fs::metadata(&file).unwrap().ino();
+    let system = disk.join("upper/etc/installed");
+    fs::create_dir_all(system.parent().unwrap()).unwrap();
+    fs::write(&system, "package").unwrap();
+    fs::write(disk.join("upper/home/other"), "old system").unwrap();
+    std::os::unix::fs::symlink(&home, disk.join("upper/.link")).unwrap();
+    assert!(!start("").status.success());
+    assert!(start(&first).status.success());
+    assert!(system.exists());
+    assert!(!notice.exists());
+
+    fs::create_dir(&notice).unwrap();
+    let failed = start(&next);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains(".vm-reset"));
+    assert!(system.exists());
+    fs::remove_dir(&notice).unwrap();
+    for digest in [&next, &next, &first] {
+        assert!(start(digest).status.success());
+        assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+        assert!(!system.exists());
+        assert!(!disk.join("upper/home/other").exists());
+        assert!(!disk.join("upper/.link").is_symlink());
+        assert!(notice.is_file());
+    }
+    fs::remove_file(disk.join(".vm-image")).unwrap();
+    fs::remove_file(&notice).unwrap();
+    fs::write(disk.join("upper/legacy"), "installed").unwrap();
+    assert!(start(&next).status.success());
+    assert!(notice.is_file());
+    assert!(!disk.join("upper/legacy").exists());
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+}
+
+#[tokio::test]
+async fn only_the_first_executed_command_reports_a_system_reset_within_the_output_limit() {
+    let (dir, mut guest) = guest();
+    let marker = dir.path().join("reset");
+    fs::write(&marker, "").await.unwrap();
+    *guest.exec.get_mut() = Some(marker.clone());
+    assert_eq!(call(&guest, json!({"op":"ping"})).await, json!({"ok":true}));
+    let refused = call(&guest, json!({"op":"exec","argv":[],"deadlineMs":10})).await;
+    assert_eq!(refused["reason"], "invalid_exec");
+    assert!(marker.exists());
+
+    let first = call(
+        &guest,
+        exec("printf data; head -c 65536 /dev/zero | tr '\\000' x >&2"),
+    )
+    .await;
+    assert_eq!(first["stdout"], "data");
+    let stderr = first["stderr"].as_str().unwrap();
+    assert_eq!(stderr.len(), OUTPUT_CAP);
+    assert_eq!(first["truncated"], true);
+    assert!(stderr.starts_with("Guest image changed."));
+    assert_eq!(stderr.lines().count(), 2);
+    assert!(stderr.ends_with("xxx"));
+    assert!(!marker.exists());
+    assert_eq!(
+        call(&guest, exec("echo next >&2")).await["stderr"],
+        "next\n"
+    );
 }
 
 #[tokio::test]

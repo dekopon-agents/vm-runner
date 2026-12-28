@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+cd "$1"
+image=${VM_RUNNER_IMAGE:?missing guest image digest}
+case "$image" in *[!0-9a-fA-F]*) exit 1 ;; esac
+[ "${#image}" = 64 ]
+
+rm -rf work
+previous=
+if [ -f .vm-image ]; then
+    previous=$(cat .vm-image)
+fi
+if [ "$previous" != "$image" ]; then
+    if [ -d upper ]; then
+        if [ -f .vm-image ]; then
+            mv -fT .vm-image .vm-reset
+        else
+            : > .vm-reset
+        fi
+        find upper -mindepth 1 ! -path upper/home -prune ! -path upper/home/jail -exec rm -rf -- {} +
+        sync -f .
+    fi
+    printf '%s\n' "$image" > .vm-image
+    sync -f .
+fi
+mkdir -p upper work

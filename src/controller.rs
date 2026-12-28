@@ -537,7 +537,7 @@ impl Controller {
             }
             sessions.insert(name, session);
         }
-        let controller = Self {
+        Ok(Self {
             config,
             creates,
             pods,
@@ -546,9 +546,7 @@ impl Controller {
             drives,
             jail_port: 8080,
             flights: line::Flights::new(),
-        };
-        controller.delete_outdated()?;
-        Ok(controller)
+        })
     }
     fn find_or_reserve(
         &self,
@@ -579,12 +577,7 @@ impl Controller {
                     .map(|(name, ..)| name.into())
                     .collect(),
             })?;
-        let drive = self.drive_for(
-            sessions,
-            Key::of(subject, profile_name, name),
-            profile,
-            shape,
-        )?;
+        let drive = self.drive_for(sessions, Key::of(subject, profile_name, name), shape)?;
         purpose.may_start(profile, drive.as_ref())?;
         let claim = budget::Claim {
             budget: &self.config.budget,

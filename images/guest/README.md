@@ -15,14 +15,20 @@ SHA-pinned Node 24.21.0 LTS tarballs, Playwright 1.63.0 and its Chromium, then p
 content size + 256 MiB. It downloads Firecracker CI's `vmlinux-6.1.155` and
 checks the architecture-specific SHA-256 embedded in `build.sh`.
 
-Boot with `init=/sbin/vm-init ro`, a read-only rootfs on vda, the session CA PEM
+Boot with `init=/sbin/vm-init ro VM_RUNNER_IMAGE=<64 hex digits>` using the pinned guest digest,
+a read-only rootfs on vda, the session CA PEM
 on vdb, and a formatted scratch ext4 on vdc. Init pivots into an overlay backed
 by scratch, mounts `/artifacts` there for uid 1000, installs system/NSS/Node
 trust in memory, and configures eth0 as 10.0.2.2/30 via 10.0.2.1, then execs Debian's `tini` as
 PID 1 with the agent as its only child. Orphans such as `browse`'s detached Chromium
 reparent to tini, which reaps them; the agent waits only for its own execs.
 Vdc may be a [kept disk](../../README.md#kept-disks) from an earlier start, even a full one. Init
-recreates `/scratch/work`, makes the certificate stores anew for this start's CA, and removes what a browser or
+runs `vm-layer` before mounting the overlay. It compares the digest with `/scratch/.vm-image`.
+On a mismatch, including an unmarked upper layer from 0.11.0, it clears the system entries in
+`/scratch/upper` while leaving `home/jail` in place. It syncs the cleanup before recording the new
+digest, so a restart can repeat it. `/scratch/.vm-reset` stays until the first command reports the reset.
+
+Init recreates `/scratch/work`, makes the certificate stores anew for this start's CA, and removes what a browser or
 recorder that is gone left: `Singleton*` locks, `browse`'s tab state, `agent-browser`'s socket and
 `/scratch/recordings/active`. Cookies, other profile data and `/artifacts` stay.
 Init sets `vm.overcommit_memory=1`: in a 512 MiB guest the default heuristic refuses
@@ -72,9 +78,9 @@ the default. Linux software graphics, grants, egress and TLS verification stay
 unchanged.
 
 The Guest image workflow builds both architectures on PRs without publishing. Its
-`KVM PR guest` job boots the amd64 artifact (not the released digest) against a
-local fake; if hosted `/dev/kvm` is absent the job fails rather than proving a
-published guest. The regular `kvm` workflow still boots a pinned release.
+`KVM PR guest` job requires hosted `/dev/kvm` and boots the amd64 artifact against a
+local fake. It also checks upgrades from the PR guest and the published 0.11.0 guest.
+The regular `kvm` workflow still boots a pinned release.
 An owner-pushed annotated `guest-v*` tag on main additionally publishes
 `ghcr.io/dekopon-agents/vm-runner-guest:v*`. Each platform manifest has two
 annotated layers (zstd ext4 and kernel); the OCI index advertises both platforms

@@ -117,6 +117,18 @@ class ReleaseSourceTests(unittest.TestCase):
                          "## Guest files changed since guest-v0.11.0\n\n"
                          "- Cargo.lock\n- images/guest/build.sh\n- src/files.rs\n")
 
+    def test_guest_notes_list_each_shared_file_when_it_alone_changes(self):
+        Path("src").mkdir()
+        paths = ("src/config.rs", "src/telemetry.rs")
+        self.commit({path: "original" for path in paths})
+        for index, path in enumerate(paths):
+            with self.subTest(path=path):
+                previous = f"guest-v0.11.{index}"
+                release.git("tag", previous)
+                self.commit({path: "changed"})
+                self.assertEqual(release_notes.guest_changes(previous),
+                                 f"## Guest files changed since {previous}\n\n- {path}\n")
+
     def test_each_image_uses_its_last_publication_across_release_pages(self):
         with patch.object(release_notes, "api_pages", return_value=[
             [{"tag_name": "guest-v1.2.0", "draft": False, "published_at": "2026-01-01T00:00:00Z"},

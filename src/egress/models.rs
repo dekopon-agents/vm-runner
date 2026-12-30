@@ -10,13 +10,9 @@ use tokio_rustls::{
 };
 use tracing::Instrument;
 
-/// The name guests address; the DNS stub answers it with the gateway address.
 pub(crate) const HOST: &str = "models.vm.internal";
-/// Set by the jail on every routed request; any copy the guest sent is stripped first.
 pub(crate) const SUBJECT_HEADER: &str = "x-dekopon-vm-subject";
 pub(crate) use crate::preconditions::SESSION as SESSION_HEADER;
-/// Where the controller mounts the jail client-certificate Secret (`tls.crt`, `tls.key`,
-/// `ca.crt`): 0440 root:1000 under the pod's fsGroup, like `/kube/token`.
 pub(crate) const TLS_DIR: &str = "/models-tls";
 
 #[derive(Debug, thiserror::Error)]
@@ -35,8 +31,6 @@ pub(crate) struct Route {
     session: hyper::header::HeaderValue,
     dir: PathBuf,
 }
-/// `https://host[:port]` with nothing else; the guest's path is forwarded unchanged. Returns the
-/// host as written (IPv6 bracketed, for the authority), its TLS server name and the port.
 pub(crate) fn upstream(value: &str) -> Result<(String, ServerName<'static>, u16), InvalidRoute> {
     let url = url::Url::parse(value).map_err(|_invalid| InvalidRoute::Upstream)?;
     match (url.scheme(), url.host_str(), url.port_or_known_default()) {
@@ -54,8 +48,6 @@ pub(crate) fn upstream(value: &str) -> Result<(String, ServerName<'static>, u16)
         _ => Err(InvalidRoute::Upstream),
     }
 }
-/// The design's guest subject is `namespace:name`, the service-account subject without the
-/// `system:serviceaccount:` prefix.
 pub(crate) fn subject(value: &str) -> Result<&str, InvalidRoute> {
     match value.split(':').collect::<Vec<_>>().as_slice() {
         [ns, name] if !ns.is_empty() && !name.is_empty() && !value.contains('*') => Ok(value),
@@ -91,7 +83,7 @@ impl Route {
     pub(super) fn session(&self) -> hyper::header::HeaderValue {
         self.session.clone()
     }
-    /// Rereads the mounted Secret on every connection so cert-manager rotation needs no restart.
+    // Read again on every connection, so cert-manager's rotation needs no restart.
     async fn client_config(&self) -> Result<Arc<ClientConfig>, Error> {
         let cert = tokio::fs::read(self.dir.join("tls.crt")).await?;
         let key = tokio::fs::read(self.dir.join("tls.key")).await?;
@@ -110,7 +102,7 @@ impl Route {
             .with_client_auth_cert(chain, PrivateKeyDer::from_pem_slice(&key)?)?,
         ))
     }
-    /// The one upstream outside the allowlist: cluster-internal, so address vetting is skipped.
+    // The one upstream outside the allowlist: cluster-internal, so address vetting is skipped.
     pub(super) async fn connect(&self) -> Result<Stream, Error> {
         async {
             let config = self.client_config().await?;

@@ -12,7 +12,6 @@ use tokio::io::AsyncReadExt;
 #[cfg(test)]
 mod tests;
 
-// A jail answers these at once or not at all.
 const PROBE: Duration = Duration::from_secs(30);
 
 pub(super) async fn read(path: &Path) -> Result<Vec<u8>, Error> {
@@ -35,8 +34,8 @@ fn fetch_finished(pod: &Pod) -> Option<&k8s_openapi::api::core::v1::ContainerSta
         .and_then(|s| s.state.as_ref())
         .and_then(|s| s.terminated.as_ref())
 }
-// Kubernetes timestamps survive controller restarts and repeated exec attempts: neither
-// retries nor a long image fetch reset or consume the guest's separate boot window.
+// Kubernetes' own times outlast a restart of the runner, and a long image fetch doesn't use up the
+// guest's time to boot.
 fn boot_window(pod: &Pod, fetch_seconds: u64, now: u64) -> Result<(), Error> {
     let (start, limit) = if let Some(finished) = fetch_finished(pod) {
         if finished.exit_code != 0 {
@@ -104,8 +103,6 @@ pub(super) fn drive_directory(pod: &Pod) -> Option<&Path> {
     Some(Path::new(&drive.host_path.as_ref()?.path))
 }
 
-// Every labelled pod becomes an entry, so it counts until it is gone. One this runner cannot adopt
-// starts out retired.
 pub(super) fn recover(config: &Config, pod: &Pod, pod_name: &str) -> Session {
     let label = |key| pod.metadata.labels.as_ref().and_then(|l| l.get(key));
     let annotation = |key| pod.metadata.annotations.as_ref().and_then(|a| a.get(key));
@@ -145,7 +142,6 @@ pub(super) fn recover(config: &Config, pod: &Pod, pod_name: &str) -> Session {
             state: SessionState::Pending,
         },
         subject.cloned(),
-        // Without a limit it may take the whole machine.
         memory_limit(pod).unwrap_or(config.budget.memory.get()),
         profile.map(Lifetime::from).unwrap_or_default(),
     );
@@ -216,7 +212,6 @@ impl Controller {
         key: &str,
         session: &Session,
         headers: &hyper::HeaderMap,
-        // A reap or close may retire this entry, but cannot free it until this is dropped.
         starting: Starting,
     ) -> Result<url::Url, Error> {
         let name = session
@@ -326,8 +321,7 @@ impl Controller {
                     });
                 }
                 if let Some(address) = self.address(&pod)? {
-                    // A Ready pod can precede the jail listener or the guest's ping. Only
-                    // these startup states are retried; auth and other failures propagate.
+                    // A pod can be Ready before the jail listens or the guest answers.
                     match self
                         .request(
                             &session.body.session_id,
@@ -352,7 +346,6 @@ impl Controller {
                         Err(error) => return Err(error),
                     }
                 }
-                // Age expires only a still-unhealthy startup, never a healthy warm VM.
                 boot_window(&pod, fetch_seconds, now())?;
                 tick.tick().await;
                 pod = self
@@ -413,7 +406,6 @@ impl Controller {
             let grace = stored.grace();
             (registered, grace)
         };
-        // The entry is retired and its create has settled, so a close need not wait for this cleanup.
         drop(starting);
         if registered && let Ok(Some(pod)) = self.pods.get_opt(&name).await {
             self.remember_pod_end(key, Some(&pod));
@@ -512,7 +504,6 @@ impl Controller {
         if !profile.models_enabled() {
             settings.remove("models");
         } else if jails.models.is_some() {
-            // The guest subject is the caller's service account as `namespace:name`.
             let subject = caller
                 .strip_prefix("system:serviceaccount:")
                 .ok_or(Error::Protocol)?;
@@ -559,8 +550,7 @@ impl Controller {
                     {"name":"config","secret":{"secretName":name,"defaultMode":256}},
                     {"name":"api","projected":{"defaultMode":256,"sources":[{"serviceAccountToken":{"path":"token","expirationSeconds":3600}},{"configMap":{"name":"kube-root-ca.crt","items":[{"key":"ca.crt","path":"ca.crt"}]}}]}}]}});
         if let Some(models) = jails.models.as_ref().filter(|_| profile.models_enabled()) {
-            // 0440 root:1000 under the pod's fsGroup, like `/kube/token`; the jail rereads it per
-            // connection, so cert-manager's rotation reaches running jails without a restart.
+            // The pod's fsGroup makes these 0440 root:1000.
             let spec = &mut pod["spec"];
             spec["volumes"].as_array_mut().ok_or(Error::Protocol)?.push(json!(
                 {"name":"models-tls","secret":{"secretName":models.client_cert_secret,"defaultMode":256}}));

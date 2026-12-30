@@ -74,7 +74,7 @@ impl Source {
     )]
     async fn fetch(&self) -> Result<JwkSet, Reason> {
         let mut request = self.client.get(&self.url);
-        // Projected tokens rotate; a token read once at startup expires under a long-lived runner.
+        // Projected tokens rotate, so one read only at startup would expire.
         if let Some(path) = &self.token_file {
             let token = tokio::fs::read_to_string(path)
                 .await
@@ -143,7 +143,6 @@ impl Source {
                 return DecodingKey::from_jwk(key).map_err(jwt_error);
             }
         }
-        // Only refreshers serialize over network I/O; cached-key readers never take this gate.
         let _refresh = self.refresh.lock().await;
         {
             let mut cache = self.cache.lock().map_err(|_| Reason::Signature)?;
@@ -173,7 +172,6 @@ impl Source {
                     telemetry.detail = crate::telemetry::detail!(crate::config::Category::VmExec),
                     reason = reason.as_str(),
                 }, "jwks refresh failed; serving cached keys");
-                // Cached keys outlive a failed refresh for a day, never for an unknown kid.
                 if cache.keys.find(kid).is_none()
                     || cache.verified.elapsed() >= Duration::from_secs(86_400)
                 {

@@ -528,7 +528,6 @@ async fn a_copy_in_whose_jail_dies_after_the_last_byte_answers_unknown_and_never
     s.stop().await;
 }
 
-// The 200 seconds pass on the registry's own clock, which the reaper is handed.
 #[tokio::test]
 async fn with_sixty_idle_seconds_a_vm_outlives_a_command_of_200_and_goes_60_after_it_and_not_before()
  {
@@ -709,7 +708,6 @@ async fn after_a_restart_the_same_name_in_two_profiles_is_still_two_vms() {
 async fn a_restart_starts_idle_time_again_so_a_vm_never_goes_early_and_its_age_goes_on() {
     let mut s = Stack::new().await;
     executed(s.command(VM, "recorded"), "recorded").await;
-    // The VM started, and its command was sent, 205 seconds before the restart.
     for pod in s.f.pods.lock().unwrap().values_mut() {
         for (name, at) in pod["metadata"]["annotations"].as_object_mut().unwrap() {
             if ["vm-runner/created", "vm-runner/active"].contains(&name.as_str()) {

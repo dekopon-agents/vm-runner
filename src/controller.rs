@@ -27,7 +27,7 @@ const CREATED: &str = "vm-runner/created";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_POLL: Duration = Duration::from_millis(250);
 const CLOSE_GRACE_SECONDS: u32 = 1;
-// The jail has the guest write everything to its drive first, in at most `jail::SETTLE`.
+// Longer than `jail::SETTLE`, in which the guest writes everything to its drive.
 const STOP_GRACE_SECONDS: u32 = 20;
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 // The API server cancels a create's context after at most 34 s, but etcd can still apply it after that.
@@ -106,7 +106,6 @@ struct ListedSession {
 #[derive(Clone)]
 struct Session {
     body: SessionBody,
-    // None when a pod left by another runner does not say whose it was.
     subject: Option<String>,
     memory: u64,
     created: u64,
@@ -120,7 +119,6 @@ struct Session {
     pod_read: bool,
     line: Arc<line::Line>,
     held_until: Option<tokio::time::Instant>,
-    // None keeps nothing: the VM's files go with its pod.
     drive: Option<Attached>,
 }
 #[derive(Clone, Copy, Default)]
@@ -489,7 +487,6 @@ impl Controller {
                 })
                 .map(|(key, disk)| Attached {
                     key,
-                    // One of unknown size may take all the room there is.
                     disk: disk.unwrap_or(config.budget.disks_mib()),
                     kept: true,
                     then: Then::Keep,
@@ -504,7 +501,6 @@ impl Controller {
             {
                 session.retire(EndReason::Duplicate);
             }
-            // The list is the pre-cleanup observation even for pods already deleting.
             if session.is_retiring() {
                 session.pod_end = PodEnd::from_pod(&pod);
                 session.pod_read = true;
@@ -513,7 +509,6 @@ impl Controller {
                 .retiring
                 .filter(|_| pod.metadata.deletion_timestamp.is_none())
             {
-                // The listed pod is already a read of its status; no extra GET is needed.
                 match delete_pod(&pods, &name, session.grace()).await {
                     Ok(true) => {
                         EndRecord {
@@ -706,7 +701,6 @@ impl Controller {
             {
                 return Err(StopError::NotKept);
             }
-            // A close under way deletes the drive, and a stop does not take that back.
             let closing = named.iter().any(|(_, s)| !s.keeps_its_disk());
             let kept = || {
                 drives
@@ -768,7 +762,6 @@ impl Controller {
         }
     }
 
-    // What cuts a request short is that VM's last use.
     fn retire(&self, vm: &mut Session, reason: EndReason) {
         vm.retire(reason);
         if vm.in_use() {
@@ -826,8 +819,7 @@ impl Controller {
         }, "telemetry healthy");
     }
     fn retiring_sessions(&self, now: u64) -> Vec<Expired> {
-        // Mark under the same mutex a claim takes. Network I/O never owns admission
-        // or the registry lock; retiring entries hold their budget, but cannot be returned.
+        // Marked under the mutex a claim takes, so a retiring VM is never handed out.
         let mut sessions = self.sessions.lock().expect("session registry poisoned");
         sessions
             .iter_mut()
@@ -851,7 +843,6 @@ impl Controller {
             })
             .collect()
     }
-    // The entries that keep this name from starting, for a request that waits for them to go.
     fn leaving(&self, subject: &str, vm: &str) -> Vec<Expired> {
         let Some((profile, name)) = vm.split_once('.') else {
             return Vec::new();
@@ -879,8 +870,7 @@ impl Controller {
             let observed = tokio::time::Instant::now();
             let result = async {
                 let Some(pod) = pod else { return Ok(true) };
-                // A failed status read must not prevent cleanup. Retry retains its
-                // existing error/recheck semantics for an already-issued delete.
+                // A failed status read must not keep the pod from being deleted.
                 let current = match self.pods.get_opt(&pod).await {
                     Ok(current) => current,
                     Err(_) if matches!(attempt, ReapAttempt::First) => None,

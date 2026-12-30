@@ -137,7 +137,6 @@ pub(crate) struct Requirement {
     pub kind: String,
     #[serde(default = "thirty_seconds")]
     pub min_remaining_seconds: u64,
-    // Left out, each is empty here so that a conflict names both.
     #[serde(default)]
     pub sign_in: String,
     #[serde(default)]
@@ -445,10 +444,9 @@ pub(crate) struct Jails {
     pub controller_audience: String,
     pub controller_subject: String,
     pub token_file: PathBuf,
-    // Controller-only scheduling setting; do not copy into the strict jail config.
+    // The jail refuses a config key it doesn't know, so this stays with the controller.
     #[serde(default, skip_serializing)]
     pub cpu_request_milli: Option<NonZeroU32>,
-    // The largest file a copy may carry, in or out. The jail gets it with each copy, not in its config.
     #[serde(default = "max_file", rename = "maxFileMiB", skip_serializing)]
     pub max_file_mib: NonZeroU32,
     #[serde(default = "fetch_timeout")]
@@ -456,15 +454,12 @@ pub(crate) struct Jails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Models>,
 }
-/// The guest route to dekopon-gatewayd's model proxy; absent means `models.vm.internal` is not served.
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Models {
-    /// dekopon-gatewayd's proxy listener, an `https://host[:port]` origin.
     pub upstream: String,
-    /// cert-manager Secret in `jails.namespace` holding the jail client certificate.
     pub client_cert_secret: String,
-    /// Written by the controller into each jail's config; ignored in the controller's own.
+    // Written by the controller into each jail's config; ignored in the controller's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
 }
@@ -479,7 +474,6 @@ pub(crate) fn digest_pinned(image: &str) -> bool {
         !name.is_empty() && hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
     })
 }
-// Two references to one digest are one image, whatever repository serves it.
 pub(crate) fn digest(image: &str) -> &str {
     image
         .rsplit_once("@sha256:")
@@ -649,7 +643,6 @@ impl Config {
             }
         }
         for (name, profile) in &self.profiles.0 {
-            // It is the first part of a VM's `{profile}.{name}` in a request's path.
             if name.is_empty() || name.contains(['.', '/']) {
                 errors.push(Conflict::ProfileName(name.clone()));
             }
@@ -728,6 +721,26 @@ impl Config {
             }
         }
         errors
+    }
+}
+
+#[test]
+fn the_kubernetes_example_has_no_conflicts_with_its_options_off_or_on() {
+    let off = include_str!("../examples/kubernetes.yaml");
+    let on = ["#tls ", "#keep ", "#signin ", "#models ", "#otlp "]
+        .iter()
+        .fold(off.to_owned(), |text, option| text.replace(option, ""));
+    for manifest in [off, on.as_str()] {
+        let objects: Vec<_> = serde_yaml_ng::Deserializer::from_str(manifest)
+            .map(|object| serde_json::Value::deserialize(object).unwrap())
+            .collect();
+        let config = objects
+            .iter()
+            .find_map(|object| object["data"]["vm-runner.yaml"].as_str())
+            .unwrap();
+        let config: Config = serde_yaml_ng::from_str(config).unwrap();
+        assert!(config.jails.is_some());
+        assert!(config.conflicts().is_empty(), "{:?}", config.conflicts());
     }
 }
 

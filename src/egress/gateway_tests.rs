@@ -575,7 +575,6 @@ async fn punycode_allow_entries_match_dns_and_http_and_remain_ascii_in_spans() {
     assert_eq!(reply.response_code, ResponseCode::NoError);
     assert_eq!(reply.answers.len(), 1);
     drop(dns);
-    // CONNECT's HTTP allow-check requires no external lookup or upstream connection.
     let mut http = TcpStream::connect(gateway.proxy.addr).await.unwrap();
     http.write_all(format!("CONNECT {name}:443 HTTP/1.1\r\nHost: {name}:443\r\n\r\n").as_bytes())
         .await
@@ -724,7 +723,6 @@ impl ModelPki {
             .unwrap()
             .to_vec()
     }
-    /// dekopon-gatewayd's side of the contract: a client certificate chained to the CA is required.
     fn server(&self) -> Arc<ServerConfig> {
         let (cert, key) = self.leaf(
             rcgen::SanType::DnsName("localhost".try_into().unwrap()),
@@ -814,7 +812,6 @@ async fn models_route_forwards_one_jail_session_and_subject_without_guest_traile
     let first = pki.client(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    // The fourth request runs after the client certificate rotates on disk.
     let peer = tokio::spawn(model_upstream(listener, pki.server(), 4));
     let route = models::Route::new(
         &format!("https://localhost:{port}"),
@@ -824,7 +821,6 @@ async fn models_route_forwards_one_jail_session_and_subject_without_guest_traile
     )
     .unwrap();
     let mut egress = local_egress();
-    // The route must not depend on the allowlist or on the private-address exception.
     egress.allow_private.clear();
     let gateway = Gateway::with_models(
         egress,
@@ -849,7 +845,6 @@ async fn models_route_forwards_one_jail_session_and_subject_without_guest_traile
             "POST {path} HTTP/1.1\r\nHost: models.vm.internal\r\n{FORGED}authorization: Bearer {GUEST_TOKEN}\r\nTransfer-Encoding: chunked\r\nTrailer: x-dekopon-vm-session, x-dekopon-vm-subject, x-checksum\r\nConnection: close\r\n\r\n2\r\n{{}}\r\n0\r\nx-dekopon-vm-session: forged-trailer\r\nx-dekopon-vm-subject: dekopon:forged-trailer\r\nx-checksum: kept\r\n\r\n"
         )
     };
-    // SNI on the gateway's :443.
     let stream = TcpStream::connect(gateway.https).await.unwrap();
     let tls = TlsConnector::from(Arc::clone(&gateway.proxy.tls))
         .connect(ServerName::try_from(models::HOST).unwrap(), stream)
@@ -858,13 +853,11 @@ async fn models_route_forwards_one_jail_session_and_subject_without_guest_traile
     let (status, guest_body) = exchange(tls, &request("/v1/messages?mode=verify")).await;
     assert_eq!(status, 200);
     assert_eq!(guest_body, "model");
-    // Origin-form Host on :80.
     let stream = TcpStream::connect(gateway.proxy.addr).await.unwrap();
     assert_eq!(
         exchange(stream, &request("/v1/responses")).await,
         (200, "model".into())
     );
-    // CONNECT, then TLS inside the tunnel.
     let mut stream = TcpStream::connect(gateway.proxy.addr).await.unwrap();
     stream
         .write_all(
@@ -885,7 +878,6 @@ async fn models_route_forwards_one_jail_session_and_subject_without_guest_traile
         exchange(tls, &request("/v1/chat/completions")).await,
         (200, "model".into())
     );
-    // cert-manager rotates the Secret; the next connection presents the new pair.
     let second = pki.client(dir.path());
     let stream = TcpStream::connect(gateway.proxy.addr).await.unwrap();
     assert_eq!(
@@ -923,7 +915,6 @@ async fn models_route_forwards_one_jail_session_and_subject_without_guest_traile
         // forwarded trailer fields; the request still carries real body trailer frames.
         assert!(request.trailers.is_none());
         assert_eq!(request.headers[header::HOST], format!("localhost:{port}"));
-        // The guest's token is left for dekopon-gatewayd to drop; the jail adds no credential.
         assert_eq!(
             request.headers[header::AUTHORIZATION],
             format!("Bearer {GUEST_TOKEN}")
@@ -935,7 +926,6 @@ async fn models_route_forwards_one_jail_session_and_subject_without_guest_traile
     assert_eq!(received.len(), 4);
 
     let (spans, logs) = gateway.proxy.finish_with_logs().await;
-    // Four forwarded requests plus the CONNECT envelope.
     assert_eq!(
         spans
             .iter()
@@ -1083,7 +1073,6 @@ fn models_upstream_is_an_https_origin_and_subject_is_namespace_name() {
         )
     );
     assert_eq!(models::upstream("https://dekopon").unwrap().2, 443);
-    // An IPv6 literal keeps its brackets in the authority but not in the TLS server name.
     assert_eq!(
         models::upstream("https://[::1]:9090").unwrap(),
         (

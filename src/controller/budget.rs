@@ -56,7 +56,6 @@ pub(super) struct Full {
     pub(super) max_sessions: Option<u32>,
 }
 impl Full {
-    // Found at a start that was admitted: a disk that is deleted for room on paper could not be.
     pub(super) fn of_disks(most: u64, held: u64, needed: u64) -> Self {
         Self {
             message: format!(
@@ -73,7 +72,6 @@ pub(super) struct Claim<'a> {
     pub(super) memory: u64,
     pub(super) disk: u64,
 }
-// Stopped VMs are not counted: their disks go when a drive needs the room.
 fn disks_in_use<'a>(vms: impl IntoIterator<Item = &'a Session>) -> u64 {
     vms.into_iter()
         .map(Session::disk)
@@ -182,8 +180,6 @@ impl Claim<'_> {
         }
     }
 
-    // `own` starts with the VMs whose closing loses least, so those that would lose more are only
-    // named when the rest would not do, and none are when those already closing will do.
     fn making_room<'s>(&self, vms: &[&Session], own: &[&'s Session]) -> Option<Vec<&'s Session>> {
         let enough = |closed: &[&Session]| {
             self.fits(

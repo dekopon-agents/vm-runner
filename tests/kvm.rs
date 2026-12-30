@@ -86,7 +86,6 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         let result = exec(&api, &token, "node -e \"require('node:dns').resolve4('example.com',(e,a)=>{if(e||JSON.stringify(a)!=='[\\\"10.0.2.1\\\"]')process.exit(1)})\" && curl --fail --http1.1 --max-time 15 https://example.com").await;
         assert!(result["stdout"].as_str().unwrap().contains("Example Domain"));
         assert!(!tokio::fs::try_exists("/usr/bin/curl").await.unwrap());
-        // The guest's forged subject is replaced by the jail's, over mTLS, outside the allowlist.
         let result = exec(&api, &token, "curl --fail --silent --show-error --http1.1 --max-time 15 -H 'x-dekopon-vm-subject: test:forged' -H 'content-type: application/json' -d '{\"model\":\"claude-opus\"}' https://models.vm.internal/v1/messages").await;
         assert_eq!(result["stdout"], "model");
         let seen = received_models.requests.lock().await.recv().await.unwrap();
@@ -164,7 +163,6 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         only_a_program_started_with_setsid_outlives_its_command(&api, &token).await;
         exec(&api, &token, "browse open 'data:text/html,<title>CDP proof</title><body style=\"background:#174b72;color:white\"><p>CDP proof without heading</p></body>'").await;
         assert_eq!(exec(&api, &token, "browse eval \"document.querySelector('h1') === null\"").await["stdout"], "true\n", "proof tab must have no heading");
-        // A failed encoder must leave the artifact namespace untouched.
         let failure = exec_for(&api, &token, "set -eu; d=$(mktemp -d /home/jail/failed-encode.XXXXXX); printf '#!/bin/sh\\neval \"out=\\${$#}\"\\nprintf junk > \"$out\"\\necho FORCED_ENCODER_FAILURE >&2\\nexit 42\\n' > \"$d/ffmpeg\"; chmod +x \"$d/ffmpeg\"; code=0; PATH=\"$d:/usr/local/bin:/usr/bin:/bin\" record-cdp rejected || code=$?; rm -rf \"$d\"; test \"$code\" -ne 0; echo ENCODE_FAILED", LONGEST_MS).await;
         assert_capture_seconds(&failure);
         assert_eq!(exec(&api, &token, "browse eval \"typeof window.recordTimer === 'undefined' && document.querySelector('[data-cdp-recording]') === null\"").await["stdout"], "true\n", "record-cdp must leave the page unchanged");
@@ -174,7 +172,6 @@ async fn jail_vmm_has_no_new_privileges_and_confined_identity_and_egress() {
         let files = list_artifacts(&api, &token).await;
         assert!(!files.iter().any(|f| f["name"].as_str().unwrap().contains("rejected")));
 
-        // Record the most recently opened tab and compare every observed artifact to final content.
         let (result, sampled) = exec_while_listing_artifacts(&api, &token, "record-cdp proof").await;
         assert!(!sampled.is_empty(), "no listing completed while the recording command ran");
         println!("encode stdout: {}", result["stdout"]);
@@ -214,7 +211,6 @@ while test -d /scratch/recordings/active && test "$(date +%s)" -lt "$end"; do
     sleep 0.2
 done
 echo "peak_used_kib=$peak""#);
-        // The recording takes five minutes, so its first watch is also the command of 200 seconds.
         let began = tokio::time::Instant::now();
         let first = exec_for(&api, &token, &watch(200), LONGEST_MS).await;
         assert!((199..230).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
@@ -237,7 +233,6 @@ echo "peak_used_kib=$peak""#);
         "VMM must be reaped before daemon exit"
     );
 }
-// The controller's token and the issuer that vouches for it.
 async fn controller(peers: &mut JoinSet<()>) -> (String, String) {
     let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
     let point = key.public_key().as_ref();
@@ -333,7 +328,6 @@ async fn end(mut child: Child) -> std::process::ExitStatus {
         .unwrap()
 }
 const SESSION: &str = "01960000-0000-7000-8000-000000000001";
-/// A caller of the jail that `jail` starts, which answers for its own session alone.
 fn api() -> reqwest::Client {
     let session = reqwest::header::HeaderValue::from_static(SESSION);
     reqwest::Client::builder()
@@ -868,9 +862,8 @@ const GUESTS: &[(&str, &[(&str, &str)])] = &[(
     "test:kvm-vm",
     &[("sol", "/v1/responses"), ("claude-opus", "/v1/messages")],
 )];
-/// dekopon-gatewayd's side of the contract: TLS that requires a client certificate from the test CA,
-/// which the jail reads from `/models-tls` like the controller-mounted Secret, then the model
-/// proxy's grant check on the jail-asserted subject before anything reaches a model upstream.
+// This fake mirrors dekopon-gatewayd, which authenticates the jail by mTLS and checks the asserted
+// subject's grant before forwarding a model request.
 async fn model_upstream() -> (
     impl std::future::Future<Output = ()> + Send + 'static,
     ModelUpstream,

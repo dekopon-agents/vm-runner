@@ -61,7 +61,6 @@ impl From<Vec<Failure>> for NotExecuted {
         }
     }
 }
-// Guest-only measurements never enter the controller-facing OpenAPI response.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GuestExecuted {
@@ -70,7 +69,6 @@ struct GuestExecuted {
     stderr: String,
     truncated: bool,
     duration_ms: Option<u64>,
-    // Left out by an agent whose command ended in time.
     #[serde(default)]
     timed_out: bool,
     cpu_us: Option<u64>,
@@ -150,9 +148,7 @@ pub(super) struct State {
     ready: Arc<AtomicBool>,
     stopping: watch::Sender<bool>,
 }
-// How long a site may take to answer one login; the command's own limit may leave it less.
 const SIGN_IN: Duration = Duration::from_secs(30);
-// The logins the profile declares, and the way to the sites that take them.
 #[derive(Default)]
 pub(super) struct Sites {
     required: Requirements,
@@ -250,7 +246,6 @@ impl State {
             if !failures.is_empty() {
                 return Ok::<_, poem::Error>(Err(failures.into()));
             }
-            // The command has what the sign-ins left of its limit.
             let left = match logins {
                 [] => input.deadline_ms,
                 _ => u32::try_from(ends.saturating_duration_since(Instant::now()).as_millis())

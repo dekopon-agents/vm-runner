@@ -248,7 +248,6 @@ impl From<Error> for VmRefusal {
         }
     }
 }
-// Every refusal but the 400 and 401 that a route's own response carries.
 #[derive(ApiResponse)]
 enum Refused {
     #[oai(status = 403)]
@@ -376,7 +375,6 @@ pub(super) async fn json<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-// What a request asks of a VM, which decides whether it may start one.
 #[derive(Clone, Copy)]
 pub(super) enum Use {
     Command,
@@ -399,11 +397,9 @@ impl Use {
         }
     }
 }
-// A VM that has one of these is in use; its idle time counts from the drop of the last.
 pub(super) struct InUse {
     controller: Arc<Controller>,
     pub(super) key: String,
-    // Not the key, which is the pod's name for a VM from before a restart.
     pub(super) session: String,
     pub(super) line: Arc<line::Line>,
 }
@@ -418,7 +414,6 @@ impl Drop for InUse {
         }
     }
 }
-// One request's hold on its VM and how long it may take.
 struct Request<'a> {
     vm: Arc<InUse>,
     purpose: Use,
@@ -446,7 +441,6 @@ impl Controller {
             key,
         })
     }
-    // A claim that first lets this name's last VM leave its drive.
     async fn admit(
         self: &Arc<Self>,
         subject: &str,
@@ -472,7 +466,6 @@ impl Controller {
             }
         }
     }
-    // Only the jail that was started for `session` takes the request.
     pub(super) async fn request(
         &self,
         session: &str,
@@ -510,7 +503,6 @@ impl Controller {
         headers: &hyper::HeaderMap,
         starting: Starting,
     ) -> Result<url::Url, Error> {
-        // The start ahead may have booted or retired this VM since the caller joined its line.
         let session = self.current(&request.vm.key)?;
         let cold = session.pod.is_none();
         if cold {
@@ -529,7 +521,6 @@ impl Controller {
         let span = tracing::Span::current();
         let began = Instant::now();
         let start = tokio::task::spawn_blocking(move || {
-            // Shutdown waits for the permit, and the VM is in use until the start is over.
             let _held = permit;
             tracing::dispatcher::with_default(&dispatch, || {
                 runtime.block_on(
@@ -644,7 +635,6 @@ impl Controller {
         let mut result = tokio::select! {
             biased;
             answered = answered => answered?,
-            // Closing the connection makes the jail end the command.
             () = line.retired() => return Err(Error::Unknown(ended.into())),
             () = caller.disconnected() => return Err(Error::HungUp),
         };
@@ -705,7 +695,6 @@ impl Api {
             let result = match controller.exec(&subject, &vm, body.0, request).await {
                 Ok(result) => result,
                 Err(error) => match error {
-                    // The request was sound and its command did not run, which is a result.
                     Error::Busy
                     | Error::LateTurn
                     | Error::StillStarting

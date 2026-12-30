@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Set before starting threads: VMM-created sockets must admit the launcher's fsGroup.
         rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o007));
     }
-    // Reserve room beyond egress's 255 connection/lookup pairs for bounded API workers.
+    // Above Tokio's default of 512, which egress's 255 connections and their lookups can fill.
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .max_blocking_threads(1024)

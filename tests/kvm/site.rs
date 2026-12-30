@@ -11,7 +11,6 @@ use tokio_rustls::rustls::{self, ServerConfig, pki_types::PrivatePkcs8KeyDer};
 pub(crate) const ROOT: &str = "VM_RUNNER_TEST_ROOT";
 const HEADER: &str = "x-dekopon-vm-precondition";
 
-/// `https://site.example` inside this container. A login signs in the person its `jti` names.
 pub(crate) struct Site {
     pub(crate) root: tempfile::NamedTempFile,
 }
@@ -110,7 +109,6 @@ impl Site {
         Self { root }
     }
 }
-/// The first command brings the login, and the guest has nothing of it but its effect.
 pub(crate) async fn sign_in(api: &reqwest::Client, token: &str, person: &str, login: &str) {
     let entry = json!([{"name":"site","kind":"jwt","id":"receipt","value":login,"expiresAt":claims(login)["exp"]}]);
     let script = "test ! -e /run/preconditions; curl --fail --silent --show-error --max-time 15 --include https://site.example/";

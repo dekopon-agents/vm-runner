@@ -1,14 +1,10 @@
-# Tracing span guards are RAII handles on a thread-local stack. Holding one across `.await`
-# reparents every span opened by whatever task the executor resumes on that thread.
 await-holding-invalid-types = [
     { path = "tracing::span::Entered", reason = "guard across .await corrupts trace parenting; use span.in_scope(..) or .instrument(span)" },
     { path = "tracing::span::EnteredSpan", reason = "use tracing::Instrument instead of entering a span across .await" },
 ]
 
-# Concurrency: every task, thread and queue has an owner, a bound and a shutdown path. The raw forms
-# below skip one of those, so a use needs a site `#[expect(clippy::disallowed_methods, reason = "…")]`
-# naming its owner and bound; the reason is the registry, and rustc fails an expectation that no
-# longer fires. See AGENTS.md "Concurrency" for the forms to use instead. Tests spawn freely.
+# Every task, thread and queue has an owner, a bound and a way to stop. Where one of these has to stay,
+# say so there: `#[expect(clippy::disallowed_methods, reason = "owner: …; bound: …")]`.
 disallowed-methods = [
     { path = "tokio::task::spawn", reason = "a detached task has no owner; spawn into a JoinSet the owner joins at shutdown", allow-invalid = true },
     { path = "tokio::runtime::Handle::spawn", reason = "a detached task has no owner; spawn into a JoinSet the owner joins at shutdown", allow-invalid = true },

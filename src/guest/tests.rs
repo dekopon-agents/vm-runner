@@ -25,7 +25,6 @@ pub(crate) async fn serve_one(stream: impl AsyncRead + AsyncWrite + Unpin) -> Re
     guest.serve(stream).await
 }
 
-// Serves Firecracker's vsock handshake and every later connection from one guest and one home.
 pub(crate) async fn serve_vsock(listener: tokio::net::UnixListener, home: PathBuf) {
     let guest = std::sync::Arc::new(guest_at(home));
     let mut connections = tokio::task::JoinSet::new();
@@ -37,7 +36,6 @@ pub(crate) async fn serve_vsock(listener: tokio::net::UnixListener, home: PathBu
             stream.read_exact(&mut hello).await.unwrap();
             assert_eq!(&hello, b"CONNECT 1024\n");
             stream.write_all(b"OK 1234\n").await.unwrap();
-            // A peer that leaves mid-copy is the business of the test that did it.
             let _served = guest.serve(stream).await;
         });
     }
@@ -574,10 +572,9 @@ async fn detached_descendants_survive_and_exec_cgroups_are_reaped() {
             "repeated exec leaked a cgroup"
         );
     }
-    drop(survivors); // Kill only test-owned daemons; production preserves them.
+    drop(survivors);
 }
 
-// The guest's PID 1 is tini with the agent as its only child; `tini -s` stands in for PID 1 here.
 #[cfg(target_os = "linux")]
 #[test]
 fn orphaned_grandchildren_are_reaped_by_init_while_exec_exit_codes_stay_exact() {
@@ -601,7 +598,6 @@ fn orphaned_grandchildren_are_reaped_by_init_while_exec_exit_codes_stay_exact() 
 async fn agent_under_init() {
     let init = std::os::unix::process::parent_id();
     let (_dir, guest) = guest();
-    // Like `browse`, each exec leaves a setsid orphan that outlives it and exits later.
     let responses = futures_util::future::join_all((0..8).map(|code| {
         call(
             &guest,

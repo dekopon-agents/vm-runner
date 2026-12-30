@@ -67,7 +67,6 @@ fn disk_config(issuer: &str) -> Value {
     value
 }
 
-// One jail to a container, so each start is a run of its own; KVM_DRIVE says which.
 #[tokio::test]
 #[ignore = "ci/kvm-pr-guest.sh runs it three times over one /drive"]
 async fn a_kept_disk_brings_back_a_file_a_package_and_a_cookie_and_starts_when_full() {

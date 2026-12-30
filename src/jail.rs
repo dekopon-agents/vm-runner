@@ -234,7 +234,7 @@ async fn firecracker_exit(status: std::process::ExitStatus, work: &Path) -> Erro
     let line = async {
         let file = tokio::fs::File::open(work.join("console/serial.log")).await?;
         let mut bytes = Vec::new();
-        // C2 caps trace attributes at 4096 bytes; one extra byte preserves the truncation marker.
+        // One byte over the 4,096 an attribute holds, so the cut shows.
         BufReader::new(file.take(4097))
             .read_until(b'\n', &mut bytes)
             .await?;
@@ -272,7 +272,6 @@ async fn launch(
             &serde_json::to_vec(&vm_config(image, digest, work, &scratch, shape))?,
         )
         .await?;
-        // Kubernetes mounts a separately bounded emptyDir here; direct jail runs create it.
         tokio::fs::create_dir_all(work.join("console")).await?;
         let console = shared_file(&work.join("console/serial.log"), &[])
             .await?
@@ -307,7 +306,6 @@ fn log_jail_ready(pid: Option<u32>) {
     }, "jail ready");
 }
 
-// How long the guest may take to end its programs and write everything to a drive that is kept.
 const SETTLE: Duration = Duration::from_secs(10);
 
 pub async fn run(
@@ -359,7 +357,6 @@ pub async fn run(
     let runtime = tokio::runtime::Handle::current();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let session = session.to_owned();
-    // One joined lifecycle worker owns the VMM and synchronous span exports through shutdown.
     let lifecycle = async move {
         let logins = crate::egress::push::Logins::new(selected.egress.allow.clone());
         let login_reader = logins.reader();
@@ -393,7 +390,6 @@ pub async fn run(
         let handle = tokio::runtime::Handle::current();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let api_stop = stopping.clone();
-        // The lifecycle joins exactly the gateway and API workers after stopping the VM.
         workers.spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatch, || {
                 handle.block_on(async {

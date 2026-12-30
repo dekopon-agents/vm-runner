@@ -35,7 +35,6 @@ impl Stack {
         let key = Key::of(subject, profile, name);
         self.f.controller.drives.as_ref().unwrap().directory(&key)
     }
-    // What a jail and its guest leave on the disk.
     fn write(&self, vm: &str) -> PathBuf {
         let file = self.drive(SUBJECT, vm).join(FILE);
         std::fs::write(&file, "x".repeat(3 << 20)).unwrap();
@@ -77,7 +76,6 @@ impl Stack {
         let made = captured.iter().filter(|made| made["kind"] == "Pod");
         made.cloned().collect()
     }
-    // The bytes a jail gives a disk before its first start.
     fn grow(&self, vm: &str, gib: u64) {
         let file = std::fs::File::create(self.drive(SUBJECT, vm).join(FILE)).unwrap();
         file.set_len(gib << 30).unwrap();
@@ -99,7 +97,6 @@ impl Stack {
             TestClient::new(endpoint).default_header("Authorization", format!("Bearer {token}")),
         );
     }
-    // Restarts the runner as if the operator had changed its file.
     async fn restart_with(&mut self, change: impl FnOnce(&mut Config)) {
         self.client = Arc::new(TestClient::new(
             poem::endpoint::make_sync(|_| "").map_to_response().boxed(),
@@ -254,7 +251,6 @@ async fn two_callers_with_one_name_never_start_on_each_others_disk() {
         "only the caller's own"
     );
 
-    // Only the record beside a disk says whose it is.
     let (mine, theirs) = (s.drive(SUBJECT, VM), s.drive(OTHER, VM));
     std::fs::remove_dir_all(&theirs).unwrap();
     std::fs::rename(&mine, &theirs).unwrap();
@@ -287,7 +283,6 @@ async fn a_disk_that_needs_room_takes_the_least_recently_used_stopped_one_and_ne
     assert_eq!(s.stopped_names().await, ["a", "c"]);
     assert!(!s.drive(SUBJECT, "travel.b").exists());
 
-    // Something still holds the older of the two.
     let held = std::fs::File::open(s.drive(SUBJECT, "travel.c")).unwrap();
     held.lock().unwrap();
     s.run("travel.newer").await;
@@ -342,7 +337,6 @@ async fn a_vm_that_was_admitted_and_never_started_takes_no_room_from_a_stopped_o
         assert_eq!(s.stopped_names().await, ["a"], "{unstarted:?}");
         assert!(!s.drive(SUBJECT, "travel.c").exists());
 
-        // Once it does start, it needs the room.
         drop(admitted);
         s.run("travel.c").await;
         assert_eq!(s.stopped_names().await, [""; 0], "{unstarted:?}");

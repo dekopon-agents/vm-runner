@@ -33,7 +33,6 @@ pub(crate) fn valid_cookie(name: &str) -> bool {
             .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'=' | b';' | b','))
 }
 
-/// An HTTPS origin the profile opens. Only one of these is ever sent a login.
 #[derive(Clone)]
 pub(crate) struct Site {
     host: String,
@@ -55,7 +54,6 @@ impl fmt::Display for Site {
     }
 }
 
-/// A login, where its site takes it, and the one cookie the site answers with that is held here.
 pub(crate) struct SignIn {
     pub(crate) site: Site,
     pub(crate) path: String,
@@ -81,7 +79,6 @@ struct Held {
     value: Vec<u8>,
 }
 
-/// The session cookie of each host the VM is signed in to, in the jail's memory only.
 #[derive(Default)]
 pub(super) struct Sessions(watch::Sender<BTreeMap<String, Held>>, OnceLock<String>);
 
@@ -128,7 +125,6 @@ impl Engine {
     }
 }
 
-/// Where a request went, and the session it left with.
 pub(super) struct Sent {
     host: String,
     held: Option<Held>,
@@ -168,7 +164,6 @@ fn deleted(attributes: &str) -> bool {
         .is_some_and(|date| date.timestamp() <= Timestamp::now())
 }
 
-/// Takes the named cookie out of an answer and says what the answer made of it.
 fn take(headers: &mut HeaderMap, name: &str) -> Option<Set> {
     let mut set = None;
     let kept: Vec<_> = headers
@@ -200,7 +195,6 @@ fn take(headers: &mut HeaderMap, name: &str) -> Option<Set> {
 }
 
 impl Sessions {
-    /// Puts the held cookie on a request, in place of any the guest sent by that name.
     pub(super) fn attach(&self, uri: &Uri, headers: &mut HeaderMap) -> Result<Sent, Error> {
         let host = canonical(uri.host().unwrap_or_default());
         let https = uri.scheme() == Some(&Scheme::HTTPS);
@@ -229,8 +223,7 @@ impl Sessions {
         Ok(Sent { host, held })
     }
 
-    /// Hides the held cookie from the guest and keeps what the site changed it to. An answer to a
-    /// request that left with another session, or none, changes nothing.
+    // An answer to a request that left with an older session must not replace the new one.
     pub(super) fn capture(&self, sent: &Sent, headers: &mut HeaderMap) {
         self.0.send_if_modified(|sessions| {
             let current = sessions.get(&sent.host).cloned();
@@ -256,11 +249,8 @@ impl Sessions {
     }
 }
 
-/// Signs the VM in to sites, by the way its own requests go out.
 pub(crate) struct SignIns(pub(super) Arc<Engine>);
 impl SignIns {
-    /// Sends the login once and holds the session the site answers with. A failure leaves an
-    /// earlier session as it was.
     pub(crate) async fn sign_in(&self, to: &SignIn, ends: Instant) -> Result<(), Failed> {
         self.0.check_site(&to.site.host, Access::SignIn)?;
         let value = self.present(to, ends).await??;
@@ -293,7 +283,6 @@ impl SignIns {
             let (mut parts, body) = answer.into_parts();
             let status = parts.status;
             let taken = status.is_success() || status.is_redirection();
-            // The page of a site that signed the VM in is not waited for.
             if taken && let Some(Set::To(value)) = take(&mut parts.headers, &to.cookie) {
                 return Ok(Ok(value));
             }
@@ -314,7 +303,6 @@ impl SignIns {
     }
 }
 
-// The status is the answer. A page that stalls or breaks off only shortens its words.
 async fn words(mut body: Incoming, login: &str, ends: Instant) -> String {
     let mut bytes = Vec::new();
     while bytes.len() < WORDS + login.len()

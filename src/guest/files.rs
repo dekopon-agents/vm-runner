@@ -26,7 +26,6 @@ pub(crate) enum Copy {
     #[serde(rename = "files.write")]
     In { path: PathBuf, bytes: u64 },
 }
-// After `File` come its bytes. After `Ready` the other side sends its own, and `Written` ends that.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(crate) enum CopyReply {
@@ -37,8 +36,8 @@ pub(crate) enum CopyReply {
     NotExecuted(Refused),
 }
 
-// The agent is root, so a copy is the work of a child with the guest user's identity: what that user
-// may not open, the kernel refuses. The child speaks the frame protocol on the socket that is its stdin.
+// The agent is root, so a copy is the work of a child with the guest user's identity: what that
+// user may not open, the kernel refuses.
 pub(super) struct Worker {
     pub(super) program: PathBuf,
     pub(super) args: &'static [&'static str],
@@ -222,7 +221,6 @@ async fn receive(path: &Path, bytes: u64, socket: &mut UnixStream) -> Result<(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    // Unlinked on every way out but the rename.
     let beside = tempfile::Builder::new()
         .prefix(".copy-")
         .permissions(Permissions::from_mode(0o666))

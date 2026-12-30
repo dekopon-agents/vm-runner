@@ -13,8 +13,8 @@ use std::{
 };
 
 const RECORD: &str = "drive.json";
-// None is a drive anyone can start on: one is not finished, one is being deleted, and one makes way
-// for the drive its name says, and comes back if that is never made.
+// What a runner that died left to do: clear an unfinished drive and a deleted one, and put back one
+// that made way for a drive that was never made.
 const UNFINISHED: &str = ".new-";
 const DELETED: &str = ".gone-";
 const MOVED: &str = ".for-";
@@ -31,8 +31,6 @@ pub(crate) enum Error {
     Held,
 }
 
-// Whose drive it is. The runner knows its caller only as a service account; `of` is the one place
-// that says so.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Key {
     owner: String,
@@ -72,7 +70,6 @@ struct Record {
 
 pub(super) struct Stored {
     pub(super) key: Key,
-    // What it may grow to, set when it was made.
     pub(super) disk: u64,
     used: SystemTime,
 }
@@ -87,7 +84,6 @@ impl Stored {
 
 struct Found {
     stored: Vec<Stored>,
-    // The size of each whose record cannot be read, if its file has it. They still take room.
     unread: Vec<Option<u64>>,
 }
 
@@ -96,12 +92,10 @@ pub(super) enum Then {
     Keep,
     Delete,
 }
-// The drive a VM's registry entry has for as long as the entry lives.
 #[derive(Clone)]
 pub(super) struct Attached {
     pub(super) key: Key,
     pub(super) disk: u64,
-    // An earlier VM used it, so there may be files to copy out.
     pub(super) kept: bool,
     pub(super) then: Then,
 }
@@ -127,7 +121,6 @@ struct Locked {
     _lock: File,
 }
 impl Locked {
-    // `at` is where the drive is now, `directory` where a start looks for it.
     fn take(key: Key, directory: PathBuf, at: &Path) -> Result<Self, Error> {
         let lock = File::open(at)?;
         lock.try_lock().map_err(|error| match error {
@@ -163,8 +156,6 @@ fn rename(from: &Path, prefix: &str) -> io::Result<PathBuf> {
     fs::rename(from, &to)?;
     Ok(to)
 }
-// Out of the way of a new drive, and deleted only once that exists. Dropped before then, it waits for
-// `Drives::open`, as it does when the runner dies.
 #[must_use]
 pub(super) struct Moved {
     drive: Locked,
@@ -216,7 +207,8 @@ pub(super) fn in_order_of_return(mut moved: Vec<Moved>) -> Vec<Moved> {
     moved.sort_by_key(Moved::is_for_its_own_vm);
     moved
 }
-// Renamed away, so no start finds it. Its blocks go when it is cleared, outside the registry's lock.
+// Renamed under the registry's lock so no start finds it, and cleared outside it, which takes
+// longer.
 #[must_use]
 pub(super) struct Deleted {
     drive: Locked,
@@ -245,8 +237,8 @@ fn clear(renamed: &Path) {
     }
 }
 
-// The directory is the only record of a stopped VM, and its names say what a runner that died had
-// left to do. Callers hold the registry's lock from a decision to its rename.
+// The directory is the only record of a stopped VM. Hold the registry's lock from a decision to its
+// rename.
 pub(super) struct Drives {
     root: PathBuf,
 }
@@ -326,8 +318,6 @@ impl Drives {
         }
         Ok(Some(stored))
     }
-    // The drive a pod left by an earlier runner was given, and its size if that can be read.
-    // `of_pod` is whose the pod says it is, for when the record cannot be read.
     pub(super) fn given(
         &self,
         directory: &Path,
@@ -443,8 +433,7 @@ fn is_attached(sessions: &Sessions, key: &Key) -> bool {
     sessions.values().any(|vm| vm.is_on(key))
 }
 impl Controller {
-    // What a new entry for this name takes. Its last VM must be gone first: two on one ext4 would
-    // destroy it.
+    // Its last VM must be gone first: two on one ext4 would destroy it.
     pub(super) fn drive_for(
         &self,
         sessions: &Sessions,
@@ -467,15 +456,14 @@ impl Controller {
             then: Then::Keep,
         }))
     }
-    // The record's time is when the VM was last used. It is written as requests come and go, because
-    // a pod can end while no runner is there to say so.
+    // The time is written as requests come and go, because a pod can end while no runner is there
+    // to say so.
     pub(super) fn record_use(&self, vm: &Session) {
         let (Some(drives), Some(drive)) = (&self.drives, &vm.drive) else {
             return;
         };
         match drives.touch(&drive.key, SystemTime::now()) {
             Ok(()) => {}
-            // The first start has not made it yet.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 tracing::warn!(name: "vm_runner.drive.use_not_recorded", target: crate::config::Category::VmLifecycle.target(), {
@@ -486,7 +474,6 @@ impl Controller {
             }
         }
     }
-    // Makes the drive of a VM about to start, and then deletes the ones that made way for it.
     pub(super) fn attach(&self, session_key: &str) -> Result<(), proxy::Error> {
         let Some(drives) = &self.drives else {
             return Ok(());
@@ -547,7 +534,6 @@ impl Controller {
         let (attached, mut stopped): (Vec<_>, Vec<_>) = stored
             .into_iter()
             .partition(|drive| is_attached(sessions, &drive.key));
-        // One of unknown size may take all the room there is.
         let unread = unread.into_iter().map(|disk| disk.unwrap_or(most));
         let mut held = attached
             .iter()
@@ -594,7 +580,6 @@ impl Controller {
         }
         Ok(())
     }
-    // The VM's pod is gone and its entry is out of the registry, whose lock the caller still holds.
     pub(super) fn detach(
         &self,
         sessions: &Sessions,
@@ -607,7 +592,6 @@ impl Controller {
         if is_attached(sessions, key) {
             return Ok(None);
         }
-        // A start refused before its drive was made leaves none.
         if *then == Then::Delete && drives.find(key)?.is_some() {
             return drives.delete(key, Why::Closed).map(Some);
         }

@@ -105,6 +105,7 @@ jobs:
       - run: python3 -m unittest discover -s ci -p 'test_*.py'
       - run: cargo build --locked --bin vm-runnerd
       # GitHub services cannot supply the `run` argument required by Quickwit's entrypoint.
+      # The harness reads the index otel-traces-v0_7. Quickwit 0.9.1 writes otel-traces-v0_9.
       - name: Start Quickwit service
         run: >-
           docker run --detach --name conformance-quickwit

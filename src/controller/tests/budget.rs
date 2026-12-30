@@ -403,7 +403,6 @@ async fn a_labelled_pod_this_runner_cannot_adopt_is_closed_at_start_and_counts_u
             Controller::new(config(), Client::new(service, "jails")),
             async {
                 let (request, send) = mock.next_request().await.unwrap();
-                // Kubernetes leaves out every pod without the runner's label.
                 assert_eq!(
                     request.uri().query().unwrap().trim_matches('&'),
                     "labelSelector=vm-runner%2Fsession"
@@ -448,7 +447,6 @@ async fn a_labelled_pod_this_runner_cannot_adopt_is_closed_at_start_and_counts_u
 async fn a_failed_delete_at_start_leaves_the_older_pod_counted_and_the_reaper_deletes_it() {
     let mut older = pod();
     older["spec"]["containers"][0]["image"] = json!("older@sha256:abc");
-    // No limit: it may take the whole machine.
     older["spec"]["containers"][0]["resources"] = json!({});
     let (service, mut mock) = tower_test::mock::pair();
     let (controller, ()) = tokio::join!(

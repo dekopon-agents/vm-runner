@@ -262,7 +262,6 @@ mod tests {
         tracing::dispatcher::with_default(&dispatch, || {
             let mut firewall = Firewall::new();
             firewall.observe(read, Interval::Regular);
-            // Set a known interval so the missed-sample branch differs from a regular tick.
             firewall.since = Instant::now() - ROLLUP_INTERVAL * 2;
             firewall.record(
                 Counters {

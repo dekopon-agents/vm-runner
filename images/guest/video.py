@@ -8,6 +8,9 @@ import tempfile
 
 ARTIFACTS = Path(os.environ.get('BROWSE_ARTIFACTS', '/artifacts'))
 SCRATCH = Path('/scratch/recordings')
+# Frames come from CDP because nothing else fits one vCPU and 512 MiB: a second Playwright context with
+# recordVideo gave 12 KB of blank frames, 40 screenshots took over 3.5 minutes, and both used up the
+# pod's 640 MiB. zerolatency and one thread keep the encoder from buffering.
 H264 = ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
         '-threads', '1', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
 

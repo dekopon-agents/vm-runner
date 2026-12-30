@@ -180,7 +180,6 @@ async fn the_jail_runs_a_command_whose_login_host_is_not_allowed_and_none_whose_
     response
         .assert_text("egress push refused: a token names no paths")
         .await;
-    // The absent guest leaves the started command's outcome unknown.
     exec("elsewhere.example", json!(["/"]))
         .await
         .assert_status(StatusCode::BAD_GATEWAY);
@@ -268,7 +267,6 @@ async fn a_command_may_sign_its_vm_in_and_no_guest_trace_or_log_has_the_login_or
             .await
             .unwrap()
     };
-    // The command's own view of the site: everything it was given and everything it got back.
     let runs = async |header: Option<&str>, person: &str| {
         let guest = async {
             let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
@@ -425,7 +423,6 @@ async fn a_sign_in_takes_its_time_from_the_commands_limit_and_ends_with_its_call
         let (_stream, frame) = request(listener.accept().await.unwrap().0).await;
         frame["deadlineMs"].as_u64().unwrap()
     };
-    // This site answers at once and never ends its page.
     let last = [("stalls", "d", &*origin)];
     let left = tokio::select! {
         left = guest => left,
@@ -484,7 +481,6 @@ async fn a_jail_does_nothing_for_a_command_or_copy_that_was_meant_for_another_vm
         jails.push((jail, listener));
     }
     let [(own, guest), (other, others_guest)] = <[_; 2]>::try_from(jails).ok().unwrap();
-    // Which jail has the VM's address by the time of its health check, and of what follows it.
     let taken = Arc::new([AtomicBool::new(true), AtomicBool::new(true)]);
     let now = Arc::clone(&taken);
     let (own, other) = (Arc::new(own), Arc::new(other));

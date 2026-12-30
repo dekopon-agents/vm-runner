@@ -154,7 +154,6 @@ async fn logins_go_with_the_command_and_a_vm_whose_sign_in_failed_stays() {
     let expiry = now() + 180;
     let entries = json!([entry("one", expiry), entry("two", expiry)]);
     let all = header(&entries);
-    // A running VM's jail judges what a command brings, whatever it is.
     for (index, given) in [vec![all.as_str()], vec![], vec!["v1.e30"], vec!["a", "b"]]
         .into_iter()
         .enumerate()

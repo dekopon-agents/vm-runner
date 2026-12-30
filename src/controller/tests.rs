@@ -63,14 +63,12 @@ pub(crate) async fn setup(items: Vec<Value>) -> (Controller, Mock) {
         )
     );
     let controller = controller.unwrap();
-    // The clock these tests hand the reaper starts at 0.
     for session in controller.sessions.lock().unwrap().values_mut() {
         session.active = 200;
     }
     (controller, mock)
 }
 impl Controller {
-    // What a command does before it starts anything; the key of the VM's entry.
     fn create(&self, subject: &str, vm: &str) -> Result<String, proxy::Error> {
         let mut sessions = self.sessions.lock().unwrap();
         self.find_or_reserve(&mut sessions, subject, vm, proxy::Use::Command)
@@ -1196,7 +1194,6 @@ async fn every_caller_is_told_the_same_profiles_and_exec_knows_exactly_those() {
         )
     });
     config.profiles = serde_yaml_ng::from_str(&profiles.concat()).unwrap();
-    // Nothing fits, so a profile the runner knows is refused for room and no VM starts.
     config.budget.memory = std::num::NonZeroU64::MIN;
     let client = session_client(fixture.config, Arc::new(controller)).await;
 

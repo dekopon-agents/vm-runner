@@ -3,7 +3,6 @@ use std::{path::PathBuf, process::Stdio};
 
 const USER: u32 = 4242;
 
-// Stands for /proc, with the test's own programs shown as the guest user's.
 struct Listing(tempfile::TempDir);
 impl Listing {
     fn status(&self, pid: u32) -> PathBuf {
@@ -16,7 +15,6 @@ impl Listing {
         );
         std::fs::write(self.status(pid).join("status"), status).unwrap();
     }
-    // Runs `script` with its own listing entry as $1.
     async fn program(&self, script: &str) -> tokio::process::Child {
         let ready = self.0.path().join("ready");
         let script = format!(
@@ -42,7 +40,6 @@ impl Listing {
 async fn a_program_is_asked_to_end_before_its_children_and_has_time_to_save() {
     let listing = Listing(tempfile::tempdir().unwrap());
     let saved = listing.0.path().join("saved");
-    // Like a browser, it saves with the help of a child, which must not have been ended first.
     let mut child = listing.program("trap 'exit 1' TERM").await;
     let mut browser = listing
         .program(&format!(

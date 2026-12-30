@@ -96,8 +96,8 @@ async fn warm_pod_older_than_boot_window_executes_once_without_recreating_pod() 
     let session = &f.controller.sessions.lock().unwrap()[&id];
     assert!(!session.is_retiring());
     assert_eq!(session.pod, original_pod);
-    assert_eq!(f.captured.lock().unwrap().len(), 2); // original pod and secret, no replacement
-    assert_eq!(f.calls.load(Ordering::SeqCst), 2); // one exec per request
+    assert_eq!(f.captured.lock().unwrap().len(), 2);
+    assert_eq!(f.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -105,7 +105,6 @@ async fn recovered_pod_older_than_boot_window_executes_once_without_recreating_p
     let f = Fixture::new().await;
     ran(f.exec(VM).await);
     let id = f.reserved("default");
-    // Rebuild reconstructs a Pending session pointing at the existing pod.
     let original_pod = {
         let mut sessions = f.controller.sessions.lock().unwrap();
         let session = sessions.get_mut(&id).unwrap();
@@ -260,7 +259,6 @@ async fn an_answer_lost_after_the_command_was_sent_is_unknown_and_never_not_exec
         let body: Value = response.into_body().into_json().await.unwrap();
         assert_eq!(body["outcome"], "unknown");
     }
-    // The jail answers this one before it takes a command.
     let error = f.exec(VM).await.map(drop).unwrap_err();
     assert!(matches!(error, Error::Status(503)), "{error}");
     f.tasks.shutdown().await;

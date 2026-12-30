@@ -135,7 +135,6 @@ enum StopSession {
 struct Api;
 #[derive(Clone)]
 struct Subject(String);
-// The permit is shared with a VM start that outlives its request, so shutdown waits for both.
 #[derive(Clone)]
 pub(crate) struct Admitted {
     pub(crate) arrived: tokio::time::Instant,
@@ -442,8 +441,6 @@ fn endpoint(
             let rollups = std::sync::Arc::clone(&rollups);
             let admission = std::sync::Arc::clone(&admission);
             async move {
-                // Slow C4 operations never own API admission. This bounds them all together; each
-                // VM's own line, joined once the caller is verified, orders them.
                 // Poem matches literal path segments before percent-decoding captured parameters.
                 let admission = match &state.controller {
                     Some(controller) if req.uri().path().starts_with("/v1/sessions/") => {
@@ -466,7 +463,6 @@ fn endpoint(
                 req.extensions_mut().insert(caller);
                 let runtime = tokio::runtime::Handle::current();
                 let dispatch = tracing::dispatcher::get_default(Clone::clone);
-                // The worker owns the entire request so cancellation cannot export on Tokio.
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     tracing::dispatcher::with_default(&dispatch, || {
@@ -590,7 +586,6 @@ pub(crate) fn traced(
             req.extensions_mut().insert(caller);
             let runtime = tokio::runtime::Handle::current();
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
-            // The worker owns the entire request so cancellation cannot export on Tokio.
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 tracing::dispatcher::with_default(&dispatch, || {
@@ -710,11 +705,9 @@ pub fn server<L: poem::listener::Listener>(listener: L) -> poem::Server<L, std::
 where
     L::Acceptor: 'static,
 {
-    // Allow both 16 KiB exec headers plus authentication and HTTP/2 field overhead.
+    // Two 16 KiB logins fit, with the caller's token and HTTP/2's own overhead.
     poem::Server::new(listener).http2_max_header_list_size(48 * 1024)
 }
-/// Stop admission on either terminal interruption or pod termination.
-/// Callers drain their requests before shutting down (and flushing) telemetry.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     let result = async {

@@ -14,7 +14,6 @@ const VERSION: &[u8] = b"v1.";
 const MAX_BYTES: usize = 16_384;
 const PLACEHOLDER: &str = "dekopon-placeholder.";
 
-/// The `Authorization` value for each exact path, by host.
 pub(super) type Hosts = BTreeMap<String, BTreeMap<String, HeaderValue>>;
 
 // No variant carries text from the header: a refusal goes back to the caller and may be logged.
@@ -160,8 +159,8 @@ impl Push {
     }
 }
 
-/// The jail API writes a session's logins here and its gateway reads them. They live as long as
-/// the jail process, which is as long as the VM.
+// The jail API writes a session's logins here and its gateway reads them. They live as long as the
+// jail process, which is as long as the VM.
 pub(crate) struct Logins {
     allow: Vec<String>,
     kept: watch::Sender<Hosts>,
@@ -188,8 +187,6 @@ impl Logins {
 }
 pub(crate) struct Reader(watch::Receiver<Hosts>);
 impl Reader {
-    /// The real login for a request, `None` when no login is kept for its host. On a host that has
-    /// one, anything but the placeholder alone on a named path over HTTPS is refused.
     pub(super) fn login(
         &self,
         uri: &Uri,

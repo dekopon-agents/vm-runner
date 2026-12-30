@@ -12,13 +12,11 @@ pub(in crate::guest) fn worker() -> Worker {
 #[test]
 #[ignore = "runs as the child of every test that copies a file"]
 fn copy_worker() {
-    // Without a peer on standard input there is no copy to do.
     let _ended = work();
 }
 
 async fn ask(guest: &Guest, copy: &Copy) -> (CopyReply, DuplexStream) {
     let (mut client, server) = duplex(64 * 1024);
-    // Every caller drives the guest and the client together.
     let guest = Guest {
         home: guest.home.clone(),
         identity: None,
@@ -183,8 +181,6 @@ async fn a_file_copied_over_another_keeps_its_mode_and_a_link_keeps_pointing_at_
     assert!(link.file_type().is_symlink());
 }
 
-// CI runs as an ordinary user too. In a VM the worker is uid 1000, and KVM PR guest asks it for
-// root's files.
 #[tokio::test]
 async fn the_kernel_refuses_paths_outside_the_users_reach_however_they_are_named() {
     let (_dir, guest) = guest();
@@ -250,7 +246,6 @@ async fn a_directory_lists_its_own_entries_with_their_sizes_and_hashes_nothing()
     fs::create_dir_all(directory.join("nested")).unwrap();
     fs::write(directory.join("nested/deeper"), b"deeper").unwrap();
     fs::write(directory.join("file"), b"abc").unwrap();
-    // One the user may not read lists all the same, so its bytes were not asked for.
     fs::set_permissions(directory.join("file"), Permissions::from_mode(0o0)).unwrap();
     std::os::unix::fs::symlink("file", directory.join("link")).unwrap();
     let mut listed = entries(&guest, "directory").await.unwrap();

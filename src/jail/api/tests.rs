@@ -17,7 +17,6 @@ async fn only_a_guest_that_wrote_its_disk_counts_as_settled() {
     let guest = Guest::new(path);
     for (reply, settled) in [
         (Some(json!({"ok":true})), true),
-        // A guest from before this request.
         (
             Some(json!({"outcome":"not_executed","reason":"invalid_request"})),
             false,
@@ -631,7 +630,6 @@ async fn a_command_waits_for_the_guest_and_one_with_a_bad_login_never_reaches_it
             .assert_status(StatusCode::SERVICE_UNAVAILABLE);
     }
     state.mark_ready();
-    // The absent guest leaves a started command's outcome unknown.
     exec(&[]).await.assert_status(StatusCode::BAD_GATEWAY);
     let old = header(&json!([entry("two", now + 5)]));
     for (logins, names, code) in [

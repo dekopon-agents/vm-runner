@@ -10,7 +10,6 @@ const TOP: Duration = Duration::from_secs(4);
 const REST: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(50);
 
-// The user's live programs, each with its parent's process ID.
 fn running(proc: &Path, uid: u32) -> io::Result<HashMap<i32, i32>> {
     let mut programs = HashMap::new();
     for entry in std::fs::read_dir(proc)? {

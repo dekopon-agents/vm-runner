@@ -190,7 +190,6 @@ impl Proxy {
     pub(crate) fn sign_ins(&self) -> session::SignIns {
         session::SignIns(Arc::clone(&self.engine))
     }
-    /// What the guest gets back, head and body: everything an agent in the VM could read.
     pub(crate) async fn raw(&self, port: u16, request: &[u8]) -> Vec<u8> {
         let mut guest = TlsConnector::from(Arc::clone(&self.tls))
             .connect(
@@ -201,7 +200,6 @@ impl Proxy {
             .unwrap();
         guest.write_all(request).await.unwrap();
         let mut answer = Vec::new();
-        // An upgraded socket ends without TLS's own goodbye.
         if let Err(error) = guest.read_to_end(&mut answer).await {
             assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
         }
@@ -840,7 +838,6 @@ async fn truncated_guest_post_is_request_body_error_with_one_failure_log() {
             .serve_connection(
                 TokioIo::new(stream),
                 service_fn(|req: Request<Incoming>| async move {
-                    // Do not answer until the forwarded body is read to completion.
                     let _body = req.into_body().collect().await;
                     Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
                 }),
@@ -944,7 +941,6 @@ async fn cancelled_upstream_request_exports_abandoned_without_a_status() {
             request.push(stream.read_u8().await.unwrap());
         }
         seen.send(()).unwrap();
-        // Hold the response until cancellation drops the proxy's upstream socket.
         assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
     });
     async {
@@ -966,7 +962,6 @@ async fn cancelled_upstream_request_exports_abandoned_without_a_status() {
             result = &mut connection => panic!("connection finished before cancellation: {result:?}"),
             result = received => result.unwrap(),
         }
-        // A deadline cancels by dropping this same future; no clock is needed.
         drop(connection);
         assert!(record.request.get());
         record.failed(&engine.rollups);
@@ -1309,7 +1304,7 @@ async fn dropped_refusal_keeps_decision_and_emits_once() {
             Arc::new(Mutex::new(Rollups::new())),
         );
         exchange.refuse(Refusal::NotAllowed);
-        exchange.refuse(Refusal::NotAllowed); // decision-time emission is idempotent
+        exchange.refuse(Refusal::NotAllowed);
         drop(exchange);
     });
     let refusals: Vec<_> = logs

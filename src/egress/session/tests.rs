@@ -23,8 +23,6 @@ struct Accounts {
     live: BTreeMap<String, String>,
     asked: Vec<Asked>,
 }
-/// A made-up site at `https://localhost:PORT`. Its sessions are all named `secret-…`, and every
-/// answer also sets a cookie of its own, `theme`.
 pub(crate) struct MadeUp {
     pub(crate) port: u16,
     pub(crate) roots: RootCertStore,
@@ -41,7 +39,6 @@ fn session(headers: &HeaderMap) -> Option<String> {
     let (_, value) = pairs.find(|(name, _)| *name == b"_site_session")?;
     Some(String::from_utf8(value.to_vec()).unwrap())
 }
-/// Who a made-up login is for: its `jti`, which the site takes once.
 fn person(headers: &HeaderMap) -> String {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let bearer = headers[header::AUTHORIZATION].to_str().unwrap();
@@ -454,7 +451,6 @@ async fn an_answer_to_a_request_that_left_with_an_older_session_changes_nothing(
             vm.sign_in(after).await.unwrap();
             site.release.add_permits(1);
         };
-        // `send` checks that the late answer hides the cookie it set.
         tokio::join!(late, newer);
         assert_eq!(vm.person().await, after);
     }

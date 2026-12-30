@@ -13,7 +13,6 @@ use tokio::{
     sync::watch,
 };
 
-// The request future owns the sender, so a dropped request future is a client that hung up.
 #[derive(Clone)]
 pub(crate) struct Caller(watch::Receiver<()>);
 impl Caller {

@@ -21,13 +21,11 @@ pub(crate) struct Fixture {
     captured: Captures,
     pods: Arc<Mutex<HashMap<String, Value>>>,
     unplaced: Arc<Mutex<HashSet<String>>>,
-    // A deleted pod stays, terminating, until the test takes it out of `pods`.
     lingers: Arc<std::sync::atomic::AtomicBool>,
     graces: Arc<Mutex<Vec<Value>>>,
     calls: Arc<AtomicUsize>,
     create_pause: Arc<tokio::sync::Semaphore>,
     create_started: Arc<tokio::sync::Notify>,
-    // The first Kubernetes request that matches never gets an answer; later ones do.
     kube_stall: Arc<Mutex<Option<(&'static str, &'static str)>>>,
     kube_status: Arc<AtomicUsize>,
     health_status: Arc<AtomicUsize>,
@@ -311,13 +309,11 @@ impl Fixture {
     pub(crate) fn vms(&self) -> usize {
         self.controller.sessions.lock().unwrap().len()
     }
-    // Reserves the VM `travel.{name}`, and starts nothing.
     fn reserved(&self, name: &str) -> String {
         let vm = format!("travel.{name}");
         let claimed = self.controller.claim(SUBJECT, &vm, Use::Command);
         claimed.unwrap().key.clone()
     }
-    // Reserves `travel.default` as the session that a test's jail was started for.
     pub(crate) fn reserve_as(&self, session: &str) {
         let key = self.reserved("default");
         let mut sessions = self.controller.sessions.lock().unwrap();
@@ -342,7 +338,6 @@ impl Fixture {
         });
         self.controller.exec(subject, vm, exec(), &request).await
     }
-    // Moves the end of the VM's last use back.
     fn age(&self, id: &str, seconds: u64) {
         let mut sessions = self.controller.sessions.lock().unwrap();
         sessions.get_mut(id).unwrap().active = now() - seconds;

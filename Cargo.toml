@@ -69,8 +69,6 @@ test = false
 debug = "line-tables-only"
 
 [lints.rust]
-# Keep unsafe denied workspace-wide (and existing crate-local forbids intact), permitting
-# only broker-host's site-scoped, verified trusted-file cwasm deserialization call.
 unsafe_code = "deny"
 
 [lints.rustdoc]
@@ -80,18 +78,10 @@ broken_intra_doc_links = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
-# Span guards, mutexes, and RefCell borrows held across `.await` corrupt trace parenting or
-# deadlock. `clippy.toml` names the tracing guard types for `await_holding_invalid_type`.
 await_holding_invalid_type = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
-# Discarding a failure's cause at the site that discards it is the most common defect class in
-# this repository. A site that legitimately drops one takes a scoped `#[allow]` with a reason.
 map_err_ignore = "deny"
 let_underscore_must_use = "deny"
-# A panic in `dekopon-gatewayd` drops a live chat session and one in `dekopon-brokerd` takes the only
-# authorization path down with it. `expect_used` follows once the poisoned-mutex policy is settled.
 unwrap_used = "deny"
-# `Arc::clone(&x)`/`Rc::clone(&x)` at the callsite distinguishes a refcount bump from a deep copy
-# of the pointee, which matters where the pointee is a session, a policy set, or a component.
 clone_on_ref_ptr = "deny"

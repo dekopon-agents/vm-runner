@@ -1026,7 +1026,6 @@ impl Engine {
         let (refusals, refused) = watch::channel(0_i64);
         let runtime = tokio::runtime::Handle::current();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        // One worker coalesces counts, rather than queueing a task/span per refused socket.
         let refusal_worker = tokio::task::spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatch, || {
                 runtime.block_on(connection_refusals(refused));
@@ -1086,7 +1085,6 @@ impl Engine {
                         continue;
                     }
                     let started = Instant::now();
-                    // The capped JoinSet owns each stream and its synchronous span exports until drained.
                     workers.spawn_blocking(move || tracing::dispatcher::with_default(&dispatch, || {
                         let mut record = ConnectionRecord::default();
                         if let Err(error) = runtime.block_on(engine.bounded_connection(Box::new(stream), &mut record, started, protocol)) {
@@ -1269,7 +1267,6 @@ impl AsyncWrite for ActiveStream {
 #[derive(Default)]
 struct ConnectionRecord {
     host: Cell<Option<String>>,
-    // HTTP/1 requests and this connection's classifier are driven by one worker.
     request: Cell<bool>,
     spliced: Cell<bool>,
 }
@@ -1460,7 +1457,6 @@ pub async fn run(
             rollups: Arc::new(Mutex::new(Rollups::new())),
             // The standalone egress proxy serves no VM, so it has no subject to assert.
             models: None,
-            // Nor does it take commands, so no login ever reaches it.
             logins: push::Logins::new(Vec::new()).reader(),
             sessions: Default::default(),
         });

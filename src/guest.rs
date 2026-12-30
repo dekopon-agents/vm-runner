@@ -29,7 +29,6 @@ mod settle;
 pub(crate) const FRAME_CAP: usize = 1024 * 1024;
 const EXEC_DEADLINE_MS: u32 = 1_200_000;
 const OUTPUT_CAP: usize = 64 * 1024;
-// What a program that outlives its command holds open is not waited for longer than this.
 const LAST_OUTPUT: Duration = Duration::from_secs(1);
 const LEAVE_GROUP: Duration = Duration::from_millis(250);
 
@@ -69,7 +68,6 @@ pub(crate) enum Request {
     },
     #[serde(rename = "ping")]
     Ping,
-    // Before a stop: ends the guest user's programs and writes everything to the disk.
     #[serde(rename = "settle")]
     Settle,
 }
@@ -448,7 +446,6 @@ async fn execute(
         })
         .map(drop)
     };
-    // The command ends when its own process does, whatever still holds its output open.
     let ended = {
         let pipes = pipes.fuse();
         tokio::pin!(pipes);
@@ -468,7 +465,6 @@ async fn execute(
         match result {
             Some(Ok(Ok(status))) => {
                 use std::os::unix::process::ExitStatusExt;
-                // The rest of its group goes now, and only a program started with setsid is left.
                 let last = async {
                     group.settle().await;
                     group.kill()?;

@@ -102,7 +102,6 @@ impl Api {
                 (CopyReply::NotExecuted(refused), _) => return Err(refused),
                 _ => return Err(client::Error::Copy.into()),
             };
-            // Leaving early closes the connection, and the guest then drops what it has of the file.
             tokio::io::copy(&mut body.0.into_async_read(), &mut guest)
                 .await
                 .map_err(client::Error::Io)?;

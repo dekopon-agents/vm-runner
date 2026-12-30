@@ -5,7 +5,6 @@ use serde_json::Value;
 
 const VM: &str = "travel.default";
 
-// The controller, the jail and the guest agent over real connections, with real processes and files.
 struct Stack {
     client: reqwest::Client,
     base: String,
@@ -43,7 +42,6 @@ impl Stack {
         .await
         .unwrap();
         state.mark_ready();
-        // It stands in for the jail of the first VM a test starts, whose session is made up then.
         let first = std::sync::OnceLock::new();
         let jail = jail.before(move |mut request| {
             let session = request.header(SESSION_HEADER).unwrap().to_owned();
@@ -150,7 +148,6 @@ async fn said(request: reqwest::RequestBuilder) -> (StatusCode, Value) {
     };
     (status, body)
 }
-// Every timer on the way sees this pass at once; the processes in the guest do not.
 async fn pass(time: Duration) {
     tokio::time::pause();
     tokio::time::advance(time).await;
@@ -355,7 +352,6 @@ async fn a_copy_is_refused_with_its_status_and_a_way_on() {
                 "message":format!("the file is {bytes} bytes and a copy may be at most {MIB}; split or compress it")}),
         )
     };
-    // Refused before the VM starts, so before any byte moves.
     assert_eq!(stack.put("big", vec![0; MIB + 1]).await, too_large(MIB + 1));
     let chunked = stack
         .copy(reqwest::Method::PUT, "big")
@@ -417,7 +413,6 @@ async fn a_copy_is_refused_with_its_status_and_a_way_on() {
     stack.close().await;
 }
 
-// The agent of the released guest images: it runs commands, and no other operation here is known to it.
 async fn older_agent(listener: tokio::net::UnixListener, _home: std::path::PathBuf) {
     loop {
         let (mut stream, frame) = request(listener.accept().await.unwrap().0).await;
@@ -448,7 +443,6 @@ async fn a_guest_too_old_to_copy_says_so_and_still_runs_commands() {
     stack.close().await;
 }
 
-// Takes every byte of a copy in and hangs up, and offers one byte more than a copy may have.
 async fn unsound_agent(listener: tokio::net::UnixListener, _home: std::path::PathBuf) {
     let mut offers = Vec::new();
     loop {

@@ -14,6 +14,7 @@ async function configurePage(page) {
       await control.detach();
     }
     const fullVersion = version.product.split('/').at(-1);
+    // Chromium drops the override when this session detaches: a click from a later call says HeadlessChrome.
     const session = await page.context().newCDPSession(page);
     await session.send('Emulation.setUserAgentOverride', {
       userAgent: version.userAgent.replace('HeadlessChrome/', 'Chrome/'),

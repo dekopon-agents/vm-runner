@@ -42,7 +42,6 @@ impl From<TcpListener> for Listeners {
 }
 pub(super) fn subnet_peers(gateway: Ipv4Addr) -> HashSet<IpAddr> {
     let network = u32::from(gateway) & !3;
-    // Only usable host addresses in the gateway's /30, never network or broadcast.
     [1, 2]
         .map(|host| IpAddr::V4(Ipv4Addr::from(network | host)))
         .into()
@@ -210,7 +209,6 @@ fn udp_reply(engine: &Engine, packet: &[u8], gateway: Ipv4Addr) -> Result<Option
     }
     Ok(Some(Message::from_vec(&response)?.truncate().to_vec()?))
 }
-// Keep the per-datagram error boundary testable without privileged raw sockets.
 pub(super) trait Datagram {
     async fn recv_from(&self, packet: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
     async fn send_to(&self, packet: &[u8], peer: SocketAddr) -> std::io::Result<usize>;
@@ -258,7 +256,6 @@ pub(super) async fn udp(
         }
         match udp_reply(engine, &packet[..length], gateway) {
             Ok(Some(response)) => {
-                // The query already emitted its one DNS span, including on send failure.
                 if let Err(error) = socket.send_to(&response, peer).await {
                     tracing::warn!(name: "egress.dns.send_failed", target: crate::config::Category::EgressDns.target(), {
                         telemetry.detail = crate::telemetry::detail!(crate::config::Category::EgressDns), %error, %peer,
@@ -292,7 +289,6 @@ async fn read_frame(engine: &Engine, stream: &mut Stream) -> std::io::Result<Opt
             return Err(error);
         }
     }
-    // Partial frames are also refused once if the connection's idle/lifetime gate cancels us.
     let mut partial = PartialFrame(true, engine);
     stream.read_exact(&mut prefix[1..]).await?;
     let mut packet = vec![0; usize::from(u16::from_be_bytes(prefix))];

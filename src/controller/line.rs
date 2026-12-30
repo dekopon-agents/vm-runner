@@ -5,7 +5,6 @@ use tokio::sync::{AcquireError, Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Se
 use tokio_util::sync::CancellationToken;
 
 pub(super) const WAITING: usize = 8;
-// A copy keeps its place until its last byte, so these bound what one VM has under way.
 pub(super) const COPIES: usize = 4;
 // Each request in flight holds a blocking worker that needs others for file reads and lookups, so
 // both bounds together stay under half of the runtime's 1024.
@@ -55,13 +54,12 @@ pub(super) struct Turn {
 }
 pub(super) type Starting = OwnedMutexGuard<()>;
 
-// A VM's registry entry owns its line, so the line goes when the VM does.
 pub(super) struct Line {
     commands: Arc<Semaphore>,
     turn: Arc<Semaphore>,
     copies: Arc<Semaphore>,
-    // Held by the request that runs a start, which can outlive that request's turn. A close waits for
-    // it, so of a start's awaits only the pod create may run on after the session retires.
+    // A start can outlive the request that asked for it, and a close waits for it, so of a start's
+    // awaits only the pod create may run on after the session retires.
     start: Arc<Mutex<()>>,
     retired: CancellationToken,
 }
@@ -87,7 +85,6 @@ impl Line {
         };
         Ok((turn, starting))
     }
-    // Copies run beside a command and each other; only the VM's start is shared.
     pub(super) async fn copy(
         &self,
         caller: &Caller,

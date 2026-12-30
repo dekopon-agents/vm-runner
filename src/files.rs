@@ -29,7 +29,6 @@ pub(crate) struct Directory {
     pub(crate) entries: Vec<Entry>,
 }
 
-// Why a copy did not happen, from the guest's worker through the jail to the controller.
 #[derive(Debug, PartialEq, thiserror::Error, Serialize, Deserialize)]
 #[serde(
     tag = "reason",
@@ -56,7 +55,6 @@ pub(crate) enum Refused {
     #[error("the VM did not confirm the copy ({error}); look at the file before you send it again")]
     Unconfirmed { error: String },
     #[error("the guest image is too old to copy files; its operator has to update it")]
-    // What an agent without the copy operations answers.
     #[serde(rename = "invalid_request")]
     GuestTooOld,
 }
@@ -104,7 +102,6 @@ pub(crate) fn content_length(headers: &poem::http::HeaderMap) -> Option<u64> {
     headers.get("Content-Length")?.to_str().ok()?.parse().ok()
 }
 
-// A copy that breaks off ends in an error, never in a body that is only shorter. `held` goes with the body.
 pub(crate) fn body<T: Send + 'static>(
     reader: impl AsyncRead + Unpin + Send + 'static,
     bytes: u64,

@@ -1,0 +1,205 @@
+# vm-runner in a namespace of its own. README.md says how to prepare the node and what this leaves open.
+# Set the lines marked CHANGE. Lines that begin "#tls", "#keep", "#signin", "#models" or "#otlp" are
+# options: README.md says what each does and how to turn it on.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vm-runner
+  labels:
+    # A VM's pod has /dev/kvm, a directory of the node's and NET_ADMIN, which stricter levels refuse.
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: vm-runner, namespace: vm-runner }
+automountServiceAccountToken: false
+---
+# Every VM's pod runs as this account, by this name. Never give it a permission.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: vm-runner-jail, namespace: vm-runner }
+automountServiceAccountToken: false
+---
+# For the first try. Your callers have accounts of their own, which go under `subjects` below.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: agent, namespace: vm-runner }
+automountServiceAccountToken: false
+---
+# Nobody else may create pods here: the runner takes a pod with its labels for a VM of its own.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: vm-runner, namespace: vm-runner }
+rules:
+  - { apiGroups: [""], resources: [pods], verbs: [get, list, create, delete] }
+  - { apiGroups: [""], resources: [secrets], verbs: [create] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: vm-runner, namespace: vm-runner }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: vm-runner }
+subjects:
+  - { kind: ServiceAccount, name: vm-runner, namespace: vm-runner }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: vm-runner, namespace: vm-runner }
+data:
+  vm-runner.yaml: |
+    listen: 0.0.0.0:8443
+    #tls tls:
+    #tls   certFile: /var/run/secrets/vm-runner-tls/tls.crt
+    #tls   keyFile: /var/run/secrets/vm-runner-tls/tls.key
+    auth:
+      audience: vm-runner
+      issuers:
+        # CHANGE: the `issuer` that `kubectl get --raw /.well-known/openid-configuration` prints.
+        # The runner reads its keys from ISSUER/openid/v1/jwks, so an issuer that has them elsewhere won't do.
+        - issuer: https://kubernetes.default.svc.cluster.local
+          caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      subjects: # After the first command, replace agent with your callers. Each may use every profile.
+        - system:serviceaccount:vm-runner:agent
+    shapes:
+      small: { vcpus: 1, memoryMiB: 1024, diskMiB: 4096 }
+    profiles:
+      travel:
+        shape: small
+        # CHANGE: from the notes of the newest guest release. An image of your own must be public, on ghcr.io.
+        image: ghcr.io/dekopon-agents/vm-runner-guest@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        browser: headless
+        idleSeconds: 1800 # after the last command or copy ends
+        maxSeconds: 14400
+        egress:
+          allow: # CHANGE: the only sites a VM may open
+            - https://example.com
+            #signin - https://*.previews.example.com # CHANGE, with the three below
+          # A VM may open only one site under this name: the first it brings a login for, even if that fails.
+          #signin oneSiteOf: previews.example.com
+          dns: runner
+        #signin preconditions:
+        #signin   persona: { kind: jwt, signIn: /sessions/pass, cookie: _site_session }
+        # Without this line a profile that signs in to sites can't use the models.
+        #models models: true
+    budget:
+      memoryMiB: 2304 # for all VMs together; each takes its shape's memoryMiB and 128 more
+      perCaller: { running: 2 }
+      #keep disksGiB: 40
+    jails:
+      namespace: vm-runner
+      # CHANGE: match the Deployment's digest. An older jail refuses config keys it doesn't know.
+      image: ghcr.io/dekopon-agents/vm-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      # An image is checked when it's fetched and never again. To replace a damaged one, delete its
+      # directory here while no VM runs.
+      imageCacheHostPath: /var/lib/vm-runner/images
+      controllerAudience: vm-runner-jail
+      controllerSubject: system:serviceaccount:vm-runner:vm-runner
+      tokenFile: /var/run/vm-runner/jail-token/token
+      cpuRequestMilli: 250 # without it each VM reserves all its vcpus, and the next one may not be scheduled
+      #keep drivesHostPath: /var/lib/vm-runner/drives
+      #models models:
+      #models   upstream: https://dekopon.dekopon.svc.cluster.local:9090
+      #models   clientCertSecret: vm-runner-models-tls
+    #otlp telemetry:
+    #otlp   detail: { default: standard } # drip records only refused and failed requests one by one, full also headers and text
+    #otlp   otlp:
+    #otlp     protocol: http
+    #otlp     endpoint: https://otlp.example.com/v1/traces # CHANGE
+    #otlp     headersFile: /etc/vm-runner-otlp/headers
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: vm-runner, namespace: vm-runner }
+spec:
+  replicas: 1
+  # Two runners don't count each other's VMs, and a new one ends VMs that another image started.
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: vm-runner } }
+  template:
+    metadata:
+      labels: { app: vm-runner }
+    spec:
+      serviceAccountName: vm-runner
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45 # it lets requests finish for 30
+      securityContext: { runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      #keep # CHANGE: the node with /dev/kvm. Both the runner and the VMs need the same drives.
+      #keep nodeSelector: { kubernetes.io/hostname: node-1 }
+      #keep initContainers:
+      #keep   - name: drives
+      #keep     # CHANGE: the same digest again
+      #keep     image: ghcr.io/dekopon-agents/vm-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      #keep     command: [sh, -c, "chown 1000:1000 /drives && chmod 0700 /drives"]
+      #keep     securityContext:
+      #keep       runAsUser: 0
+      #keep       allowPrivilegeEscalation: false
+      #keep       readOnlyRootFilesystem: true
+      #keep       capabilities: { drop: [ALL], add: [CHOWN, FOWNER] }
+      #keep     volumeMounts:
+      #keep       - { name: drives, mountPath: /drives }
+      containers:
+        - name: vm-runner
+          # CHANGE: from the notes of the newest vm-runner release
+          image: ghcr.io/dekopon-agents/vm-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          args: [serve, --config, /etc/vm-runner/vm-runner.yaml]
+          ports: [{ containerPort: 8443 }]
+          readinessProbe: { tcpSocket: { port: 8443 } }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/vm-runner, readOnly: true }
+            - { name: kube, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+            - { name: jail-token, mountPath: /var/run/vm-runner/jail-token, readOnly: true }
+            #tls - { name: tls, mountPath: /var/run/secrets/vm-runner-tls, readOnly: true }
+            #otlp - { name: otlp, mountPath: /etc/vm-runner-otlp, readOnly: true }
+            # The same path as drivesHostPath, on both sides.
+            #keep - { name: drives, mountPath: /var/lib/vm-runner/drives }
+      volumes:
+        - { name: config, configMap: { name: vm-runner } }
+        #tls - { name: tls, secret: { secretName: vm-runner-tls, defaultMode: 0440 } }
+        #otlp - { name: otlp, secret: { secretName: vm-runner-otlp, defaultMode: 0440 } }
+        #keep - { name: drives, hostPath: { path: /var/lib/vm-runner/drives, type: DirectoryOrCreate } }
+        - name: kube
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: { path: token, expirationSeconds: 3600 }
+              - configMap: { name: kube-root-ca.crt, items: [{ key: ca.crt, path: ca.crt }] }
+              - downwardAPI: { items: [{ path: namespace, fieldRef: { fieldPath: metadata.namespace } }] }
+        - name: jail-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: { path: token, audience: vm-runner-jail, expirationSeconds: 3600 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: vm-runner, namespace: vm-runner }
+spec:
+  selector: { app: vm-runner }
+  ports: [{ port: 8443 }]
+---
+# The runner talks to a VM's pod over plain HTTP.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: vms, namespace: vm-runner }
+spec:
+  podSelector: { matchExpressions: [{ key: vm-runner/session, operator: Exists }] }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app: vm-runner } } }]
+      ports: [{ port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: vm-runner, namespace: vm-runner }
+spec:
+  podSelector: { matchLabels: { app: vm-runner } }
+  policyTypes: [Ingress]
+  ingress:
+    # CHANGE: the namespace your callers run in
+    - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: dekopon } } }]
+      ports: [{ port: 8443 }]

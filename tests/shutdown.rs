@@ -23,7 +23,6 @@ use tokio::{
 struct Daemon(Child);
 impl Drop for Daemon {
     fn drop(&mut self) {
-        // Also reap on assertion failure or the test's deadlock watchdog.
         if self.0.try_wait().unwrap().is_none() {
             self.0.kill().unwrap();
         }
@@ -33,7 +32,6 @@ impl Drop for Daemon {
 
 #[tokio::test]
 async fn sigterm_and_sigint_drain_both_roles_before_telemetry_shutdown() {
-    // A watchdog only: all ordering below comes from socket and channel acknowledgements.
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         for role in ["egress", "serve"] {
             for signal in ["-TERM", "-INT"] {

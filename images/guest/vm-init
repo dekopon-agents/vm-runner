@@ -39,6 +39,8 @@ mount --bind /run/certs /etc/ssl/certs
 mount -t tmpfs tmpfs /usr/local/share/ca-certificates -o mode=755
 mount -t tmpfs tmpfs /home/jail/.pki -o mode=700
 mkdir /home/jail/.pki/nssdb
+# V8 reserves more address space than a 512 MiB VM has memory, which the kernel's default refuses, so
+# every Chromium page would die at start. The price: running out kills a program, maybe the agent.
 printf '1\n' > /proc/sys/vm/overcommit_memory
 mkdir -p /sys/fs/cgroup
 mount -t cgroup2 cgroup2 /sys/fs/cgroup || true

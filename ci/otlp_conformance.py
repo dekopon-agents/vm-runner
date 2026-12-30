@@ -220,6 +220,7 @@ def main():
     for backend, url in [
         ("OpenObserve", args.openobserve + "/healthz"),
         ("Quickwit node", args.quickwit + "/health/readyz"),
+        # Quickwit says it's ready before it can take in a trace.
         ("Quickwit OTLP queue", args.quickwit + "/api/v1/otel-traces-v0_7/tail"),
         ("Quickwit search", args.quickwit + "/api/v1/otel-traces-v0_7/search?query=*"),
     ]:

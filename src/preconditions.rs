@@ -127,12 +127,9 @@ pub(crate) struct Login {
     pub to: SignIn,
 }
 
-/// Which declared logins a command must bring.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Needed {
-    /// It starts the VM.
     All,
-    /// The VM runs, so whatever it brought.
     Any,
 }
 

@@ -1,4 +1,11 @@
 #!/bin/sh
+# No workflow runs this. From the root of the repository, with IMAGE a built guest stage:
+#   docker run --rm --init --network none --cpus 1 --memory 512m --memory-swap 512m \
+#     --user 1000:1000 --workdir /home/jail --tmpfs /artifacts:uid=1000,gid=1000,mode=0755 \
+#     --tmpfs /scratch/recordings:uid=1000,gid=1000,mode=0700 \
+#     --mount "type=bind,src=$PWD/images/guest/recording-memory-smoke.sh,dst=/tmp/smoke.sh,readonly" \
+#     --entrypoint /usr/bin/env IMAGE \
+#     -i HOME=/home/jail PATH=/usr/local/bin:/usr/bin:/bin sh /tmp/smoke.sh
 set -eu
 [ "$(id -u)" = 1000 ]
 [ "$(cat /sys/fs/cgroup/memory.max)" = 536870912 ]

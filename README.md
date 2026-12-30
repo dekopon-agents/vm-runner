@@ -13,6 +13,9 @@ It's still changing, and a new release can refuse the last one's config.
 
 ## Prepare a node
 
+Run `kubectl get --raw /.well-known/openid-configuration` and note the `issuer`. The runner and VM
+pods must be able to fetch the issuer's signing keys at `<issuer>/openid/v1/jwks`.
+
 You need one Linux node, x86-64 or ARM64, with `/dev/kvm` and `/dev/net/tun`. Each device's group needs
 read and write access. A virtual node needs nested virtualization. Offer the devices on only one node
 because the runner counts one machine's memory and keeps files on one machine's disk.
@@ -42,8 +45,8 @@ because the runner counts one machine's memory and keeps files on one machine's 
 
 ## Install
 
-Download [`examples/kubernetes.yaml`](examples/kubernetes.yaml) as `kubernetes.yaml`. Get the issuer with
-`kubectl get --raw /.well-known/openid-configuration` and edit the lines marked `CHANGE`. Copy the
+Download [`examples/kubernetes.yaml`](examples/kubernetes.yaml) as `kubernetes.yaml`. Set `issuer` to
+the value you found above and edit the other lines marked `CHANGE`. Copy the
 64 hex digits after `@sha256:` from each set of [release notes](https://github.com/dekopon-agents/vm-runner/releases)
 over the zeros. Use the latest `v…` digest for every runner image and `guest-v…` for the guest.
 Leave the options off and keep `system:serviceaccount:vm-runner:agent` in `auth.subjects` for the first command.
@@ -77,11 +80,21 @@ curl -sS http://localhost:8443/v1/sessions/travel.default/exec -H "Authorization
 fetches the VM's image, which can take minutes. If it answers `still_starting`, send it again.
 
 Stop the port-forward with Ctrl-C and replace the sample subject with your callers' service accounts.
-Removing the sample subject ends its VM. Apply and restart after each config change because the runner
-reads it at startup. Wait for long commands to finish first. Shutdown cuts them off after 30 seconds.
+Removing the sample subject ends its VM.
+
+Wait for long commands to finish before changing the config. Shutdown cuts them off after 30 seconds.
+
+**Running VMs keep their old site and model access across a runner restart.** Before tightening
+egress rules or disabling models, have each caller copy out files they need from temporary disks
+and end every affected VM. Use `stop` for kept disks and `DELETE` for the rest.
+
+Apply and restart after each config change because the runner reads it at startup. Wait for the
+rollout to finish before starting VMs again.
 
 ```sh
-kubectl apply -f kubernetes.yaml && kubectl -n vm-runner rollout restart deployment/vm-runner
+kubectl apply -f kubernetes.yaml &&
+  kubectl -n vm-runner rollout restart deployment/vm-runner &&
+  kubectl -n vm-runner rollout status deployment/vm-runner
 ```
 
 ## Options
@@ -89,8 +102,9 @@ kubectl apply -f kubernetes.yaml && kubectl -n vm-runner rollout restart deploym
 Remove an option's prefix in `kubernetes.yaml` and edit its `CHANGE` lines before applying.
 For example, `sed -i.bak 's/#keep //' kubernetes.yaml` enables kept disks.
 
-- **`#tls`: HTTPS.** Without it, your callers' tokens cross the cluster's network in the clear. Put a
+- **`#tls`: HTTPS for callers.** Without it, their tokens cross the cluster's network in the clear. Put a
   certificate for `vm-runner.vm-runner.svc.cluster.local` in a TLS Secret called `vm-runner-tls`.
+  Even with HTTPS enabled, the runner sends logins to VM pods over plain HTTP. Use a trusted cluster network.
 - **`#keep`: files that outlive a VM.** Read [what you can lose](#what-you-can-lose) first. Kept files need
   `guest-v0.11.0` or newer: an older guest hangs the second time it starts.
 - **`#signin`: a VM that's signed in to your site.** The caller sends a signed login with a command, and the
@@ -103,7 +117,8 @@ For example, `sed -i.bak 's/#keep //' kubernetes.yaml` enables kept disks.
 - **`#models`: models without a key in the VM.** Requests to `https://models.vm.internal` go to the proxy
   in Dekopon's gateway. The Secret `vm-runner-models-tls` holds the `tls.crt` and `tls.key` the gateway
   accepts, and a `ca.crt` that also vouches for the gateway's own certificate. Once this is on, every
-  profile without a sign-in has it, whatever its list of sites says. Set `models: false` to take it away.
+  profile without a sign-in has it, whatever its list of sites says. Set `models: false` in a profile
+  to block model requests from new VMs.
 - **`#otlp`: traces of what the VMs do.** Read [what it leaves open](#what-it-leaves-open) first. Put a
   file `headers`, with a line `Authorization: …`, in a Secret called `vm-runner-otlp`.
 
@@ -143,8 +158,8 @@ can delete stopped VMs' disks whose original guest digest differs from the profi
 - **Every caller may use every profile.** The runner checks who calls and leaves it to them who may start
   what. Dekopon's broker has a policy for that. If you call the runner from something else, that's its job.
 - **Somebody who breaks out of Firecracker is in that VM's pod,** as a user without capabilities, and the
-  list of sites no longer holds them. They can read the pod's copy of your telemetry headers and of
-  the certificate for the models. So use a telemetry login that can only write, and never give the
+  list of sites no longer holds them. They can read any telemetry headers, model client certificate
+  and private key mounted in the pod. Use a telemetry login that can only write, and never give the
   account `vm-runner-jail` a permission.
 - **Files are on the node unencrypted.** With `#keep` that includes the logins saved in a VM's browser, until
   the VM is deleted.

@@ -163,9 +163,10 @@ async fn only_the_first_executed_command_reports_a_system_reset_within_the_outpu
     assert_eq!(refused["reason"], "invalid_exec");
     assert!(marker.exists());
 
+    let width = OUTPUT_CAP - " done\n".len();
     let first = call(
         &guest,
-        exec("printf data; head -c 65536 /dev/zero | tr '\\000' x >&2"),
+        exec(&format!("printf data; printf '%0{width}d done\\n' 0 >&2")),
     )
     .await;
     assert_eq!(first["stdout"], "data");
@@ -174,7 +175,7 @@ async fn only_the_first_executed_command_reports_a_system_reset_within_the_outpu
     assert_eq!(first["truncated"], true);
     assert!(stderr.starts_with("Guest image changed."));
     assert_eq!(stderr.lines().count(), 2);
-    assert!(stderr.ends_with("xxx"));
+    assert!(stderr.ends_with(" done\n"));
     assert!(!marker.exists());
     assert_eq!(
         call(&guest, exec("echo next >&2")).await["stderr"],
@@ -355,17 +356,57 @@ async fn deadline_kills_the_child_and_its_grandchild() {
 }
 
 #[tokio::test]
-async fn output_is_drained_but_each_stream_is_capped() {
+async fn noisy_failure_keeps_the_final_diagnostic() {
     let (_dir, guest) = guest();
     let response = call(
         &guest,
-        exec("head -c 70000 /dev/zero; head -c 70000 /dev/zero >&2"),
+        exec("printf data; head -c 70000 /dev/zero >&2; echo 'FINAL: missing input' >&2; exit 2"),
     )
     .await;
-    assert_eq!(response["exitCode"], 0);
-    assert_eq!(response["stdout"].as_str().unwrap().len(), OUTPUT_CAP);
-    assert_eq!(response["stderr"].as_str().unwrap().len(), OUTPUT_CAP);
+    assert_eq!(response["exitCode"], 2);
+    assert_eq!(response["stdout"], "data");
     assert_eq!(response["truncated"], true);
+    let stderr = response["stderr"].as_str().unwrap();
+    assert_eq!(stderr.len(), 65_536);
+    assert!(stderr.ends_with("FINAL: missing input\n"));
+}
+
+#[tokio::test]
+async fn output_keeps_the_start_of_stdout_and_the_end_of_stderr() {
+    let (_dir, guest) = guest();
+    for size in [OUTPUT_CAP - 1, OUTPUT_CAP, 3 * OUTPUT_CAP] {
+        let width = size - "out start\n\nout end\n".len();
+        let response = call(
+            &guest,
+            exec(&format!(
+                "printf 'out start\\n%0{width}d\\nout end\\n' 0; \
+                 printf 'err start\\n%0{width}d\\nerr end\\n' 0 >&2"
+            )),
+        )
+        .await;
+        assert_eq!(response["exitCode"], 0);
+        assert_eq!(response["truncated"], size > OUTPUT_CAP);
+        let padding = "0".repeat(width);
+        let stdout = format!("out start\n{padding}\nout end\n");
+        let stderr = format!("err start\n{padding}\nerr end\n");
+        assert!(response["stdout"] == stdout[..size.min(OUTPUT_CAP)]);
+        assert!(response["stderr"] == stderr[size.saturating_sub(OUTPUT_CAP)..]);
+    }
+}
+
+#[tokio::test]
+async fn cutting_a_multibyte_character_preserves_the_last_stderr_line() {
+    let (_dir, guest) = guest();
+    let width = OUTPUT_CAP - 1 - "\nlast line\n".len();
+    let response = call(
+        &guest,
+        exec(&format!("printf 'é%0{width}d\\nlast line\\n' 0 >&2")),
+    )
+    .await;
+    assert_eq!(response["truncated"], true);
+    let stderr = response["stderr"].as_str().unwrap();
+    assert!(stderr.len() <= OUTPUT_CAP);
+    assert!(stderr.ends_with("\nlast line\n"));
 }
 
 fn deadline(mut request: Value, ms: u32) -> Value {

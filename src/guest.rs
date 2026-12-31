@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io,
     path::{Path, PathBuf},
     process::Stdio,
@@ -221,13 +221,9 @@ impl Guest {
                     return Ok(None);
                 };
                 if let Some(marker) = pending_reset.take() {
-                    result.stderr.insert_str(0, "Guest image changed. Your files were kept. System changes, including installed packages, were removed.\n");
-                    if result.stderr.len() > OUTPUT_CAP {
-                        result
-                            .stderr
-                            .truncate(result.stderr.floor_char_boundary(OUTPUT_CAP));
-                        result.truncated = true;
-                    }
+                    const NOTICE: &str = "Guest image changed. Your files were kept. System changes, including installed packages, were removed.\n";
+                    result.truncated |= keep_tail(&mut result.stderr, OUTPUT_CAP - NOTICE.len());
+                    result.stderr.insert_str(0, NOTICE);
                     if let Err(error) = tokio::fs::remove_file(marker).await {
                         eprintln!("could not clear the guest image change notice: {error}");
                     }
@@ -301,12 +297,33 @@ impl Drop for ProcessGroup {
     }
 }
 
-#[derive(Default)]
+fn keep_tail(text: &mut String, limit: usize) -> bool {
+    if text.len() <= limit {
+        return false;
+    }
+    text.drain(..text.ceil_char_boundary(text.len() - limit));
+    true
+}
+
+enum Keep {
+    Start,
+    End,
+}
+
 struct Output {
-    bytes: Vec<u8>,
+    keep: Keep,
+    bytes: VecDeque<u8>,
     truncated: bool,
 }
 impl Output {
+    fn new(keep: Keep) -> Self {
+        Self {
+            keep,
+            bytes: VecDeque::new(),
+            truncated: false,
+        }
+    }
+
     async fn drain(&mut self, mut stream: impl AsyncRead + Unpin) -> io::Result<()> {
         let mut buffer = [0; 8192];
         loop {
@@ -314,21 +331,28 @@ impl Output {
             if n == 0 {
                 return Ok(());
             }
-            let keep = n.min(OUTPUT_CAP - self.bytes.len());
-            self.bytes.extend_from_slice(&buffer[..keep]);
-            self.truncated |= keep < n;
+            let excess = (self.bytes.len() + n).saturating_sub(OUTPUT_CAP);
+            self.truncated |= excess > 0;
+            match self.keep {
+                Keep::Start => self.bytes.extend(&buffer[..n - excess]),
+                Keep::End => {
+                    self.bytes.drain(..excess);
+                    self.bytes.extend(&buffer[..n]);
+                }
+            }
         }
     }
 
-    fn text(self) -> (String, bool) {
-        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
-        let mut end = text.len().min(OUTPUT_CAP);
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    fn text(mut self) -> (String, bool) {
+        let mut text = String::from_utf8_lossy(self.bytes.make_contiguous()).into_owned();
+        match self.keep {
+            Keep::Start => {
+                self.truncated |= text.len() > OUTPUT_CAP;
+                text.truncate(text.floor_char_boundary(OUTPUT_CAP));
+            }
+            Keep::End => self.truncated |= keep_tail(&mut text, OUTPUT_CAP),
         }
-        let truncated = self.truncated || end < text.len();
-        text.truncate(end);
-        (text, truncated)
+        (text, self.truncated)
     }
 }
 
@@ -431,8 +455,8 @@ async fn execute(
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("missing stderr"))?;
-    let mut out = Output::default();
-    let mut err = Output::default();
+    let mut out = Output::new(Keep::Start);
+    let mut err = Output::new(Keep::End);
     let pipes = async {
         tokio::try_join!(out.drain(stdout), err.drain(stderr), async {
             if let Some(input) = input

@@ -6,16 +6,16 @@ const http = require('node:http');
 
 // Separate exec groups, cleared env, and group cleanup after EVERY command, as in guest.rs.
 // AB must setsid its own daemon; merely surviving a shell exit is not sufficient.
-function exec(argv, expectedCode = 0, timeout = 25000) {
+function execStreams(argv, expectedCode = 0, timeout = 25000) {
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), {
       cwd: '/home/jail', detached: true,
       env: { HOME: '/home/jail', PATH: '/usr/local/bin:/usr/bin:/bin' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let output = '';
-    child.stdout.on('data', chunk => { output += chunk; });
-    child.stderr.on('data', chunk => { output += chunk; });
+    let stdout = '', stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     const killGroup = () => {
       try { process.kill(-child.pid, 'SIGKILL'); }
       catch (error) { if (error.code !== 'ESRCH') throw error; }
@@ -25,10 +25,58 @@ function exec(argv, expectedCode = 0, timeout = 25000) {
     child.on('exit', () => killGroup());
     child.on('close', code => {
       clearTimeout(timer);
-      if (code !== expectedCode) reject(new Error(`${argv.join(' ')} exited ${code}, expected ${expectedCode}: ${output}`));
-      else resolve(output);
+      if (code !== expectedCode) reject(new Error(`${argv.join(' ')} exited ${code}, expected ${expectedCode}: ${stdout}${stderr}`));
+      else resolve({ stdout, stderr });
     });
   });
+}
+
+async function exec(...args) {
+  const { stdout, stderr } = await execStreams(...args);
+  return stdout + stderr;
+}
+
+async function outputLimits() {
+  const unit = 'a"\\\n';
+  const expression = `${JSON.stringify(unit)}.repeat(1000)`;
+  const value = unit.repeat(1000);
+  const limit = JSON.stringify(value).length;
+  const browse = ['env', `BROWSE_MAX_CHARS=${limit}`, 'browse'];
+  const exact = await execStreams([...browse, 'eval', expression]);
+  assert.equal(JSON.parse(exact.stdout), value);
+  assert.equal(exact.stderr, '');
+  assert.equal(await exec([...browse, 'eval', 'undefined']), '\n');
+
+  const longer = `${expression} + "!"`;
+  const overflow = await execStreams([...browse, 'eval', longer], 1);
+  assert.equal(overflow.stdout, '');
+  assert.match(overflow.stderr, new RegExp(`eval ran.*${limit + 1} JSON characters.*limit of ${limit}`));
+  assert.match(overflow.stderr, /safe to repeat/);
+  assert.ok(overflow.stderr.includes(`BROWSE_MAX_CHARS=${limit + 1} browse eval`));
+  assert.match(overflow.stderr, /> result\.json.*scp VM:result\.json \./);
+  await exec(['sh', '-c', `BROWSE_MAX_CHARS=${limit + 1} browse eval "$1" > result.json`, 'sh', longer]);
+  const file = '/home/jail/result.json';
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')), value + '!');
+  fs.unlinkSync(file);
+
+  const piped = await execStreams(['env', 'BROWSE_MAX_CHARS=500002', 'browse', 'eval', '"x".repeat(500000)']);
+  assert.equal(JSON.parse(piped.stdout), 'x'.repeat(500000));
+
+  const first = '(window.runs = (window.runs || 0) + 1, "x".repeat(6000))';
+  const batch = await execStreams(['sh', '-c', `browse <<'BROWSE'
+eval '${first}'
+eval 'window.runs = 99'
+BROWSE`], 1);
+  assert.equal(batch.stdout, `$ eval ${JSON.stringify(first)}\n`);
+  assert.match(batch.stderr, /6002 JSON characters.*limit of 6000/);
+  assert.equal(await exec(['browse', 'eval', 'window.runs']), '1\n');
+
+  for (const command of ['text', 'snapshot']) {
+    const full = (await exec(['browse', command])).slice(0, -1);
+    assert.ok(full.length > 5);
+    assert.equal(await exec(['env', 'BROWSE_MAX_CHARS=5', 'browse', command]),
+      `${full.slice(0, 5)}\n[truncated ${full.length - 5} chars]\n`);
+  }
 }
 
 function frame(movie, at) {
@@ -318,6 +366,7 @@ BROWSE`]);
     assert.match(help, /\/artifacts\/NAME\.png/);
     assert.match(help, /browse shot NAME[^\n]+adds \.png unless \.png\/\.jpg\/\.jpeg \(case-insensitive\)/);
     await exec(['browse', 'open', page('Browse smoke')]);
+    await outputLimits();
     assert.equal(await exec(['browse', 'eval', 'navigator.webdriver === false']), 'true\n');
     for (const [name, file, signature] of [
       ['staging-login', 'staging-login.png', '89504e470d0a1a0a'],

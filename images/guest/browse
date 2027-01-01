@@ -396,7 +396,19 @@ async function main() {
       if (!['tab', 'tabs', 'record', 'open'].includes(verb)) {
         await follow(state.page);
       }
-      console.log(cap(await run(state, command)));
+      const result = await run(state, command);
+      if (verb !== 'eval' || result === undefined) {
+        console.log(cap(result));
+      } else if (result.length > MAX_OUT) {
+        const browse = name ? `browse --tab ${name}` : 'browse';
+        console.error(`error: eval ran and produced ${result.length} JSON characters, over the limit of ${MAX_OUT}. ` +
+          `If safe to repeat, run BROWSE_MAX_CHARS=${result.length} ${browse} eval '…' > result.json inside the VM, ` +
+          'then scp VM:result.json . from the workspace.');
+        failed = true;
+        break;
+      } else {
+        await new Promise(resolve => process.stdout.write(result + '\n', resolve));
+      }
     } catch (error) {
       console.log(`error: ${String(error.message || error).split('\n')[0]}`);
       failed = true;
